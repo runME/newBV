@@ -6,6 +6,7 @@ import androidx.lifecycle.viewModelScope
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dev.frost819.newbv.app.data.VideoInfoRepository
 import dev.frost819.newbv.app.entity.player.VideoListItem
+import dev.frost819.newbv.app.util.defaultFavoriteFolder
 import dev.frost819.newbv.app.viewmodel.common.SingleFlightGuard
 import dev.frost819.newbv.app.viewmodel.common.launchSingleFlight
 import dev.frost819.newbv.biliapi.entity.ApiType
@@ -407,7 +408,7 @@ class VideoDetailViewModel
             } else {
                 val defaultFolderId =
                     _uiState.value.favoriteFolders
-                        .firstOrNull { it.title == "默认收藏夹" }
+                        .defaultFavoriteFolder()
                         ?.id
                 if (defaultFolderId != null) {
                     updateFavorite(listOf(defaultFolderId))
@@ -437,7 +438,7 @@ class VideoDetailViewModel
                     if (data != null) {
                         val defaultFolderId =
                             _uiState.value.favoriteFolders
-                                .firstOrNull { it.title == "默认收藏夹" }
+                                .defaultFavoriteFolder()
                                 ?.id
                         _uiState.update {
                             it.copy(

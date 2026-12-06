@@ -22,6 +22,7 @@ import dev.frost819.newbv.app.util.PlayerConstants
 import dev.frost819.newbv.app.util.VideoCapabilityProvider
 import dev.frost819.newbv.app.util.VideoDecodeProfile
 import dev.frost819.newbv.app.util.collectCodecs
+import dev.frost819.newbv.app.util.defaultFavoriteFolder
 import dev.frost819.newbv.app.util.findTrack
 import dev.frost819.newbv.app.util.orderQualities
 import dev.frost819.newbv.app.util.pickDecodableProfile
@@ -568,7 +569,7 @@ class PlayerViewModel
                                 preferApiType = getApiType(),
                             )
                         val selected = folders.filter { it.videoInThisFav }.map { it.id }
-                        val defaultFolder = folders.firstOrNull { it.title == "默认收藏夹" }?.id
+                        val defaultFolder = folders.defaultFavoriteFolder()?.id
                         if (current) {
                             favoriteRepository.updateVideoToFavoriteFolder(
                                 aid = aid,

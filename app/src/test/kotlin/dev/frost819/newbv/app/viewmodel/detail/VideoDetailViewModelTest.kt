@@ -471,23 +471,62 @@ class VideoDetailViewModelTest {
         }
 
     @Test
-    fun `toggleFavorite without default folder emits toast`() =
+    fun `toggleFavorite falls back to the oldest folder when the default folder was renamed`() =
         runTest(testDispatcher) {
             val detail = fakeVideoDetail()
             coEvery { videoDetailRepository.getVideoDetail(any(), any(), any()) } returns detail
             coEvery { Prefs.isLogin } returns true
+            // 默认收藏夹被用户改了名字，但它的 id 仍然是最小的
             coEvery { favoriteRepository.getAllFavoriteFolderMetadataList(any(), any(), any(), any()) } returns
                 listOf(
                     FavoriteFolderMetadata(
-                        id = 10,
-                        fid = 10,
+                        id = 30,
+                        fid = 30,
                         mid = 1L,
-                        title = "其他收藏夹",
+                        title = "番剧",
+                        cover = null,
+                        videoInThisFav = false,
+                        mediaCount = 5,
+                    ),
+                    FavoriteFolderMetadata(
+                        id = 12,
+                        fid = 12,
+                        mid = 1L,
+                        title = "我的收藏",
                         cover = null,
                         videoInThisFav = false,
                         mediaCount = 5,
                     ),
                 )
+            coEvery { favoriteRepository.updateVideoToFavoriteFolder(any(), any(), any(), any()) } returns Unit
+
+            viewModel = createViewModel()
+            advanceUntilIdle()
+
+            viewModel.toggleFavorite()
+            advanceUntilIdle()
+
+            // 不再提示「未找到默认收藏夹」，而是收藏到 id 最小的那个
+            coVerify {
+                favoriteRepository.updateVideoToFavoriteFolder(
+                    aid = any(),
+                    addMediaIds = listOf(12L),
+                    // 快速收藏的既有语义：同时从其余收藏夹里移除
+                    delMediaIds = listOf(30L),
+                    preferApiType = any(),
+                )
+            }
+            assertThat(viewModel.uiState.value.isFavorite).isTrue()
+        }
+
+    @Test
+    fun `toggleFavorite without any folder emits toast`() =
+        runTest(testDispatcher) {
+            val detail = fakeVideoDetail()
+            coEvery { videoDetailRepository.getVideoDetail(any(), any(), any()) } returns detail
+            coEvery { Prefs.isLogin } returns true
+            coEvery { favoriteRepository.getAllFavoriteFolderMetadataList(any(), any(), any(), any()) } returns
+                emptyList()
 
             viewModel = createViewModel()
             advanceUntilIdle()
