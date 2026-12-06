@@ -65,7 +65,8 @@ import dev.frost819.newbv.data.datastore.Prefs
  * @param currentQuality 当前画质档位标识（[LiveQuality.key]）
  * @param availableLines 可用线路列表
  * @param currentLine 当前线路序号（从 1 开始）
- * @param onBack 返回回调
+ * @param onBack 遥控器返回键回调（由调用方决定是否做二次确认）
+ * @param onBackButton 底部返回按钮点击回调：直接退出播放器，供没有系统返回键可用的设备使用
  * @param onPlayPause 播放/暂停回调
  * @param onRefresh 刷新回调
  * @param onGoToUpPage 跳转 UP 主主页回调
@@ -94,6 +95,7 @@ fun LivePlayerController(
     availableLines: List<LivePlayLine>,
     currentLine: Int,
     onBack: () -> Unit,
+    onBackButton: () -> Unit,
     onPlayPause: () -> Unit,
     onRefresh: () -> Unit,
     onGoToUpPage: () -> Unit,
@@ -314,6 +316,7 @@ fun LivePlayerController(
                 onGoToUpPage = { onGoToUpPage() },
                 onDanmakuSwitchChange = { onToggleDanmaku() },
                 onShowSettings = { showMenuController = true },
+                onBackButton = { onBackButton() },
             )
 
             LiveMenuController(

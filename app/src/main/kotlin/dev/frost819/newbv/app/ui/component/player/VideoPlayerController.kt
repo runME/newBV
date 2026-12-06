@@ -75,6 +75,9 @@ import kotlinx.coroutines.launch
  * 6. ControllerVideoInfo — 信息栏 + 进度条 + 按钮
  * 7. VideoListController — 分集列表
  * 8. MenuController — 设置菜单
+ *
+ * @param onExit 遥控器返回键回调（由调用方决定是否做二次确认）
+ * @param onBackButton 底部返回按钮点击回调：直接退出播放器，供没有系统返回键可用的设备使用
  */
 @Composable
 @Suppress("LongParameterList", "CyclomaticComplexMethod")
@@ -88,6 +91,7 @@ fun VideoPlayerController(
     onPlay: () -> Unit,
     onPause: () -> Unit,
     onExit: () -> Unit,
+    onBackButton: () -> Unit,
     onGoTime: (time: Long) -> Unit,
     onBackToStart: () -> Unit,
     onCancelSkipToNextEp: () -> Unit,
@@ -609,6 +613,7 @@ fun VideoPlayerController(
                 onGoToUpPage = onGoToUpPage,
                 onShowInteraction = onShowInteraction,
                 onShowComments = onShowComments,
+                onBackButton = onBackButton,
             )
 
             // 分集列表

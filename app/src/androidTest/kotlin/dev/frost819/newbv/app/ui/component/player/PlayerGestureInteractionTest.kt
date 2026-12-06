@@ -255,6 +255,7 @@ class PlayerGestureInteractionTest {
                         onGoToUpPage = {},
                         onShowInteraction = {},
                         onShowComments = {},
+                        onBackButton = {},
                     )
                 }
             }

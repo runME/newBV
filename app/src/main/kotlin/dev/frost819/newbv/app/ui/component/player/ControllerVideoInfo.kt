@@ -11,6 +11,7 @@ import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -100,6 +101,8 @@ import kotlinx.coroutines.delay
  * @param onGoToUpPage 跳转 UP 主页面回调
  * @param onShowInteraction 打开视频交互弹窗回调
  * @param onShowComments 打开评论弹窗回调
+ * @param onBackButton 底部返回按钮点击回调。供没有系统返回键可用的设备（如隐藏了虚拟导航栏的车机）
+ *   直接退出播放器，不经过遥控器返回键的二次确认
  */
 @Composable
 fun ControllerVideoInfo(
@@ -129,6 +132,7 @@ fun ControllerVideoInfo(
     onGoToUpPage: () -> Unit,
     onShowInteraction: () -> Unit,
     onShowComments: () -> Unit,
+    onBackButton: () -> Unit,
 ) {
     Box(modifier = modifier.fillMaxSize()) {
         AnimatedVisibility(
@@ -176,6 +180,7 @@ fun ControllerVideoInfo(
                 onGoToUpPage = onGoToUpPage,
                 onShowInteraction = onShowInteraction,
                 onShowComments = onShowComments,
+                onBackButton = onBackButton,
             )
         }
     }
@@ -286,6 +291,7 @@ fun ControllerVideoInfoTop(
  * @param onGoToUpPage 跳转 UP 主页面回调
  * @param onShowInteraction 打开视频交互弹窗回调
  * @param onShowComments 打开评论弹窗回调
+ * @param onBackButton 返回按钮点击回调
  */
 @Composable
 fun ControllerVideoInfoBottom(
@@ -311,6 +317,7 @@ fun ControllerVideoInfoBottom(
     onGoToUpPage: () -> Unit,
     onShowInteraction: () -> Unit,
     onShowComments: () -> Unit,
+    onBackButton: () -> Unit,
 ) {
     val seekFocusRequester = remember { FocusRequester() }
     val buttonsFocusRequester = remember { FocusRequester() }
@@ -402,9 +409,18 @@ fun ControllerVideoInfoBottom(
                         action = onShowComments,
                     ),
                 )
+                // 放在最后：不改变既有按钮的位置，遥控器用户的按键习惯不受影响
+                add(
+                    ControllerIcon(
+                        icon = R.drawable.baseline_arrow_back_24,
+                        description = "返回",
+                        action = onBackButton,
+                    ),
+                )
             }
 
-        Row(
+        // 非 PGC 共 10 个按钮，窄屏（车机横屏、手机）一行放不下时自动换行，保证每个按钮都可见可点
+        FlowRow(
             modifier =
                 Modifier
                     .fillMaxWidth()
@@ -417,7 +433,8 @@ fun ControllerVideoInfoBottom(
                         }
                         false
                     }.padding(horizontal = 24.dp, vertical = 8.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.Start),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             icons.forEach { item ->
                 key(item.description) {
@@ -672,6 +689,7 @@ private fun ControllerVideoInfoPreview() {
             onGoToUpPage = {},
             onShowInteraction = {},
             onShowComments = {},
+            onBackButton = {},
         )
     }
 }

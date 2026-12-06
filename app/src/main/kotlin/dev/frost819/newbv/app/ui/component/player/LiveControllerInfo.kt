@@ -68,6 +68,8 @@ import kotlinx.coroutines.delay
  * @param onGoToUpPage 跳转 UP 主主页回调
  * @param onDanmakuSwitchChange 弹幕开关回调
  * @param onShowSettings 打开设置回调
+ * @param onBackButton 底部返回按钮点击回调。供没有系统返回键可用的设备（如隐藏了虚拟导航栏的车机）
+ *   直接退出播放器，不经过遥控器返回键的二次确认
  */
 @Composable
 fun LiveControllerInfo(
@@ -84,6 +86,7 @@ fun LiveControllerInfo(
     onGoToUpPage: () -> Unit,
     onDanmakuSwitchChange: () -> Unit,
     onShowSettings: () -> Unit,
+    onBackButton: () -> Unit,
 ) {
     Box(modifier = modifier.fillMaxSize()) {
         AnimatedVisibility(
@@ -117,6 +120,7 @@ fun LiveControllerInfo(
                 onGoToUpPage = onGoToUpPage,
                 onDanmakuSwitchChange = onDanmakuSwitchChange,
                 onShowSettings = onShowSettings,
+                onBackButton = onBackButton,
             )
         }
     }
@@ -223,6 +227,7 @@ private fun LiveControllerInfoBottom(
     onGoToUpPage: () -> Unit,
     onDanmakuSwitchChange: () -> Unit,
     onShowSettings: () -> Unit,
+    onBackButton: () -> Unit,
 ) {
     val buttonsFocusRequester = remember { FocusRequester() }
 
@@ -254,6 +259,8 @@ private fun LiveControllerInfoBottom(
                     ),
                 )
                 add(LiveControllerIcon(R.drawable.settings_24px, "打开设置", onShowSettings))
+                // 放在最后：不改变既有按钮的位置，遥控器用户的按键习惯不受影响
+                add(LiveControllerIcon(R.drawable.baseline_arrow_back_24, "返回", onBackButton))
             }
 
         Row(

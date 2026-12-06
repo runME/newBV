@@ -277,10 +277,13 @@ fun VideoPlayerScreen(
         }
     }
 
+    // 退出播放器：遥控器返回键走二次确认，屏幕上的返回按钮直接退出
+    val exitPlayer: () -> Unit = { navController.popBackStack() }
+
     // 双击退出：TV 遥控器（Controller onExit）和非 TV（BackHandler）共用同一计时器
     val handleBack =
         rememberDoublePressExit(
-            onExit = { navController.popBackStack() },
+            onExit = exitPlayer,
             message = "再按一次退出播放",
         )
     BackHandler { handleBack() }
@@ -303,6 +306,10 @@ fun VideoPlayerScreen(
         onExit = {
             logger.info { "[PLAYBACK] exit aid=${uiState.aid}, cid=${uiState.cid}" }
             handleBack()
+        },
+        onBackButton = {
+            logger.info { "[PLAYBACK] back button aid=${uiState.aid}, cid=${uiState.cid}" }
+            exitPlayer()
         },
         onGoTime = { time ->
             logger.info { "[PLAYBACK] seek aid=${uiState.aid}, cid=${uiState.cid}, positionMs=$time" }

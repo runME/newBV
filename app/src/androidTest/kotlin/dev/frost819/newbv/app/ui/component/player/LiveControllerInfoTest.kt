@@ -4,9 +4,13 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.click
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performTouchInput
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import com.google.common.truth.Truth.assertThat
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -26,6 +30,7 @@ class LiveControllerInfoTest {
         title: String,
         areaName: String = "",
         onlineCount: String,
+        onBackButton: () -> Unit = {},
     ) {
         composeRule.setContent {
             TvMaterialTheme {
@@ -43,6 +48,7 @@ class LiveControllerInfoTest {
                         onGoToUpPage = {},
                         onDanmakuSwitchChange = {},
                         onShowSettings = {},
+                        onBackButton = onBackButton,
                     )
                 }
             }
@@ -63,6 +69,17 @@ class LiveControllerInfoTest {
         setContent(title = "标题", onlineCount = "")
 
         composeRule.onNodeWithText("人气", substring = true).assertDoesNotExist()
+    }
+
+    @Test
+    fun back_button_click_invokesCallback() {
+        var backClicks = 0
+        setContent(title = "标题", onlineCount = "1", onBackButton = { backClicks++ })
+
+        // 车机等触屏场景：没有系统返回键，靠点击屏幕上的返回按钮退出
+        composeRule.onNodeWithContentDescription("返回").performTouchInput { click() }
+
+        assertThat(backClicks).isEqualTo(1)
     }
 
     @Test
