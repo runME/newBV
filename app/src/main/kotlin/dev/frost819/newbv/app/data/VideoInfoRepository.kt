@@ -4,13 +4,23 @@ import dev.frost819.newbv.app.entity.player.VideoListItem
 import dev.frost819.newbv.biliapi.entity.ApiType
 import dev.frost819.newbv.biliapi.entity.video.RelatedVideo
 import dev.frost819.newbv.biliapi.entity.video.VideoDetail
+import dev.frost819.newbv.biliapi.entity.video.VideoPage
 import dev.frost819.newbv.biliapi.repositories.VideoDetailRepository
 import dev.frost819.newbv.core.log.Loggers
+import dev.frost819.newbv.core.util.onFailureExceptCancellation
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import java.util.concurrent.ConcurrentHashMap
 import javax.inject.Inject
 import javax.inject.Singleton
+
+/** 给播放列表补分 P 时的最大并发请求数：并发太高容易触发 B 站风控。 */
+private const val UGC_PAGES_CONCURRENCY = 3
 
 /**
  * 视频共享状态（播放器与详情页同步）。
@@ -73,6 +83,14 @@ class VideoInfoRepository
         private var latestDetailRequestAid = 0L
 
         /**
+         * 查过 分 P 的视频：aid → 分 P 列表（空列表表示只有一个分 P）。
+         *
+         * 播放器每次切集都会补一次分 P，缓存后不必对同一个视频反复请求。
+         * 请求在 IO 线程发起、列表在主线程替换，所以用并发容器。
+         */
+        private val ugcPagesByAid = ConcurrentHashMap<Long, List<VideoPage>>()
+
+        /**
          * 更新视频详情（同步相关视频和共享状态）。
          *
          * 供详情页 ViewModel 在加载完成后调用，确保播放器页面能获取相关视频数据。
@@ -126,7 +144,7 @@ class VideoInfoRepository
                     )
                 }
                 logger.info { "Loaded video detail: aid=$aid, related=${detail.relatedVideos.size}" }
-            }.onFailure { e ->
+            }.onFailureExceptCancellation { e ->
                 logger.error(e) { "Failed to load video detail: aid=$aid" }
             }
         }
@@ -154,7 +172,7 @@ class VideoInfoRepository
                     cid = cid,
                     preferApiType = preferApiType,
                 )
-            }.onFailure { e ->
+            }.onFailureExceptCancellation { e ->
                 logger.error(e) { "Failed to get online total: aid=$aid, cid=$cid" }
             }.getOrNull()
 
@@ -165,25 +183,65 @@ class VideoInfoRepository
          */
         fun updateVideoList(items: List<VideoListItem>) {
             _videoList.update { items }
+            // 不在列表里的视频不再需要分 P 缓存
+            ugcPagesByAid.keys.retainAll(items.mapTo(mutableSetOf()) { it.aid })
         }
 
         /**
-         * 为列表中的每个视频加载 UGC 分 P 信息。
+         * 给播放列表里的 UGC 视频补上分 P 信息，供自动连播和列表展开使用。
          *
-         * 仅对有多分 P 的视频生效。
+         * 当前视频直接复用已加载的详情；番剧分集和查过的视频不再请求；其余视频并发请求
+         * （限 [UGC_PAGES_CONCURRENCY]）。请求期间列表可能被替换，结果以合并时仍在列表里的视频为准。
          *
          * @param preferApiType 接口类型
          */
         suspend fun updateUgcPages(preferApiType: ApiType) {
-            _videoList.update { oldList ->
-                oldList.map { item ->
-                    runCatching {
-                        val pages = videoDetailRepository.getUgcPages(aid = item.aid, preferApiType = preferApiType)
-                        if (pages.size > 1) item.copy(ugcPages = pages) else item
-                    }.getOrElse { item }
+            val aids = _videoList.value.mapTo(mutableSetOf()) { it.aid }
+            // 详情里带有全部分 P，当前视频不用再查
+            _videoDetail.value?.takeIf { it.aid in aids }?.let { detail ->
+                if (!ugcPagesByAid.containsKey(detail.aid)) ugcPagesByAid[detail.aid] = detail.pages
+            }
+
+            val pendingAids =
+                _videoList.value
+                    .filter { it.epid == null && it.ugcPages == null && !ugcPagesByAid.containsKey(it.aid) }
+                    .map { it.aid }
+            if (pendingAids.isNotEmpty()) {
+                val semaphore = Semaphore(UGC_PAGES_CONCURRENCY)
+                coroutineScope {
+                    pendingAids.forEach { aid ->
+                        launch {
+                            semaphore.withPermit {
+                                // 请求失败时不记缓存，下次切集再试
+                                fetchUgcPages(aid, preferApiType)?.let { pages -> ugcPagesByAid[aid] = pages }
+                            }
+                        }
+                    }
+                }
+            }
+
+            _videoList.update { current ->
+                current.map { item ->
+                    val pages = ugcPagesByAid[item.aid]
+                    if (item.ugcPages == null && pages != null && pages.size > 1) {
+                        item.copy(ugcPages = pages)
+                    } else {
+                        item
+                    }
                 }
             }
         }
+
+        /** 查询单个视频的分 P；失败时返回 null 并记日志。 */
+        private suspend fun fetchUgcPages(
+            aid: Long,
+            preferApiType: ApiType,
+        ): List<VideoPage>? =
+            runCatching {
+                videoDetailRepository.getUgcPages(aid = aid, preferApiType = preferApiType)
+            }.onFailureExceptCancellation { e ->
+                logger.warn(e) { "Failed to load ugc pages: aid=$aid" }
+            }.getOrNull()
 
         /**
          * 更新播放历史（仅历史字段，不影响交互状态）。
@@ -231,6 +289,7 @@ class VideoInfoRepository
         /** 重置所有状态。 */
         fun reset() {
             latestDetailRequestAid = 0L
+            ugcPagesByAid.clear()
             _videoList.update { emptyList() }
             _videoDetail.update { null }
             _relatedVideos.update { emptyList() }

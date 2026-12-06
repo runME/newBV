@@ -16,6 +16,7 @@ import io.mockk.coVerify
 import io.mockk.mockk
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
@@ -54,6 +55,7 @@ class VideoInfoRepositoryTest {
         relatedVideos: List<RelatedVideo> = emptyList(),
         history: VideoDetail.History = VideoDetail.History(0, 0),
         aid: Long = 1L,
+        pages: List<VideoPage> = emptyList(),
     ): VideoDetail =
         VideoDetail(
             bvid = "BV1xx",
@@ -65,7 +67,7 @@ class VideoInfoRepositoryTest {
             description = "",
             stat = VideoDetail.Stat(0, 0, 0, 0, 0, 0, 0, 0),
             author = Author(0, "", ""),
-            pages = emptyList(),
+            pages = pages,
             ugcSeason = null,
             relatedVideos = relatedVideos,
             redirectToEp = false,
@@ -311,12 +313,12 @@ class VideoInfoRepositoryTest {
         }
 
     @Test
-    fun `updateUgcPages failure leaves item unchanged`() =
+    fun `updateUgcPages failure leaves item unchanged and is retried on the next call`() =
         runTest(testDispatcher) {
             val items = listOf(VideoListItem(aid = 1, cid = 10, title = "视频1"))
             repository.updateVideoList(items)
             advanceUntilIdle()
-
+            val pages = twoPages()
             coEvery { videoDetailRepository.getUgcPages(any(), any()) } throws RuntimeException("error")
 
             repository.updateUgcPages(preferApiType = ApiType.Web)
@@ -324,6 +326,166 @@ class VideoInfoRepositoryTest {
 
             assertThat(repository.videoList.value[0].ugcPages).isNull()
             assertThat(repository.videoList.value[0].title).isEqualTo("视频1")
+
+            // 失败不能当成「没有子分 P」记下来，下次切集要重试
+            coEvery { videoDetailRepository.getUgcPages(any(), any()) } returns pages
+            repository.updateUgcPages(preferApiType = ApiType.Web)
+            advanceUntilIdle()
+
+            assertThat(repository.videoList.value[0].ugcPages).hasSize(2)
+        }
+
+    private fun twoPages(): List<VideoPage> =
+        listOf(
+            VideoPage(cid = 10L, index = 1, title = "P1", duration = 60, dimension = Dimension(1920, 1080)),
+            VideoPage(cid = 20L, index = 2, title = "P2", duration = 120, dimension = Dimension(1920, 1080)),
+        )
+
+    @Test
+    fun `updateUgcPages reuses the pages of the loaded detail without a request`() =
+        runTest(testDispatcher) {
+            repository.updateVideoList(listOf(VideoListItem(aid = 1, cid = 10, title = "视频1")))
+            repository.updateVideoDetail(fakeVideoDetail(pages = twoPages()))
+            coEvery { videoDetailRepository.getUgcPages(any(), any()) } returns twoPages()
+
+            repository.updateUgcPages(preferApiType = ApiType.Web)
+            advanceUntilIdle()
+
+            assertThat(repository.videoList.value[0].ugcPages).hasSize(2)
+            coVerify(exactly = 0) { videoDetailRepository.getUgcPages(any(), any()) }
+        }
+
+    @Test
+    fun `updateUgcPages skips bangumi episodes and videos that already have pages`() =
+        runTest(testDispatcher) {
+            repository.updateVideoList(
+                listOf(
+                    VideoListItem(aid = 1, cid = 10, title = "番剧分集", epid = 100),
+                    VideoListItem(aid = 2, cid = 20, title = "已知分P", ugcPages = twoPages()),
+                    VideoListItem(aid = 3, cid = 30, title = "待查"),
+                ),
+            )
+            coEvery { videoDetailRepository.getUgcPages(any(), any()) } returns twoPages()
+
+            repository.updateUgcPages(preferApiType = ApiType.Web)
+            advanceUntilIdle()
+
+            coVerify(exactly = 1) { videoDetailRepository.getUgcPages(3L, ApiType.Web) }
+            assertThat(repository.videoList.value[0].ugcPages).isNull()
+        }
+
+    @Test
+    fun `updateUgcPages does not request the same video twice`() =
+        runTest(testDispatcher) {
+            repository.updateVideoList(
+                listOf(
+                    VideoListItem(aid = 1, cid = 10, title = "视频1"),
+                    VideoListItem(aid = 2, cid = 20, title = "视频2"),
+                ),
+            )
+            coEvery { videoDetailRepository.getUgcPages(any(), any()) } returns twoPages()
+
+            // 播放器每切一集都会补一次分 P：第二次不应再发请求
+            repository.updateUgcPages(preferApiType = ApiType.Web)
+            repository.updateUgcPages(preferApiType = ApiType.Web)
+            advanceUntilIdle()
+
+            coVerify(exactly = 2) { videoDetailRepository.getUgcPages(any(), any()) }
+            assertThat(repository.videoList.value.map { it.ugcPages?.size }).containsExactly(2, 2)
+        }
+
+    @Test
+    fun `updateUgcPages forgets cached pages of videos that left the list`() =
+        runTest(testDispatcher) {
+            repository.updateVideoList(listOf(VideoListItem(aid = 1, cid = 10, title = "视频1")))
+            coEvery { videoDetailRepository.getUgcPages(any(), any()) } returns twoPages()
+            repository.updateUgcPages(preferApiType = ApiType.Web)
+            advanceUntilIdle()
+
+            // 换成另一个播放列表后再换回来，缓存已清，重新请求
+            repository.updateVideoList(listOf(VideoListItem(aid = 9, cid = 90, title = "视频9")))
+            repository.updateVideoList(listOf(VideoListItem(aid = 1, cid = 10, title = "视频1")))
+            repository.updateUgcPages(preferApiType = ApiType.Web)
+            advanceUntilIdle()
+
+            coVerify(exactly = 2) { videoDetailRepository.getUgcPages(1L, ApiType.Web) }
+        }
+
+    @Test
+    fun `updateUgcPages limits how many requests run at once`() =
+        runTest(testDispatcher) {
+            repository.updateVideoList((1L..5L).map { VideoListItem(aid = it, cid = it * 10, title = "视频$it") })
+            val started = mutableListOf<Long>()
+            val gates = (1L..5L).associateWith { CompletableDeferred<Unit>() }
+            coEvery { videoDetailRepository.getUgcPages(any(), any()) } coAnswers {
+                val aid = firstArg<Long>()
+                started += aid
+                gates.getValue(aid).await()
+                twoPages()
+            }
+
+            val job = launch { repository.updateUgcPages(preferApiType = ApiType.Web) }
+            runCurrent()
+            assertThat(started).containsExactly(1L, 2L, 3L).inOrder()
+
+            gates.getValue(1L).complete(Unit)
+            runCurrent()
+            assertThat(started).containsExactly(1L, 2L, 3L, 4L).inOrder()
+
+            gates.values.forEach { it.complete(Unit) }
+            job.join()
+            assertThat(started).hasSize(5)
+        }
+
+    @Test
+    fun `updateUgcPages applies results to the list present when requests finish`() =
+        runTest(testDispatcher) {
+            repository.updateVideoList(
+                listOf(
+                    VideoListItem(aid = 1, cid = 10, title = "视频1"),
+                    VideoListItem(aid = 2, cid = 20, title = "视频2"),
+                ),
+            )
+            val slowResponse = CompletableDeferred<Unit>()
+            coEvery { videoDetailRepository.getUgcPages(any(), any()) } coAnswers {
+                if (firstArg<Long>() == 1L) slowResponse.await()
+                twoPages()
+            }
+
+            val job = launch { repository.updateUgcPages(preferApiType = ApiType.Web) }
+            runCurrent()
+            // 请求期间用户换了播放列表：还在列表里的视频拿到分 P，新视频不受影响
+            repository.updateVideoList(
+                listOf(
+                    VideoListItem(aid = 1, cid = 10, title = "改了标题"),
+                    VideoListItem(aid = 9, cid = 90, title = "视频9"),
+                ),
+            )
+            slowResponse.complete(Unit)
+            job.join()
+
+            val list = repository.videoList.value
+            assertThat(list.map { it.aid }).containsExactly(1L, 9L).inOrder()
+            assertThat(list[0].title).isEqualTo("改了标题")
+            assertThat(list[0].ugcPages).hasSize(2)
+            assertThat(list[1].ugcPages).isNull()
+        }
+
+    @Test
+    fun `updateUgcPages is cancelled together with the caller`() =
+        runTest(testDispatcher) {
+            repository.updateVideoList((1L..5L).map { VideoListItem(aid = it, cid = it * 10, title = "视频$it") })
+            coEvery { videoDetailRepository.getUgcPages(any(), any()) } coAnswers {
+                CompletableDeferred<List<VideoPage>>().await()
+            }
+
+            val job = launch { repository.updateUgcPages(preferApiType = ApiType.Web) }
+            runCurrent()
+            job.cancelAndJoin()
+
+            // 取消后不再发起剩余请求，列表保持原样
+            coVerify(exactly = 3) { videoDetailRepository.getUgcPages(any(), any()) }
+            assertThat(repository.videoList.value.all { it.ugcPages == null }).isTrue()
         }
 
     // ── updateHistory ────────────────────────────────────────────────

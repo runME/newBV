@@ -179,10 +179,19 @@ class VideoDetailRepository(
             )
         }
 
+    /**
+     * 获取 UGC 视频的分 P 列表。
+     *
+     * @param aid 视频 AV 号
+     * @param preferApiType 接口类型
+     * @return 分 P 列表，只有一个分 P 时是单元素列表；请求失败时为 null。
+     *   「失败」与「没有子分 P」要区分开，调用方据此决定下次是否重试
+     * @throws CancellationException 协程被取消时原样抛出
+     */
     suspend fun getUgcPages(
         aid: Long,
         preferApiType: ApiType,
-    ): List<VideoPage> =
+    ): List<VideoPage>? =
         try {
             when (preferApiType) {
                 ApiType.Web -> {
@@ -211,7 +220,7 @@ class VideoDetailRepository(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Throwable) {
-            emptyList()
+            null
         }
 
     /**

@@ -521,7 +521,7 @@ class VideoDetailRepositoryUnitTest {
             coEvery { BiliHttpApi.getVideoInfo(any(), any()) } returns
                 BiliResponse(code = 0, message = "", data = videoInfo)
 
-            val result = repository.getUgcPages(aid = AID, preferApiType = ApiType.Web)
+            val result = requireNotNull(repository.getUgcPages(aid = AID, preferApiType = ApiType.Web))
 
             assertThat(result).hasSize(2)
             assertThat(result[0].cid).isEqualTo(1051761130L)
@@ -562,7 +562,7 @@ class VideoDetailRepositoryUnitTest {
                         ),
                 )
 
-            val result = repository.getUgcPages(aid = AID, preferApiType = ApiType.Web)
+            val result = requireNotNull(repository.getUgcPages(aid = AID, preferApiType = ApiType.Web))
 
             assertThat(result).isEmpty()
         }
@@ -585,21 +585,22 @@ class VideoDetailRepositoryUnitTest {
         }
 
     @Test
-    fun `getUgcPages Web returns empty list when API throws`() =
+    fun `getUgcPages Web returns null when API throws`() =
         runTest {
             coEvery { BiliHttpApi.getVideoInfo(any(), any()) } throws RuntimeException("network error")
 
             val result = repository.getUgcPages(aid = AID, preferApiType = ApiType.Web)
 
-            assertThat(result).isEmpty()
+            // 失败与「没有子分 P」（空列表）要能区分
+            assertThat(result).isNull()
         }
 
     @Test
-    fun `getUgcPages App returns empty list when channel is null`() =
+    fun `getUgcPages App returns null when channel is null`() =
         runTest {
             val result = repository.getUgcPages(aid = AID, preferApiType = ApiType.App)
 
-            assertThat(result).isEmpty()
+            assertThat(result).isNull()
         }
 
     // ------------------------------------------------------------------
