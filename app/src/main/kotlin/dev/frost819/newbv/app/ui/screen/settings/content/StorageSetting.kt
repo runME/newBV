@@ -19,6 +19,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -63,7 +64,7 @@ fun StorageSetting(modifier: Modifier = Modifier) {
     var loading by remember { mutableStateOf(false) }
     var cacheSize by remember { mutableLongStateOf(0L) }
     var crashLogsSize by remember { mutableLongStateOf(0L) }
-    var cacheThreshold by remember { mutableStateOf(Prefs.cacheThreshold) }
+    var cacheThreshold by remember { mutableIntStateOf(Prefs.cacheThreshold) }
     var autoCleanEnabled by remember { mutableStateOf(Prefs.cacheAutoClean) }
 
     var showClearDialog by remember { mutableStateOf(false) }

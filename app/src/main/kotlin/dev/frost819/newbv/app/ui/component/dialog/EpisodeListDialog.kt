@@ -18,7 +18,7 @@ import androidx.compose.material.icons.outlined.Apps
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -175,7 +175,7 @@ fun <T> EpisodeListDialog(
     onSelect: (T) -> Unit,
 ) {
     val pageCount = (entries.size + pageSize - 1) / pageSize
-    var selectedTab by remember { mutableStateOf(0) }
+    var selectedTab by remember { mutableIntStateOf(0) }
     val dialogFocusRequester = remember { FocusRequester() }
     val tabFocusRequester = remember { FocusRequester() }
 

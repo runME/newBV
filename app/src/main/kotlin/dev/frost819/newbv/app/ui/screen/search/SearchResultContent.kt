@@ -74,6 +74,7 @@ import dev.frost819.newbv.biliapi.repositories.SearchType
 import dev.frost819.newbv.core.focus.touchClickable
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filter
+import java.util.Locale
 
 private val searchTypeLabels =
     mapOf(
@@ -274,7 +275,7 @@ fun SearchResultContent(
                                         seasonId = p.seasonId,
                                         title = p.title.removeHtmlTags(),
                                         cover = p.cover,
-                                        rating = if (p.star > 0) String.format("%.1f", p.star) else null,
+                                        rating = if (p.star > 0) String.format(Locale.US, "%.1f", p.star) else null,
                                     ),
                                 onClick = {
                                     navController.navigate(

@@ -12,6 +12,7 @@ import dev.frost819.newbv.app.viewmodel.player.VideoPlayerDanmakuMenuItem
 import dev.frost819.newbv.danmaku.config.DanmakuState
 import dev.frost819.newbv.data.datastore.DanmakuType
 import java.text.NumberFormat
+import java.util.Locale
 
 /**
  * 弹幕设置面板。
@@ -110,7 +111,8 @@ fun DanmakuMenuList(
                     value = currentSpeedFactor,
                     step = 0.1f,
                     range = 0.2f..5f,
-                    text = "${String.format("%.1f", currentSpeedFactor)}x",
+                    // 显式指定区域：默认区域可能输出非 ASCII 数字与小数点，与菜单其它数值不一致
+                    text = "${String.format(Locale.US, "%.1f", currentSpeedFactor)}x",
                     onValueChange = onDanmakuSpeedFactorChange,
                     onFocusBackToParent = backToMenu,
                 )
@@ -148,9 +150,11 @@ fun DanmakuMenuList(
  * @param visibleItems 可见的屏蔽项；直播侧无 weight/ai_flag、无 mode 7-9、不经合并，
  *   只传实际生效的项（屏蔽彩色弹幕、账号屏蔽规则）
  * @param userFilterRuleCount 已加载的账号云端屏蔽规则数，>0 时在「开启」后展示
+ * @param modifier 修饰符
  */
 @Composable
 fun DanmakuFilterMenuList(
+    modifier: Modifier = Modifier,
     currentBlockColorfulEnabled: Boolean = false,
     currentBlockRepeatEnabled: Boolean = false,
     currentBlockByUserFilterEnabled: Boolean = true,
@@ -159,10 +163,9 @@ fun DanmakuFilterMenuList(
     onDanmakuBlockRepeatEnabledChange: (Boolean) -> Unit = {},
     onDanmakuBlockByUserFilterEnabledChange: (Boolean) -> Unit = {},
     onDanmakuAiCloudLevelChange: (Int) -> Unit = {},
+    onFocusStateChange: (MenuFocusState) -> Unit,
     visibleItems: List<VideoPlayerDanmakuFilterMenuItem> = VideoPlayerDanmakuFilterMenuItem.entries,
     userFilterRuleCount: Int = 0,
-    onFocusStateChange: (MenuFocusState) -> Unit,
-    modifier: Modifier = Modifier,
 ) {
     PlayerThreeLevelMenu(
         modifier = modifier,

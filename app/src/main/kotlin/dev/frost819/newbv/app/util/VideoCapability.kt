@@ -1,8 +1,10 @@
 package dev.frost819.newbv.app.util
 
 import android.content.Context
+import androidx.annotation.OptIn
 import androidx.media3.common.C
 import androidx.media3.common.Format
+import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.RendererCapabilities
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.mediacodec.MediaCodecUtil
@@ -65,6 +67,7 @@ interface VideoCapabilityProvider {
  * @param support [MediaCodecVideoRenderer.supportsFormat] 返回的能力位掩码
  * @return 是否值得尝试解码
  */
+@OptIn(UnstableApi::class)
 internal fun isOptimisticallyDecodable(support: Int): Boolean {
     val formatSupport = RendererCapabilities.getFormatSupport(support)
     return formatSupport == C.FORMAT_HANDLED || formatSupport == C.FORMAT_EXCEEDS_CAPABILITIES
@@ -80,7 +83,11 @@ internal fun isOptimisticallyDecodable(support: Int): Boolean {
  *
  * @param context 应用上下文（查询系统解码器能力）。
  * @param useSoftwareDecoder 是否按软件解码选择器判定；默认读取用户偏好。测试可注入固定值。
+ *
+ * 实现依赖 Media3 的 `UnstableApi`。它不是 Kotlin 的 `RequiresOptIn` 注解，`kotlin.OptIn` 对它无效，
+ * 因此这里使用 `androidx.annotation.OptIn`。
  */
+@OptIn(UnstableApi::class)
 class MediaCodecVideoCapabilityProvider(
     private val context: Context,
     private val useSoftwareDecoder: () -> Boolean = { Prefs.enableSoftwareVideoDecoder },

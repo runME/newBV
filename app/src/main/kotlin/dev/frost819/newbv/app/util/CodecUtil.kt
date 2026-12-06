@@ -5,6 +5,7 @@ import android.media.MediaCodecList
 import android.os.Build
 import android.util.Log
 import android.util.Range
+import androidx.annotation.RequiresApi
 import androidx.core.util.toRange
 
 private const val TAG = "CodecUtil"
@@ -90,17 +91,19 @@ data class CodecInfoData(
                 colorFormats =
                     runCatching { capabilities.colorFormats?.toList().orEmpty() }
                         .getOrDefault(emptyList()),
+                // 音视频 codec 各自只有一类 capabilities 非空，另一类为 null；
+                // 保留 runCatching：个别厂商 ROM 读取 capabilities 会抛异常
                 audioBitrateRange =
                     runCatching {
-                        with(capabilities.audioCapabilities.bitrateRange) { lower..upper }
+                        capabilities.audioCapabilities?.bitrateRange?.let { it.lower..it.upper }
                     }.getOrNull(),
                 videoBitrateRange =
                     runCatching {
-                        with(capabilities.videoCapabilities.bitrateRange) { lower..upper }
+                        capabilities.videoCapabilities?.bitrateRange?.let { it.lower..it.upper }
                     }.getOrNull(),
                 videoFrame =
                     runCatching {
-                        with(capabilities.videoCapabilities.supportedFrameRates) { lower..upper }
+                        capabilities.videoCapabilities?.supportedFrameRates?.let { it.lower..it.upper }
                     }.getOrNull(),
                 supportedFrameRates =
                     runCatching {
@@ -211,8 +214,9 @@ private fun MediaCodecInfo.getSupportedFrameRates(): List<SupportedFrameRate> =
     resolutions.map { (width, height) ->
         val frameRates =
             runCatching {
-                val videoCapabilities = getCapabilitiesForType(supportedTypes.first()).videoCapabilities
-                videoCapabilities.getSupportedFrameRatesFor(width, height)
+                getCapabilitiesForType(supportedTypes.first())
+                    .videoCapabilities
+                    ?.getSupportedFrameRatesFor(width, height)
             }.getOrNull()
         SupportedFrameRate(
             resolution = width to height,
@@ -221,12 +225,19 @@ private fun MediaCodecInfo.getSupportedFrameRates(): List<SupportedFrameRate> =
         )
     }
 
+/**
+ * 各分辨率下实际可达的帧率范围。
+ *
+ * `getAchievableFrameRatesFor` 是 API 23 才有的方法，调用方必须先做版本判断。
+ */
+@RequiresApi(Build.VERSION_CODES.M)
 private fun MediaCodecInfo.getAchievableFrameRates(): List<SupportedFrameRate> =
     resolutions.map { (width, height) ->
         val frameRates =
             runCatching {
-                val videoCapabilities = getCapabilitiesForType(supportedTypes.first()).videoCapabilities
-                videoCapabilities.getAchievableFrameRatesFor(width, height)
+                getCapabilitiesForType(supportedTypes.first())
+                    .videoCapabilities
+                    ?.getAchievableFrameRatesFor(width, height)
             }.getOrNull()
         SupportedFrameRate(
             resolution = width to height,

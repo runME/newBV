@@ -1,9 +1,12 @@
 package dev.frost819.newbv.player
 
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 
 /**
  * 将毫秒时间戳格式化为 mm:ss 字符串。
+ *
+ * 固定使用 [Locale.ROOT]，避免默认区域输出非 ASCII 数字。
  *
  * @return 格式化后的时间字符串，负值返回 "..."
  */
@@ -12,6 +15,7 @@ fun Long.formatMinSec(): String =
         "..."
     } else {
         String.format(
+            Locale.ROOT,
             "%02d:%02d",
             TimeUnit.MILLISECONDS.toMinutes(this),
             TimeUnit.MILLISECONDS.toSeconds(this) -

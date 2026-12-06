@@ -37,15 +37,15 @@ import dev.frost819.newbv.core.focus.touchClickable
  *
  * @param data 卡片数据。
  * @param onClick 点击回调。
+ * @param modifier 修饰符。
  * @param onGoToDetailPage 跳转详情页回调（长按或菜单键）。
- * @param modifier Modifier。
  */
 @Composable
 fun SeasonCard(
     data: SeasonCardData,
     onClick: () -> Unit,
-    onGoToDetailPage: () -> Unit = {},
     modifier: Modifier = Modifier,
+    onGoToDetailPage: () -> Unit = {},
 ) {
     Surface(
         modifier = modifier.touchClickable(onClick = onClick),

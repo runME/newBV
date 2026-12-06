@@ -1,5 +1,7 @@
 package dev.frost819.newbv.app.ui.component.livecard
 
+import java.util.Locale
+
 /**
  * 直播卡片数据。
  *
@@ -29,9 +31,17 @@ data class LiveRoomCardData(
     val watchedString: String,
 )
 
+/**
+ * 格式化人气值。
+ *
+ * 万 / 亿以上的数值保留一位小数，固定使用 [Locale.US]：默认区域可能输出非 ASCII 数字与小数点。
+ *
+ * @param online 人气值。
+ * @return 形如 `"1.2万"`、`"3.4亿"` 的文案；不足一万时为原数值。
+ */
 fun formatOnlineCount(online: Int): String =
     when {
-        online >= 10_000_000 -> String.format("%.1f亿", online / 10_000_000.0)
-        online >= 10_000 -> String.format("%.1f万", online / 10_000.0)
+        online >= 10_000_000 -> String.format(Locale.US, "%.1f亿", online / 10_000_000.0)
+        online >= 10_000 -> String.format(Locale.US, "%.1f万", online / 10_000.0)
         else -> online.toString()
     }

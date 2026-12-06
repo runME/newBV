@@ -29,8 +29,8 @@ import dev.frost819.newbv.core.focus.touchClickable
  * @param icon 按钮图标。
  * @param highlighted 是否为激活态（如已关注、已点赞），激活态使用主题色容器。
  * @param onClick 点击回调。
- * @param onLongClick 长按回调，默认无。
  * @param modifier 外部修饰符，用于焦点绑定与布局。
+ * @param onLongClick 长按回调，默认无。
  */
 @Composable
 fun UpActionButton(
@@ -38,8 +38,8 @@ fun UpActionButton(
     icon: ImageVector,
     highlighted: Boolean,
     onClick: () -> Unit,
-    onLongClick: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
+    onLongClick: (() -> Unit)? = null,
 ) {
     Surface(
         // 不要在外层用 .clip()：它会裁剪掉 Surface 内部的聚焦放大，导致漂浮被裁切

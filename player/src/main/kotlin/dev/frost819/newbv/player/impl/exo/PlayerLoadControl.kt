@@ -1,5 +1,6 @@
 package dev.frost819.newbv.player.impl.exo
 
+import androidx.annotation.OptIn
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.DefaultLoadControl
 
@@ -18,6 +19,9 @@ import androidx.media3.exoplayer.DefaultLoadControl
  * 两者取先到者：[DefaultLoadControl.Builder.setPrioritizeTimeOverSizeThresholds] 置 `false`，
  * 保证字节预算生效（否则时间窗未满足时会继续加载、继续占内存）。
  * 直播同样走该策略：缓冲越小越贴近直播边缘，也降低 `BEHIND_LIVE_WINDOW` 概率。
+ *
+ * Media3 的 `UnstableApi` 不是 Kotlin 的 `RequiresOptIn` 注解，`kotlin.OptIn` 对它无效
+ * （编译器会告警、lint 的 `UnsafeOptInUsageError` 也不会放行），必须使用 `androidx.annotation.OptIn`。
  */
 @OptIn(UnstableApi::class)
 internal object PlayerLoadControl {

@@ -395,9 +395,9 @@ private fun SeasonActionButton(
     text: String,
     icon: ImageVector,
     highlighted: Boolean,
-    accentColor: Color = MaterialTheme.colorScheme.primary,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
+    accentColor: Color = MaterialTheme.colorScheme.primary,
 ) {
     Surface(
         modifier =

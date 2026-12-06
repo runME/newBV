@@ -81,7 +81,7 @@ fun SearchInputContent(
         // 列 1：搜索框 + 软键盘
         SearchInputColumn(
             focusRequester = focusRequester,
-            searchButtonModifier = Modifier.focusSaverItem(focusSaver, "search_button"),
+            modifier = Modifier.focusSaverItem(focusSaver, "search_button"),
             keyword = uiState.keyword,
             onKeywordChange = { viewModel.updateKeyword(it) },
             onSearch = { onSearch(uiState.keyword) },
@@ -116,7 +116,7 @@ fun SearchInputContent(
 @Composable
 private fun SearchInputColumn(
     focusRequester: FocusRequester,
-    searchButtonModifier: Modifier,
+    modifier: Modifier,
     keyword: String,
     onKeywordChange: (String) -> Unit,
     onSearch: () -> Unit,
@@ -151,7 +151,7 @@ private fun SearchInputColumn(
             )
             SoftKeyboard(
                 firstButtonFocusRequester = focusRequester,
-                searchButtonModifier = searchButtonModifier,
+                searchButtonModifier = modifier,
                 onClick = { onKeywordChange(keyword + it) },
                 onClear = { onKeywordChange("") },
                 onDelete = {

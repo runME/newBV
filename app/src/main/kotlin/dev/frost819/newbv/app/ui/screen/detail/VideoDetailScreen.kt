@@ -37,6 +37,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -235,7 +236,7 @@ private fun VideoDetailContent(
     var showPartListDialog by remember { mutableStateOf(false) }
     var showSeasonListDialog by remember { mutableStateOf(false) }
     var showFavoriteDialog by remember { mutableStateOf(false) }
-    var seasonDialogSectionIndex by remember { mutableStateOf(0) }
+    var seasonDialogSectionIndex by remember { mutableIntStateOf(0) }
     var seasonDialogEpisodes by remember { mutableStateOf<List<Episode>>(emptyList()) }
     var seasonDialogTitle by remember { mutableStateOf("") }
     var showCommentsDialog by remember { mutableStateOf(false) }
