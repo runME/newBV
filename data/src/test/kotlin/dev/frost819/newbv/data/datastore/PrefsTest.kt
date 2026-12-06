@@ -7,7 +7,6 @@ import com.google.common.truth.Truth.assertThat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
@@ -41,6 +40,8 @@ class PrefsTest {
 
     @AfterEach
     fun tearDown() {
+        // 先等后台写入结束，再删 DataStore 文件，否则写入失败会以未捕获异常报到后面的测试里
+        runBlocking { Prefs.awaitPendingWrites() }
         Prefs.resetForTesting()
         tempDir.deleteRecursively()
     }
@@ -460,13 +461,8 @@ class PrefsTest {
         assertThat(HomeTopNavItem.fromCode(999)).isEqualTo(HomeTopNavItem.Dynamics)
     }
 
-    /**
-     * 等待异步写入完成。
-     *
-     * Prefs 的写入是异步的（launchPersist 在 IO 协程执行），
-     * 需要短暂等待确保 DataStore 持久化完成。
-     */
+    /** 等待 Prefs 的异步写入（launchPersist 在 IO 协程执行）全部完成，DataStore 确实落盘。 */
     private suspend fun awaitAsyncWrite() {
-        delay(200)
+        Prefs.awaitPendingWrites()
     }
 }

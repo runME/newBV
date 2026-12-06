@@ -13,7 +13,6 @@ import io.mockk.mockk
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
 import org.junit.jupiter.api.AfterEach
@@ -54,7 +53,8 @@ class SearchHistoryRepositoryImplTest {
 
     @AfterEach
     fun tearDown() {
-        runBlocking { delay(200) }
+        // 先等后台写入结束，再删 DataStore 文件，否则写入失败会以未捕获异常报到后面的测试里
+        runBlocking { Prefs.awaitPendingWrites() }
         Prefs.resetForTesting()
         tempDir.deleteRecursively()
     }

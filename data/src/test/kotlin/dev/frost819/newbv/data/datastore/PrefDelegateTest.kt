@@ -11,7 +11,6 @@ import com.google.common.truth.Truth.assertThat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
@@ -219,7 +218,7 @@ class PrefDelegateTest {
         runBlocking {
             var executed = false
             Prefs.launchPersist { executed = true }
-            delay(200)
+            Prefs.awaitPendingWrites()
             assertThat(executed).isTrue()
         }
 
@@ -254,7 +253,7 @@ class PrefDelegateTest {
             Prefs.cacheThreshold = 300
             Prefs.playerCustomShortcuts = "[{\"key\":\"test\"}]"
 
-            delay(200)
+            Prefs.awaitPendingWrites()
 
             assertThat(Prefs.sid).isEqualTo("test_sid")
             assertThat(Prefs.enableSoftwareVideoDecoder).isTrue()
@@ -271,7 +270,7 @@ class PrefDelegateTest {
     fun `custom buvid3 is preserved across reinit`() =
         runBlocking {
             Prefs.buvid3 = "custom_buvid3_value"
-            delay(200)
+            Prefs.awaitPendingWrites()
 
             Prefs.resetForTesting()
             Prefs.init(dataStore)
