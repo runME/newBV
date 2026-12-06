@@ -8,24 +8,9 @@ import io.grpc.StatusRuntimeException
 import io.grpc.Status as GrpcStatus
 import io.grpc.Status.Code as GrpcStatusCode
 
-// 如果没有设置 java_multiple_files = true; 那么就需要使用下面的代码
-// 这时候生成的代码会将很多 class 放在同一个 class 里面
-// 例如 bilibili.rpc.Status 会被放在 bilibili.rpc.StatusOuterClass$Status 中
-// 这时候直接从 typeUrl 中获取 class 名称是不对的
-
-/*
-@Suppress("UNCHECKED_CAST")
-fun Status.getTypeClass(): Class<Message> {
-    val protoClassName = this.detailsList.first().typeUrl.split("/").last()
-    val splitProtoClassNames = protoClassName.split(".")
-    val nameClass = splitProtoClassNames
-        .subList(0, splitProtoClassNames.size - 1)
-        .joinToString(".") +
-            ".${splitProtoClassNames.last()}OuterClass$${splitProtoClassNames.last()}"
-    return Class.forName(nameClass) as Class<Message>
-}
-*/
-
+// proto 都声明了 java_multiple_files = true，每个消息各自生成一个顶层类，
+// typeUrl 里的全限定类名可以直接拿来 Class.forName。
+// 若去掉该选项，消息会被收进 XxxOuterClass 的嵌套类里，这里就得改写成按 "XxxOuterClass$Xxx" 拼类名。
 @Suppress("UNCHECKED_CAST")
 fun Status.getTypeClass(): Class<Message> {
     val nameClass =
