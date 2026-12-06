@@ -217,6 +217,7 @@ class PrefDelegateTest {
             Prefs.showVideoInfo = false
             Prefs.showPersistentSeek = true
             Prefs.showPlayerDebugInfo = true
+            Prefs.showCommentReplyPreview = true
             Prefs.firstHomeTopNavItem = HomeTopNavItem.Recommend
             Prefs.firstPersonalTopNavItem = PersonalTopNavItem.History
             Prefs.showHotword = false
@@ -229,6 +230,7 @@ class PrefDelegateTest {
             assertThat(Prefs.enableSoftwareVideoDecoder).isTrue()
             assertThat(Prefs.defaultDanmakuScale).isEqualTo(2.0f)
             assertThat(Prefs.showPlayerDebugInfo).isTrue()
+            assertThat(Prefs.showCommentReplyPreview).isTrue()
             assertThat(Prefs.firstHomeTopNavItem).isEqualTo(HomeTopNavItem.Recommend)
             assertThat(Prefs.defaultDanmakuSpeedFactor).isEqualTo(2.0f)
         }

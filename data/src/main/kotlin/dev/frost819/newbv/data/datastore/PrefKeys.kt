@@ -75,6 +75,7 @@ internal object PrefKeys {
     val showPlayerDebugInfo = booleanPreferencesKey("show_player_debug_info")
 
     // ===== 应用界面 =====
+    val showCommentReplyPreview = booleanPreferencesKey("show_comment_reply_preview")
     val density = floatPreferencesKey("density")
     val homeLeftNavItem = intPreferencesKey("home_left_nav")
     val firstHomeTopNavItem = intPreferencesKey("first_home_top_nav")

@@ -376,6 +376,13 @@ object Prefs {
     /** 显示常显进度条。 */
     var showPersistentSeek by pref(PrefKeys.showPersistentSeek, false)
 
+    /**
+     * 评论列表在根评论下直接展示楼中楼预览（最多 3 条）。
+     *
+     * 关闭时楼中楼默认收起，只显示「展开 N 条回复」按钮，避免根评论和回复穿插在一起（#365）。
+     */
+    var showCommentReplyPreview by pref(PrefKeys.showCommentReplyPreview, false)
+
     /** 显示播放器调试信息。 */
     var showPlayerDebugInfo by pref(PrefKeys.showPlayerDebugInfo, false)
 

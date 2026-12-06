@@ -4,6 +4,8 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.background
 import androidx.compose.foundation.focusable
+import androidx.compose.foundation.gestures.animateScrollBy
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -13,13 +15,16 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.ExpandLess
 import androidx.compose.material.icons.outlined.ExpandMore
@@ -34,6 +39,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
@@ -41,6 +47,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
@@ -79,14 +86,27 @@ import dev.frost819.newbv.core.focus.isDpadDown
 import dev.frost819.newbv.core.focus.isDpadLeft
 import dev.frost819.newbv.core.focus.isDpadRight
 import dev.frost819.newbv.core.focus.isDpadUp
+import dev.frost819.newbv.core.focus.isKeyDown
 import dev.frost819.newbv.core.focus.touchClickable
 import dev.frost819.newbv.core.theme.BVTheme
+import dev.frost819.newbv.data.datastore.Prefs
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.launch
 
 /** 楼中楼回复相对根评论的左侧缩进。 */
 private val REPLY_INDENT = 40.dp
+
+/**
+ * 展开后的评论正文限高，约为电视屏高的一半。
+ *
+ * 长评论展开后卡片可能比弹窗还高，限高后正文可以在卡片内滚动，上下还能留出相邻评论作参照。
+ */
+private val EXPANDED_TEXT_MAX_HEIGHT = 260.dp
+
+/** 聚焦展开的正文时，每按一次上下键滚动的距离，相对正文可视高度的比例（留一点重叠）。 */
+private const val TEXT_SCROLL_PAGE_FRACTION = 0.8f
 
 /** 评论弹窗展示模式。 */
 enum class CommentDialogMode {
@@ -102,7 +122,7 @@ enum class CommentDialogMode {
  *
  * 主评论、楼中楼回复与各自分页 footer 使用稳定 key，便于分页追加时维持焦点与滚动位置。
  */
-private sealed interface CommentRow {
+internal sealed interface CommentRow {
     /** 稳定且全局唯一的 LazyColumn key。 */
     val key: String
 
@@ -140,9 +160,16 @@ private sealed interface CommentRow {
  * 楼中楼收起时展示接口自带的预览（条数已由数据层限制）；展开后替换为真实分页回复
  * 与 footer，footer 内的「更多」按钮每次触发一页加载（不随滚动自动加载）。
  *
+ * 楼中楼默认收起，只保留「展开 N 条回复」按钮；开启「楼中楼预览」后，收起态会直接展示接口
+ * 自带的预览（条数已由数据层限制）。
+ *
  * @param commentList 当前排序的评论分页状态
+ * @param showReplyPreview 收起态是否展示楼中楼预览（对应设置「楼中楼预览」）
  */
-private fun buildCommentRows(commentList: CommentListState): List<CommentRow> =
+internal fun buildCommentRows(
+    commentList: CommentListState,
+    showReplyPreview: Boolean,
+): List<CommentRow> =
     buildList {
         commentList.comments.forEach { root ->
             add(CommentRow.MainComment(root))
@@ -158,7 +185,7 @@ private fun buildCommentRows(commentList: CommentListState): List<CommentRow> =
                         replyList.loadMoreError ||
                         replyList.hasMore
                 if (showFooter) add(CommentRow.ReplyFooter(root.rpid))
-            } else if (root.replyCount > 0) {
+            } else if (root.replyCount > 0 && showReplyPreview) {
                 // 收起态直接展示接口预览，避免为预览额外请求第一页
                 commentList.replyPreview(root.rpid).forEach { preview ->
                     add(CommentRow.Reply(rootRpid = root.rpid, comment = preview))
@@ -172,8 +199,8 @@ private fun buildCommentRows(commentList: CommentListState): List<CommentRow> =
  * 视频评论弹窗。
  *
  * 详情页和播放器共用该组件，不创建独立评论路由。主评论热门/最新各自缓存，楼中楼
- * 默认收起；展开时加载第一页，后续分页由 footer 的「更多」按钮手动触发，不随滚动
- * 自动加载。
+ * 默认收起（可在设置「界面 → 楼中楼预览」开启收起态预览）；展开时加载第一页，后续分页由
+ * footer 的「更多」按钮手动触发，不随滚动自动加载。
  *
  * @param aid 视频 AV 号
  * @param mode 弹窗展示模式
@@ -250,6 +277,7 @@ fun CommentsDialog(
                 CommentsContent(
                     state = state,
                     mode = mode,
+                    showReplyPreview = Prefs.showCommentReplyPreview,
                     onRefresh = viewModel::refresh,
                     onSortChange = viewModel::changeSort,
                     onLoadMoreComments = viewModel::loadMoreComments,
@@ -276,10 +304,26 @@ fun CommentsDialog(
     }
 }
 
+/**
+ * 评论弹窗的内容区：标题、排序按钮和评论列表。
+ *
+ * @param state 评论 UI 状态
+ * @param mode 弹窗展示模式，决定列表宽度与卡片是否紧凑
+ * @param showReplyPreview 楼中楼收起时是否展示接口预览
+ * @param onRefresh 刷新评论
+ * @param onSortChange 切换排序
+ * @param onLoadMoreComments 加载下一页主评论
+ * @param onToggleReplies 展开/收起某个根评论的楼中楼
+ * @param onRetryReplies 重试加载失败的楼中楼
+ * @param onLoadMoreReplies 加载楼中楼的下一页
+ * @param onToggleLike 点赞/取消点赞
+ * @param onImageClick 查看评论图片
+ */
 @Composable
-private fun CommentsContent(
+internal fun CommentsContent(
     state: CommentUiState,
     mode: CommentDialogMode,
+    showReplyPreview: Boolean,
     onRefresh: () -> Unit,
     onSortChange: (CommentSort) -> Unit,
     onLoadMoreComments: () -> Unit,
@@ -294,7 +338,10 @@ private fun CommentsContent(
     val hotListState = rememberLazyListState()
     val latestListState = rememberLazyListState()
     val listState = if (state.sort == CommentSort.Hot) hotListState else latestListState
-    val rows = remember(state.commentList) { buildCommentRows(state.commentList) }
+    val rows =
+        remember(state.commentList, showReplyPreview) {
+            buildCommentRows(state.commentList, showReplyPreview)
+        }
 
     // 评论文本展开状态：纯 UI 态，按 rpid 记录，切换排序/分页重排时保持
     val expandedCommentIds = remember { mutableStateMapOf<Long, Boolean>() }
@@ -387,7 +434,12 @@ private fun CommentsContent(
                                     showReplyButton = comment.replyCount > 0,
                                     isExpanded = replyList?.expanded == true,
                                     isLoadingReplies = replyList?.initialLoading == true,
-                                    previewReplyCount = state.commentList.replyPreview(rpid).size,
+                                    previewReplyCount =
+                                        if (showReplyPreview) {
+                                            state.commentList.replyPreview(rpid).size
+                                        } else {
+                                            0
+                                        },
                                     isTextExpanded = expandedCommentIds[rpid] == true,
                                     onToggleTextExpand = { toggleCommentText(rpid) },
                                     onToggleReplies = { onToggleReplies(rpid) },
@@ -475,7 +527,7 @@ private fun ReplyCommentCard(
  * 评论文本超出最大行数时可展开全文，仅在实际溢出时展示"展开/收起"按钮。
  *
  * @param previewReplyCount 收起态已经展示的楼中楼预览条数；大于 0 时回复按钮文案
- *   变为「共 N 条回复」，提示点击后进入完整分页列表
+ *   变为「共 N 条回复」，提示点击后进入完整分页列表；为 0 时文案是「展开 N 条回复」
  */
 @Composable
 internal fun CommentCard(
@@ -495,12 +547,8 @@ internal fun CommentCard(
 ) {
     // 记录文本在折叠状态下是否溢出；溢出过一次后按钮常驻，避免展开后回落到 false 导致按钮消失
     var isTextOverflowing by remember(comment.rpid) { mutableStateOf(false) }
-    val textMaxLines =
-        when {
-            isTextExpanded -> Int.MAX_VALUE
-            compact -> 4
-            else -> 8
-        }
+    // 展开后的限高与滚动由 CommentMessage 处理，这里只决定折叠时显示几行
+    val collapsedMaxLines = if (compact) 4 else 8
     Column(
         modifier =
             Modifier
@@ -539,12 +587,11 @@ internal fun CommentCard(
                         )
                     }
                 }
-                Text(
+                CommentMessage(
                     text = comment.message,
-                    color = MaterialTheme.colorScheme.onSurface,
-                    maxLines = textMaxLines,
-                    overflow = TextOverflow.Ellipsis,
-                    onTextLayout = { result -> if (result.hasVisualOverflow) isTextOverflowing = true },
+                    isTextExpanded = isTextExpanded,
+                    collapsedMaxLines = collapsedMaxLines,
+                    onTextOverflow = { isTextOverflowing = true },
                     modifier = Modifier.padding(top = 4.dp).animateContentSize(),
                 )
                 if (comment.pictures.isNotEmpty()) {
@@ -603,7 +650,7 @@ internal fun CommentCard(
                                 isExpanded -> "收起"
                                 // 收起态已有接口预览时，点击按钮进入完整分页列表
                                 previewReplyCount > 0 -> "共 ${comment.replyCount} 条回复"
-                                else -> "回复 ${comment.replyCount}"
+                                else -> "展开 ${comment.replyCount} 条回复"
                             }
                         DialogActionButton(
                             text = replyActionText,
@@ -621,6 +668,113 @@ internal fun CommentCard(
                     }
                 }
             }
+        }
+    }
+}
+
+/**
+ * 评论正文。
+ *
+ * 折叠时限行显示；展开后若全文仍然放不下（超过 [EXPANDED_TEXT_MAX_HEIGHT]），正文限高并成为独立的
+ * 焦点停靠点：聚焦后上下键先在正文内滚动，滚到头再把焦点交给上/下一个元素。否则长评论展开后卡片
+ * 比弹窗还高，焦点会从上一条评论直接落到这条评论底部的按钮上，中间的内容看不到（#365）。
+ * 全文放得下时正文不可聚焦，不额外占用一次方向键。
+ *
+ * @param text 评论内容
+ * @param isTextExpanded 是否展开全文
+ * @param collapsedMaxLines 折叠时的最大行数
+ * @param onTextOverflow 折叠状态下文本被截断时回调，用于显示「展开」按钮
+ * @param modifier 修饰符
+ */
+@Composable
+private fun CommentMessage(
+    text: String,
+    isTextExpanded: Boolean,
+    collapsedMaxLines: Int,
+    onTextOverflow: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    if (!isTextExpanded) {
+        Text(
+            text = text,
+            color = MaterialTheme.colorScheme.onSurface,
+            maxLines = collapsedMaxLines,
+            overflow = TextOverflow.Ellipsis,
+            onTextLayout = { result -> if (result.hasVisualOverflow) onTextOverflow() },
+            modifier = modifier,
+        )
+        return
+    }
+
+    val scrollState = rememberScrollState()
+    val scope = rememberCoroutineScope()
+    var focused by remember { mutableStateOf(false) }
+    // 首次布局后才知道全文是否放得下
+    val scrollable = scrollState.maxValue > 0
+    // focusable 必须包在 verticalScroll 外面：焦点节点的范围要是限高后的可视区域。
+    // 放在里面的话节点范围是整篇全文，方向搜索时它和下方按钮在纵向上重叠，会被判定为「不在上方」
+    // 而被直接略过（焦点从下面的按钮往上走时进不到正文）。
+    Box(
+        modifier =
+            modifier
+                .heightIn(max = EXPANDED_TEXT_MAX_HEIGHT)
+                .clip(MaterialTheme.shapes.small)
+                .background(
+                    if (focused) {
+                        MaterialTheme.colorScheme.primary.copy(alpha = 0.3f)
+                    } else {
+                        Color.Transparent
+                    },
+                ).onPreviewKeyEvent { event ->
+                    // 只处理 KeyDown：把焦点移进来的那一次按键（KeyDown 派发给上一个焦点）不会重复触发滚动
+                    if (!event.isKeyDown()) return@onPreviewKeyEvent false
+                    val page = scrollState.viewportSize * TEXT_SCROLL_PAGE_FRACTION
+                    val distance =
+                        when {
+                            event.isDpadDown() -> page
+                            event.isDpadUp() -> -page
+                            else -> return@onPreviewKeyEvent false
+                        }
+                    // 滚动方向上还有内容才消费按键；到头后交给列表移动焦点
+                    val canScroll =
+                        if (distance > 0) {
+                            scrollState.value < scrollState.maxValue
+                        } else {
+                            scrollState.value > 0
+                        }
+                    if (!canScroll) return@onPreviewKeyEvent false
+                    scope.launch {
+                        if (event.nativeKeyEvent.repeatCount == 0) {
+                            scrollState.animateScrollBy(distance)
+                        } else {
+                            // 按住不放时系统连发 KeyDown，逐行推进
+                            scrollState.scrollBy(distance / 8f)
+                        }
+                    }
+                    true
+                }.onFocusChanged { focused = it.isFocused }
+                .focusable(enabled = scrollable),
+    ) {
+        Box(
+            modifier =
+                Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(scrollState),
+        ) {
+            Text(text = text, color = MaterialTheme.colorScheme.onSurface)
+        }
+        // 下方还有没读到的内容时给出提示，读到底后消失
+        if (scrollState.value < scrollState.maxValue) {
+            Icon(
+                imageVector = Icons.Outlined.ExpandMore,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier =
+                    Modifier
+                        .align(Alignment.BottomEnd)
+                        .background(MaterialTheme.colorScheme.surfaceVariant)
+                        .padding(horizontal = 4.dp),
+            )
         }
     }
 }
@@ -901,6 +1055,7 @@ private fun CommentsContentPreview() {
                     sort = CommentSort.Hot,
                 ),
             mode = CommentDialogMode.Player,
+            showReplyPreview = true,
             onRefresh = {},
             onSortChange = {},
             onLoadMoreComments = {},

@@ -148,6 +148,11 @@ class PrefsTest {
     }
 
     @Test
+    fun `default showCommentReplyPreview is false`() {
+        assertThat(Prefs.showCommentReplyPreview).isFalse()
+    }
+
+    @Test
     fun `default density is 2f`() {
         assertThat(Prefs.density).isEqualTo(2f)
     }

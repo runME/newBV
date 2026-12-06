@@ -146,9 +146,9 @@ class CommentCardTest {
     }
 
     @Test
-    fun replyButton_withoutPreviews_keepsReplyLabel() {
+    fun replyButton_withoutPreviews_showsExpandLabel() {
         setContent("这是一条评论内容", replyCount = 5, previewReplyCount = 0)
 
-        composeRule.onNodeWithText("回复 5").assertIsDisplayed()
+        composeRule.onNodeWithText("展开 5 条回复").assertIsDisplayed()
     }
 }

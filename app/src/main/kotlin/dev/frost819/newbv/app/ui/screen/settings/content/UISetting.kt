@@ -52,7 +52,7 @@ import kotlin.math.roundToInt
 /**
  * 界面设置页。
  *
- * 启动页/首页 Tab/个人页 Tab/显示视频详情/常显进度条/Density/主题模式。
+ * 启动页/首页 Tab/个人页 Tab/显示视频详情/常显进度条/楼中楼预览/Density/主题模式。
  */
 @Composable
 fun UISetting(modifier: Modifier = Modifier) {
@@ -67,6 +67,7 @@ fun UISetting(modifier: Modifier = Modifier) {
 
     var showVideoInfo by remember { mutableStateOf(Prefs.showVideoInfo) }
     var showPersistentSeek by remember { mutableStateOf(Prefs.showPersistentSeek) }
+    var showCommentReplyPreview by remember { mutableStateOf(Prefs.showCommentReplyPreview) }
     var selectedLeftNavItem by remember { mutableStateOf(Prefs.homeLeftNavItem) }
     var selectedFirstHomeTopNavItem by remember { mutableStateOf(Prefs.firstHomeTopNavItem) }
     var selectedFirstPersonalTopNavItem by remember { mutableStateOf(Prefs.firstPersonalTopNavItem) }
@@ -137,6 +138,17 @@ fun UISetting(modifier: Modifier = Modifier) {
                         onCheckedChange = {
                             showPersistentSeek = it
                             Prefs.showPersistentSeek = it
+                        },
+                    )
+                }
+                item {
+                    SettingSwitchListItem(
+                        title = "楼中楼预览",
+                        supportText = "评论列表在根评论下直接显示最多 3 条回复",
+                        checked = showCommentReplyPreview,
+                        onCheckedChange = {
+                            showCommentReplyPreview = it
+                            Prefs.showCommentReplyPreview = it
                         },
                     )
                 }
