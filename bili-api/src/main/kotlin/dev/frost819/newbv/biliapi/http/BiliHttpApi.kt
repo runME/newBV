@@ -77,6 +77,7 @@ import dev.frost819.newbv.biliapi.http.plugins.BiliUserAgent
 import dev.frost819.newbv.biliapi.http.util.BiliAppConf
 import dev.frost819.newbv.biliapi.http.util.encApiSign
 import dev.frost819.newbv.biliapi.http.util.injectCookies
+import dev.frost819.newbv.biliapi.http.util.shouldRetryOnException
 import dev.frost819.newbv.biliapi.http.util.useSharedBiliClient
 import dev.frost819.newbv.biliapi.util.BiliLogger
 import io.ktor.client.HttpClient
@@ -158,6 +159,9 @@ object BiliHttpApi {
 
     /** 单次 socket 读写超时（毫秒）。 */
     private const val SOCKET_TIMEOUT_MS = 20_000L
+
+    /** 幂等请求遇到网络异常时的最大重试次数。 */
+    private const val REQUEST_RETRY_COUNT = 2
 
     private const val END_POINT = "api.bilibili.com"
 
@@ -336,7 +340,12 @@ object BiliHttpApi {
                 deflate(1.0F)
                 gzip(0.9F)
             }
-            install(HttpRequestRetry) { retryOnException(maxRetries = 2) }
+            // 只重试幂等请求：投币、发评论、发验证码这类 POST 重放一次就是重复提交一次
+            install(HttpRequestRetry) {
+                retryOnExceptionIf(maxRetries = REQUEST_RETRY_COUNT) { request, cause ->
+                    shouldRetryOnException(request, cause)
+                }
+            }
             // 整体请求超时由 Ktor 兜底；连接超时（5s）继承共享 OkHttpClient，不在此重复声明
             install(HttpTimeout) {
                 requestTimeoutMillis = REQUEST_TIMEOUT_MS
