@@ -37,6 +37,7 @@ import androidx.tv.material3.rememberDrawerState
 import dev.frost819.newbv.app.ui.component.rememberDoublePressExit
 import dev.frost819.newbv.app.ui.component.rememberFocusSaver
 import dev.frost819.newbv.app.ui.component.user.UserPanel
+import dev.frost819.newbv.app.ui.navigation.navigateFromSearch
 import dev.frost819.newbv.app.ui.screen.home.HomeContent
 import dev.frost819.newbv.app.viewmodel.user.UserViewModel
 import dev.frost819.newbv.data.datastore.LeftNaviItem
@@ -158,10 +159,7 @@ fun MainScreen(
                             focusSaver = focusSaver,
                             onSearch = { keyword ->
                                 searchInputViewModel.commitSearch(keyword) {
-                                    navController.navigate(
-                                        dev.frost819.newbv.app.ui.navigation
-                                            .SearchResultRoute(keyword = keyword),
-                                    )
+                                    navController.navigateFromSearch(keyword)
                                 }
                             },
                         )

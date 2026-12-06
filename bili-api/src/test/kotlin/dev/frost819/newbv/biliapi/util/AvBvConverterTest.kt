@@ -15,6 +15,23 @@ class AvBvConverterTest {
     }
 
     @Test
+    fun `isBvId accepts BV prefix plus 10 alphanumerics`() {
+        assertThat(AvBvConverter.isBvId("BV17x411w7KC")).isTrue()
+        assertThat(AvBvConverter.isBvId("  BV17x411w7KC \n")).isTrue()
+    }
+
+    @Test
+    fun `isBvId rejects other text`() {
+        // 前缀区分大小写：小写 bv 不是合法 BV 号
+        assertThat(AvBvConverter.isBvId("bv17x411w7KC")).isFalse()
+        assertThat(AvBvConverter.isBvId("BV17x411w7K")).isFalse()
+        assertThat(AvBvConverter.isBvId("BV17x411w7KCC")).isFalse()
+        assertThat(AvBvConverter.isBvId("BV17x 411w7K")).isFalse()
+        assertThat(AvBvConverter.isBvId("BV17x411w7KC 简介")).isFalse()
+        assertThat(AvBvConverter.isBvId("")).isFalse()
+    }
+
+    @Test
     fun `bv2av converts known bvid to expected aid`() {
         assertThat(AvBvConverter.bv2av("BV17x411w7KC")).isEqualTo(170001L)
     }
