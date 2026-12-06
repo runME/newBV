@@ -5,11 +5,11 @@ import androidx.lifecycle.viewModelScope
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dev.frost819.newbv.biliapi.entity.ugc.UgcItem
 import dev.frost819.newbv.biliapi.entity.ugc.UgcTypeV2
-import dev.frost819.newbv.biliapi.entity.ugc.region.UgcFeedData
 import dev.frost819.newbv.biliapi.entity.ugc.region.UgcFeedPage
 import dev.frost819.newbv.biliapi.repositories.UgcRepository
 import dev.frost819.newbv.core.log.Loggers
 import dev.frost819.newbv.core.util.onFailureExceptCancellation
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -60,6 +60,17 @@ class UgcViewModel
         /** 当前分区的下一页游标。 */
         private var nextPage: UgcFeedPage = UgcFeedPage()
 
+        /**
+         * 加载代次，切换分区或刷新时加一。
+         *
+         * 上一轮的请求可能还在路上。每个请求记住自己属于哪一代，响应到达时代次已经变了就整包丢弃：
+         * 否则旧分区的视频会追加进新分区的列表，游标也会被旧分区的覆盖。
+         */
+        private var loadGeneration = 0
+
+        /** 进行中的加载请求。切换分区或刷新时取消它，省下这次请求。 */
+        private var loadJob: Job? = null
+
         init {
             loadMore()
         }
@@ -74,9 +85,7 @@ class UgcViewModel
         fun switchType(type: UgcTypeV2) {
             if (type == currentType && _uiState.value.items.isNotEmpty()) return
             currentType = type
-            nextPage = UgcFeedPage()
-            _uiState.value = UgcUiState()
-            loadMore()
+            reload()
         }
 
         /**
@@ -88,16 +97,24 @@ class UgcViewModel
             val current = _uiState.value
             if (current.loading || !current.hasMore) return
 
-            viewModelScope.launch {
-                _uiState.update { it.copy(loading = true, error = false) }
+            // 请求期间用户可能切换分区或刷新：记下这次请求对应的代次、分区和页游标
+            val generation = loadGeneration
+            val type = currentType
+            val page = nextPage
 
-                runCatching {
-                    withTimeout(LOAD_TIMEOUT_MS) {
-                        val data: UgcFeedData =
+            loadJob =
+                viewModelScope.launch {
+                    _uiState.update { it.copy(loading = true, error = false) }
+
+                    runCatching {
+                        withTimeout(LOAD_TIMEOUT_MS) {
                             ugcRepository.getRegionFeedRcmd(
-                                ugcType = currentType,
-                                page = nextPage,
+                                ugcType = type,
+                                page = page,
                             )
+                        }
+                    }.onSuccess { data ->
+                        if (generation != loadGeneration) return@onSuccess
                         nextPage = data.nextPage
                         _uiState.update {
                             it.copy(
@@ -105,22 +122,30 @@ class UgcViewModel
                                 hasMore = data.hasNext,
                             )
                         }
+                    }.onFailureExceptCancellation { error ->
+                        if (generation != loadGeneration) return@onFailureExceptCancellation
+                        logger.error(error) { "Failed to load UGC region: $type" }
+                        _uiState.update { it.copy(error = true) }
                     }
-                }.onFailureExceptCancellation { error ->
-                    logger.error(error) { "Failed to load UGC region: $currentType" }
-                    _uiState.update { it.copy(error = true) }
-                }
 
-                _uiState.update { it.copy(loading = false) }
-            }
+                    // 旧代次的请求不能把新一轮的 loading 清掉，否则列表页脚会提前停止转圈
+                    if (generation == loadGeneration) {
+                        _uiState.update { it.copy(loading = false) }
+                    }
+                }
         }
 
         /**
          * 刷新当前分区数据。
          */
-        fun refresh() {
+        fun refresh() = reload()
+
+        /** 清空列表并从第一页重新加载，上一轮还没回来的请求随之作废。 */
+        private fun reload() {
             nextPage = UgcFeedPage()
             _uiState.value = UgcUiState()
+            loadGeneration++
+            loadJob?.cancel()
             loadMore()
         }
     }

@@ -54,6 +54,14 @@ class SearchResultViewModel
         private val _uiState = MutableStateFlow(SearchResultUiState())
         val uiState = _uiState.asStateFlow()
 
+        /**
+         * 搜索代次，每调用一次 [search] 加一。
+         *
+         * 重新搜索（换筛选条件）时，上一轮可能还有请求没回来。每个请求记住自己属于哪一代，
+         * 响应到达时代次已经变了就直接丢弃，否则旧条件的结果会混进新结果里，分页页码也会错位。
+         */
+        private var searchGeneration = 0
+
         init {
             if (routeKeyword.isNotBlank()) {
                 search(routeKeyword)
@@ -66,6 +74,8 @@ class SearchResultViewModel
          * 重置所有分页和结果，对 4 种类型并行加载第一页。
          */
         fun search(keyword: String) {
+            searchGeneration++
+            val generation = searchGeneration
             _uiState.update {
                 it.copy(
                     keyword = keyword,
@@ -75,7 +85,7 @@ class SearchResultViewModel
                         },
                 )
             }
-            SearchType.entries.forEach { loadMore(it) }
+            SearchType.entries.forEach { loadMore(it, generation) }
         }
 
         /**
@@ -94,7 +104,12 @@ class SearchResultViewModel
          *
          * 若当前类型正在加载或已无更多数据，则跳过。
          */
-        fun loadMore(type: SearchType) {
+        fun loadMore(type: SearchType) = loadMore(type, searchGeneration)
+
+        private fun loadMore(
+            type: SearchType,
+            generation: Int,
+        ) {
             val state = _uiState.value
             val keyword = state.keyword
             if (keyword.isBlank()) return
@@ -118,6 +133,8 @@ class SearchResultViewModel
                         )
                     }
                 }.onSuccess { searchResult ->
+                    // 响应属于已经作废的一轮搜索：结果和页码都不能再用
+                    if (generation != searchGeneration) return@onSuccess
                     val newItems =
                         when (type) {
                             SearchType.Video -> searchResult.videos.map { SearchResultItem.VideoItem(it) }
@@ -166,6 +183,7 @@ class SearchResultViewModel
                         "Loaded search result: type=$type, new=${newItems.size}, total=${result.items.size + newItems.size}"
                     }
                 }.onFailureExceptCancellation { e ->
+                    if (generation != searchGeneration) return@onFailureExceptCancellation
                     logger.warn { "Failed to load search result: type=$type, $e" }
                     updateResult(type) { it.copy(isLoading = false, error = true) }
                 }

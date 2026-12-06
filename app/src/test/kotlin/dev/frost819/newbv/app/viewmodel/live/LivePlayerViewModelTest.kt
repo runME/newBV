@@ -23,14 +23,18 @@ import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.verify
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
+import kotlinx.coroutines.withContext
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
@@ -138,6 +142,43 @@ class LivePlayerViewModelTest {
             // Then
             assertThat(viewModel.uiState.value.currentQuality).isEqualTo(40000)
             assertThat(viewModel.uiState.value.currentLine).isEqualTo(1)
+        }
+
+    @Test
+    fun `changing quality twice quickly plays only the last selection`() =
+        runTest(testDispatcher) {
+            // Given：第一次换档的请求迟迟不回来
+            updateUiState { it.copy(realRoomId = 123, currentQuality = 10000) }
+            val slowResponse = CompletableDeferred<LivePlayInfo>()
+            coEvery { liveRepository.getLivePlayInfo(123, 20000) } coAnswers
+                { withContext(NonCancellable) { slowResponse.await() } }
+            coEvery { liveRepository.getLivePlayInfo(123, 40000) } returns
+                LivePlayInfo(
+                    currentQn = 400,
+                    qualities = listOf(LiveQuality(400, "蓝光")),
+                    lines = listOf(LivePlayLine(1, "url-40000")),
+                )
+
+            // When：先选超清，请求没回来就改选蓝光
+            viewModel.changeQuality(20000)
+            testScheduler.runCurrent()
+            viewModel.changeQuality(40000)
+            testScheduler.runCurrent()
+
+            // 超清的请求这时才到，不能盖掉后选的蓝光
+            slowResponse.complete(
+                LivePlayInfo(
+                    currentQn = 200,
+                    qualities = listOf(LiveQuality(200, "超清")),
+                    lines = listOf(LivePlayLine(1, "url-20000")),
+                ),
+            )
+            advanceUntilIdle()
+
+            // Then
+            verify(exactly = 0) { mockPlayer.playUrl("url-20000") }
+            verify(exactly = 1) { mockPlayer.playUrl("url-40000") }
+            assertThat(viewModel.uiState.value.currentQuality).isEqualTo(40000)
         }
 
     @Test

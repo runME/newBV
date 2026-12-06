@@ -10,6 +10,7 @@ import dev.frost819.newbv.core.log.Loggers
 import dev.frost819.newbv.core.util.onFailureExceptCancellation
 import dev.frost819.newbv.data.datastore.Prefs
 import dev.frost819.newbv.data.repository.SearchHistoryRepository
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -44,6 +45,9 @@ class SearchInputViewModel
         private val _uiState = MutableStateFlow(SearchInputUiState())
         val uiState = _uiState.asStateFlow()
 
+        /** 进行中的搜索建议请求。输入一变就取消它，保证建议始终对应当前关键词。 */
+        private var suggestsJob: Job? = null
+
         init {
             loadHotwords()
             loadHistories()
@@ -59,7 +63,8 @@ class SearchInputViewModel
             if (keyword.isNotEmpty()) {
                 loadSuggests(keyword)
             } else {
-                _uiState.update { it.copy(suggests = emptyList()) }
+                suggestsJob?.cancel()
+                _uiState.update { it.copy(suggests = emptyList(), isLoadingSuggests = false) }
             }
         }
 
@@ -130,23 +135,29 @@ class SearchInputViewModel
         }
 
         private fun loadSuggests(keyword: String) {
+            // 上一个关键词的请求不再需要：取消它，响应也就不会乱序到达
+            suggestsJob?.cancel()
             _uiState.update { it.copy(isLoadingSuggests = true) }
 
-            viewModelScope.launch {
-                runCatching {
-                    withTimeout(LOAD_TIMEOUT_MS) {
-                        searchRepository.getSearchSuggest(
-                            keyword = keyword,
-                            preferApiType = if (Prefs.apiType == DataApiType.App) ApiType.App else ApiType.Web,
-                        )
+            suggestsJob =
+                viewModelScope.launch {
+                    runCatching {
+                        withTimeout(LOAD_TIMEOUT_MS) {
+                            searchRepository.getSearchSuggest(
+                                keyword = keyword,
+                                preferApiType = if (Prefs.apiType == DataApiType.App) ApiType.App else ApiType.Web,
+                            )
+                        }
+                    }.onSuccess { suggests ->
+                        // 兜底：请求如果没被取消干净，也不能把旧关键词的建议盖到新输入上
+                        if (_uiState.value.keyword != keyword) return@onSuccess
+                        _uiState.update { it.copy(suggests = suggests, isLoadingSuggests = false) }
+                    }.onFailureExceptCancellation { e ->
+                        if (_uiState.value.keyword != keyword) return@onFailureExceptCancellation
+                        logger.warn { "Failed to load suggests: $e" }
+                        _uiState.update { it.copy(suggests = emptyList(), isLoadingSuggests = false) }
                     }
-                }.onSuccess { suggests ->
-                    _uiState.update { it.copy(suggests = suggests, isLoadingSuggests = false) }
-                }.onFailureExceptCancellation { e ->
-                    logger.warn { "Failed to load suggests: $e" }
-                    _uiState.update { it.copy(suggests = emptyList(), isLoadingSuggests = false) }
                 }
-            }
         }
 
         private fun loadHistories() {

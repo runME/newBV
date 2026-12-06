@@ -10,12 +10,15 @@ import dev.frost819.newbv.biliapi.repositories.PgcRepository
 import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.mockk
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
+import kotlinx.coroutines.withContext
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
@@ -142,6 +145,65 @@ class PgcViewModelTest {
                     .seasonId,
             ).isEqualTo(100)
             assertThat(viewModel.uiState.value.hasMore).isFalse()
+        }
+
+    @Test
+    fun `switchType discards the carousel and feed of the previous region`() =
+        runTest(testDispatcher) {
+            val slowAnimeCarousel = CompletableDeferred<CarouselData>()
+            val slowAnimeFeed = CompletableDeferred<PgcFeedData>()
+            coEvery { pgcRepository.getCarousel(PgcType.Anime) } coAnswers
+                { withContext(NonCancellable) { slowAnimeCarousel.await() } }
+            coEvery { pgcRepository.getFeed(PgcType.Anime, any()) } coAnswers
+                { withContext(NonCancellable) { slowAnimeFeed.await() } }
+            coEvery {
+                pgcRepository.getCarousel(PgcType.Movie)
+            } returns
+                CarouselData(
+                    items =
+                        listOf(
+                            CarouselData.CarouselItem(
+                                cover = "https://example.com/movie-banner.jpg",
+                                title = "电影轮播",
+                                seasonId = 500,
+                                episodeId = 50000,
+                            ),
+                        ),
+                )
+            coEvery {
+                pgcRepository.getFeed(PgcType.Movie, any())
+            } returns fakeFeedData(listOf(fakePgcItem(100)), hasNext = true, cursor = 9)
+            viewModel = PgcViewModel(pgcRepository)
+
+            // 番剧区的轮播图和 Feed 都还没回来，用户已经切到了电影区
+            testScheduler.runCurrent()
+            viewModel.switchType(PgcType.Movie)
+            testScheduler.runCurrent()
+            assertThat(
+                viewModel.uiState.value.items
+                    .map { it.seasonId },
+            ).containsExactly(100)
+
+            slowAnimeCarousel.complete(fakeCarouselData())
+            slowAnimeFeed.complete(
+                fakeFeedData(listOf(fakePgcItem(1), fakePgcItem(2)), hasNext = false, cursor = 3),
+            )
+            advanceUntilIdle()
+
+            // 旧分区的轮播图和 Feed 整包丢弃：页面和页游标都还是电影区的
+            assertThat(
+                viewModel.uiState.value.carouselItems
+                    .map { it.seasonId },
+            ).containsExactly(500)
+            assertThat(
+                viewModel.uiState.value.items
+                    .map { it.seasonId },
+            ).containsExactly(100)
+
+            viewModel.loadMore()
+            advanceUntilIdle()
+
+            coVerify(exactly = 1) { pgcRepository.getFeed(PgcType.Movie, 9) }
         }
 
     @Test

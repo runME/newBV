@@ -4,12 +4,12 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dev.frost819.newbv.biliapi.entity.CarouselData
-import dev.frost819.newbv.biliapi.entity.pgc.PgcFeedData
 import dev.frost819.newbv.biliapi.entity.pgc.PgcItem
 import dev.frost819.newbv.biliapi.entity.pgc.PgcType
 import dev.frost819.newbv.biliapi.repositories.PgcRepository
 import dev.frost819.newbv.core.log.Loggers
 import dev.frost819.newbv.core.util.onFailureExceptCancellation
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -65,6 +65,21 @@ class PgcViewModel
         /** 当前分区的分页游标。 */
         private var cursor: Int = 0
 
+        /**
+         * 加载代次，切换分区或刷新时加一。
+         *
+         * 上一轮的轮播图和 Feed 请求可能还在路上。每个请求记住自己属于哪一代，
+         * 响应到达时代次已经变了就整包丢弃：否则新分区的页面上会出现上一个分区的轮播图，
+         * Feed 列表里也会混进上一个分区的条目、游标被它覆盖。
+         */
+        private var loadGeneration = 0
+
+        /** 进行中的轮播图请求。切换分区或刷新时取消它，省下这次请求。 */
+        private var carouselJob: Job? = null
+
+        /** 进行中的 Feed 请求。切换分区或刷新时取消它，省下这次请求。 */
+        private var feedJob: Job? = null
+
         init {
             loadCarousel()
             loadMore()
@@ -78,10 +93,7 @@ class PgcViewModel
         fun switchType(type: PgcType) {
             if (type == currentType && _uiState.value.items.isNotEmpty()) return
             currentType = type
-            cursor = 0
-            _uiState.value = PgcUiState()
-            loadCarousel()
-            loadMore()
+            reload()
         }
 
         /**
@@ -90,22 +102,30 @@ class PgcViewModel
          * 失败时静默处理（轮播图为辅助展示，不阻塞 Feed）。
          */
         fun loadCarousel() {
-            viewModelScope.launch {
-                _uiState.update { it.copy(carouselLoading = true) }
+            // 请求期间用户可能切换分区或刷新：记下这次请求对应的代次和分区
+            val generation = loadGeneration
+            val type = currentType
 
-                runCatching {
-                    withTimeout(LOAD_TIMEOUT_MS) {
-                        val carouselData = pgcRepository.getCarousel(currentType)
+            carouselJob =
+                viewModelScope.launch {
+                    _uiState.update { it.copy(carouselLoading = true) }
+
+                    runCatching {
+                        withTimeout(LOAD_TIMEOUT_MS) { pgcRepository.getCarousel(type) }
+                    }.onSuccess { carouselData ->
+                        if (generation != loadGeneration) return@onSuccess
                         _uiState.update {
                             it.copy(carouselItems = carouselData.items)
                         }
+                    }.onFailureExceptCancellation { error ->
+                        if (generation != loadGeneration) return@onFailureExceptCancellation
+                        logger.error(error) { "Failed to load PGC carousel: $type" }
                     }
-                }.onFailureExceptCancellation { error ->
-                    logger.error(error) { "Failed to load PGC carousel: $currentType" }
-                }
 
-                _uiState.update { it.copy(carouselLoading = false) }
-            }
+                    if (generation == loadGeneration) {
+                        _uiState.update { it.copy(carouselLoading = false) }
+                    }
+                }
         }
 
         /**
@@ -117,16 +137,23 @@ class PgcViewModel
             val current = _uiState.value
             if (current.loading || !current.hasMore) return
 
-            viewModelScope.launch {
-                _uiState.update { it.copy(loading = true, error = false) }
+            val generation = loadGeneration
+            val type = currentType
+            val pageCursor = cursor
 
-                runCatching {
-                    withTimeout(LOAD_TIMEOUT_MS) {
-                        val data: PgcFeedData =
+            feedJob =
+                viewModelScope.launch {
+                    _uiState.update { it.copy(loading = true, error = false) }
+
+                    runCatching {
+                        withTimeout(LOAD_TIMEOUT_MS) {
                             pgcRepository.getFeed(
-                                pgcType = currentType,
-                                cursor = cursor,
+                                pgcType = type,
+                                cursor = pageCursor,
                             )
+                        }
+                    }.onSuccess { data ->
+                        if (generation != loadGeneration) return@onSuccess
                         cursor = data.cursor
                         _uiState.update {
                             it.copy(
@@ -134,22 +161,30 @@ class PgcViewModel
                                 hasMore = data.hasNext,
                             )
                         }
+                    }.onFailureExceptCancellation { error ->
+                        if (generation != loadGeneration) return@onFailureExceptCancellation
+                        logger.error(error) { "Failed to load PGC feed: $type" }
+                        _uiState.update { it.copy(error = true) }
                     }
-                }.onFailureExceptCancellation { error ->
-                    logger.error(error) { "Failed to load PGC feed: $currentType" }
-                    _uiState.update { it.copy(error = true) }
-                }
 
-                _uiState.update { it.copy(loading = false) }
-            }
+                    if (generation == loadGeneration) {
+                        _uiState.update { it.copy(loading = false) }
+                    }
+                }
         }
 
         /**
          * 刷新当前分区数据（轮播图 + Feed）。
          */
-        fun refresh() {
+        fun refresh() = reload()
+
+        /** 清空页面并重新加载轮播图和 Feed，上一轮还没回来的请求随之作废。 */
+        private fun reload() {
             cursor = 0
             _uiState.value = PgcUiState()
+            loadGeneration++
+            carouselJob?.cancel()
+            feedJob?.cancel()
             loadCarousel()
             loadMore()
         }

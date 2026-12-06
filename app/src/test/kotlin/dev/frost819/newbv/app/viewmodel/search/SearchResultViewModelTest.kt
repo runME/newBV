@@ -5,6 +5,7 @@ import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.datastore.preferences.core.Preferences
 import androidx.lifecycle.SavedStateHandle
 import com.google.common.truth.Truth.assertThat
+import dev.frost819.newbv.app.ui.state.search.SearchResultItem
 import dev.frost819.newbv.biliapi.repositories.SearchFilterDuration
 import dev.frost819.newbv.biliapi.repositories.SearchFilterOrderType
 import dev.frost819.newbv.biliapi.repositories.SearchRepository
@@ -15,8 +16,10 @@ import dev.frost819.newbv.data.datastore.Prefs
 import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.mockk
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.StandardTestDispatcher
@@ -24,6 +27,7 @@ import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
+import kotlinx.coroutines.withContext
 import org.junit.jupiter.api.AfterAll
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeAll
@@ -277,6 +281,54 @@ class SearchResultViewModelTest {
             assertThat(videoResult.items).hasSize(20)
             val first = videoResult.items[0] as dev.frost819.newbv.app.ui.state.search.SearchResultItem.VideoItem
             assertThat(first.video.aid).isEqualTo(1)
+        }
+
+    @Test
+    fun `response of a previous search does not leak into the new results`() =
+        runTest(testDispatcher) {
+            val slowResponse = CompletableDeferred<SearchTypeResult>()
+            coEvery {
+                searchRepo.searchType(
+                    keyword = "旧条件",
+                    type = SearchType.Video,
+                    tid = any(),
+                    order = any(),
+                    duration = any(),
+                    page = any(),
+                    preferApiType = any(),
+                )
+            } coAnswers { withContext(NonCancellable) { slowResponse.await() } }
+            coEvery {
+                searchRepo.searchType(
+                    keyword = "新条件",
+                    type = SearchType.Video,
+                    tid = any(),
+                    order = any(),
+                    duration = any(),
+                    page = any(),
+                    preferApiType = any(),
+                )
+            } returns fakeVideoSearchResult(listOf(fakeVideoResult(999)), hasMore = false)
+
+            viewModel.search("旧条件")
+            testScheduler.runCurrent()
+
+            // 旧条件的请求还没回来，用户换了筛选条件重新搜索
+            viewModel.search("新条件")
+            testScheduler.runCurrent()
+
+            val result = viewModel.uiState.value.results[SearchType.Video]!!
+            assertThat(result.items.map { (it as SearchResultItem.VideoItem).video.aid })
+                .containsExactly(999L)
+
+            slowResponse.complete(fakeVideoSearchResult(fakeVideoList(20)))
+            advanceUntilIdle()
+
+            val after = viewModel.uiState.value.results[SearchType.Video]!!
+            assertThat(after.items.map { (it as SearchResultItem.VideoItem).video.aid })
+                .containsExactly(999L)
+            assertThat(after.hasMore).isFalse()
+            assertThat(after.isLoading).isFalse()
         }
 
     @Test

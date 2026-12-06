@@ -28,6 +28,7 @@ import dev.frost819.newbv.biliapi.repositories.LiveQuality
 import dev.frost819.newbv.biliapi.repositories.LiveRepository
 import dev.frost819.newbv.biliapi.websocket.LiveDataWebSocket
 import dev.frost819.newbv.core.log.Loggers
+import dev.frost819.newbv.core.util.onFailureExceptCancellation
 import dev.frost819.newbv.data.datastore.Prefs
 import dev.frost819.newbv.data.datastore.VideoCodec
 import dev.frost819.newbv.player.AbstractVideoPlayer
@@ -47,7 +48,11 @@ import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeout
 import javax.inject.Inject
+
+/** 直播间整轮加载、换画质/换线路时单个请求的超时（毫秒）。 */
+private const val LOAD_TIMEOUT_MS = 15_000L
 
 /**
  * 直播播放器 ViewModel。
@@ -76,6 +81,22 @@ class LivePlayerViewModel
         private val _uiState = MutableStateFlow(LivePlayerUiState())
         val uiState: StateFlow<LivePlayerUiState> = _uiState.asStateFlow()
 
+        /** 进行中的整轮加载（首次加载、刷新）。 */
+        private var loadJob: Job? = null
+
+        /** 进行中的换画质、换线路请求。 */
+        private var reloadJob: Job? = null
+
+        /** 整轮加载的代次，每开始一轮加一。 */
+        private var loadGeneration = 0
+
+        /**
+         * 换画质、换线路的代次，每次换档加一。
+         *
+         * 连按画质或线路时，先发的慢请求可能后到。请求记住自己属于哪一代，
+         * 到达时代次已经变了就整包丢弃；整轮加载期间换过档的话，加载结果也不再覆盖用户的选择。
+         */
+        private var reloadGeneration = 0
         private var wsJob: Job? = null
         private var debugInfoJob: Job? = null
         private var danmakuIdCounter = 0L
@@ -198,59 +219,78 @@ class LivePlayerViewModel
         }
 
         private fun loadLiveInternal(roomId: Long) {
-            viewModelScope.launch {
-                _uiState.update { it.copy(playerState = LivePlayerState.Loading, isBuffering = true) }
+            // 新一轮加载开始：上一轮加载、进行中的换画质/换线路全部作废
+            loadJob?.cancel()
+            reloadJob?.cancel()
+            loadGeneration++
+            reloadGeneration++
+            val generation = loadGeneration
+            val reloadGenerationAtStart = reloadGeneration
 
-                runCatching {
-                    val roomInit = liveRepository.getRoomInit(roomId.toInt())
-                    val realRoomId = roomInit.roomId
-                    _uiState.update { it.copy(realRoomId = realRoomId, liveStatus = roomInit.liveStatus) }
+            loadJob =
+                viewModelScope.launch {
+                    _uiState.update { it.copy(playerState = LivePlayerState.Loading, isBuffering = true) }
 
-                    val roomInfo = liveRepository.getRoomInfo(realRoomId)
-                    // /room/v1/Room/get_info 不含 uname/face，需再查用户卡片补全主播名称与头像
-                    val anchorCard =
-                        runCatching { liveRepository.getAnchorCard(roomInfo.uid) }
-                            .onFailure { logger.warn(it) { "Failed to fetch anchor card: uid=${roomInfo.uid}" } }
-                            .getOrNull()
-                    _uiState.update {
-                        it.withRoomInfo(
-                            roomInfo = roomInfo,
-                            anchorName = anchorCard?.name ?: "",
-                            anchorFace = anchorCard?.face ?: "",
-                        )
+                    runCatching {
+                        val roomInit =
+                            withTimeout(LOAD_TIMEOUT_MS) { liveRepository.getRoomInit(roomId.toInt()) }
+                        val realRoomId = roomInit.roomId
+                        _uiState.update { it.copy(realRoomId = realRoomId, liveStatus = roomInit.liveStatus) }
+
+                        val roomInfo = withTimeout(LOAD_TIMEOUT_MS) { liveRepository.getRoomInfo(realRoomId) }
+                        // /room/v1/Room/get_info 不含 uname/face，需再查用户卡片补全主播名称与头像
+                        val anchorCard =
+                            runCatching {
+                                withTimeout(LOAD_TIMEOUT_MS) { liveRepository.getAnchorCard(roomInfo.uid) }
+                            }.onFailureExceptCancellation {
+                                logger.warn(it) { "Failed to fetch anchor card: uid=${roomInfo.uid}" }
+                            }.getOrNull()
+                        _uiState.update {
+                            it.withRoomInfo(
+                                roomInfo = roomInfo,
+                                anchorName = anchorCard?.name ?: "",
+                                anchorFace = anchorCard?.face ?: "",
+                            )
+                        }
+
+                        val requestedKey = _uiState.value.currentQuality.takeIf { it > 0 } ?: 0
+                        val playInfo =
+                            withTimeout(LOAD_TIMEOUT_MS) {
+                                liveRepository.getLivePlayInfo(realRoomId, requestedKey)
+                            }
+                        val line = resolveLine(playInfo, _uiState.value.currentLine)
+                        if (line == null) {
+                            failPlayback("获取直播流地址失败")
+                            return@launch
+                        }
+
+                        // 加载期间用户换过画质或线路：以用户的选择为准，这一轮只补齐房间信息和弹幕
+                        if (reloadGeneration == reloadGenerationAtStart) {
+                            _uiState.update {
+                                val qualities = filterDecodableQualities(playInfo.qualities)
+                                it.copy(
+                                    availableQualities = qualities,
+                                    currentQuality = resolveCurrentKey(qualities, playInfo.currentKey, requestedKey),
+                                    availableLines = playInfo.lines,
+                                    currentLine = line.order,
+                                )
+                            }
+
+                            videoPlayer?.playUrl(line.url)
+                            videoPlayer?.prepare()
+                            videoPlayer?.start()
+                        }
+                        danmakuPlayer?.start(null)
+                        startDebugInfoUpdater()
+
+                        connectDanmaku(realRoomId)
+                    }.onFailureExceptCancellation { error ->
+                        // 已被新一轮加载取代：不改状态，新一轮自己会给出结果
+                        if (generation != loadGeneration) return@onFailureExceptCancellation
+                        logger.error(error) { "Failed to load live" }
+                        failPlayback(error.toPlaybackLoadErrorMessage())
                     }
-
-                    val requestedKey = _uiState.value.currentQuality.takeIf { it > 0 } ?: 0
-                    val playInfo = liveRepository.getLivePlayInfo(realRoomId, requestedKey)
-                    val line = resolveLine(playInfo, _uiState.value.currentLine)
-                    if (line == null) {
-                        failPlayback("获取直播流地址失败")
-                        return@launch
-                    }
-
-                    _uiState.update {
-                        val qualities = filterDecodableQualities(playInfo.qualities)
-                        it.copy(
-                            availableQualities = qualities,
-                            currentQuality = resolveCurrentKey(qualities, playInfo.currentKey, requestedKey),
-                            availableLines = playInfo.lines,
-                            currentLine = line.order,
-                        )
-                    }
-
-                    videoPlayer?.playUrl(line.url)
-                    videoPlayer?.prepare()
-                    videoPlayer?.start()
-                    danmakuPlayer?.start(null)
-                    startDebugInfoUpdater()
-
-                    connectDanmaku(realRoomId)
-                }.onFailure { error ->
-                    if (error is CancellationException) throw error
-                    logger.error(error) { "Failed to load live" }
-                    failPlayback(error.toPlaybackLoadErrorMessage())
                 }
-            }
         }
 
         /** 置错误态并清掉缓冲标记（错误浮层优先于转圈，残留缓冲会让重连误判）。 */
@@ -455,40 +495,47 @@ class LivePlayerViewModel
             val realRoomId = _uiState.value.realRoomId
             if (realRoomId == 0) return
 
-            viewModelScope.launch {
-                // 换档/换线路期间进入加载态并清掉旧错误，避免错误浮层压住新的加载状态
-                _uiState.update {
-                    it.copy(playerState = LivePlayerState.Loading, isBuffering = true)
-                }
-                runCatching {
-                    val playInfo = liveRepository.getLivePlayInfo(realRoomId, key)
-                    val line =
-                        resolveLine(playInfo, _uiState.value.currentLine)
-                            ?: error("获取直播流地址失败")
+            // 取消上一个请求，并让它的结果作废：连按时只有最后选中的那次会播放
+            reloadGeneration++
+            val generation = reloadGeneration
+            reloadJob?.cancel()
+            reloadJob =
+                viewModelScope.launch {
+                    // 换档/换线路期间进入加载态并清掉旧错误，避免错误浮层压住新的加载状态
                     _uiState.update {
-                        // 响应未下发画质时保留既有列表；否则以过滤结果为准，避免残留已判定不可解的 HDR 档
-                        val qualities =
-                            if (playInfo.qualities.isEmpty()) {
-                                it.availableQualities
-                            } else {
-                                filterDecodableQualities(playInfo.qualities)
-                            }
-                        it.copy(
-                            availableQualities = qualities,
-                            currentQuality = resolveCurrentKey(qualities, playInfo.currentKey, key),
-                            availableLines = playInfo.lines,
-                            currentLine = line.order,
-                        )
+                        it.copy(playerState = LivePlayerState.Loading, isBuffering = true)
                     }
-                    videoPlayer?.playUrl(line.url)
-                    videoPlayer?.prepare()
-                    videoPlayer?.start()
-                }.onFailure { error ->
-                    if (error is CancellationException) throw error
-                    logger.error(error) { "Failed to reload live stream" }
-                    failPlayback(error.toPlaybackLoadErrorMessage())
+                    runCatching {
+                        val playInfo = withTimeout(LOAD_TIMEOUT_MS) { liveRepository.getLivePlayInfo(realRoomId, key) }
+                        // 已被后一次换档/换线路或刷新取代：这次的结果作废
+                        if (generation != reloadGeneration) return@runCatching
+                        val line =
+                            resolveLine(playInfo, _uiState.value.currentLine)
+                                ?: error("获取直播流地址失败")
+                        _uiState.update {
+                            // 响应未下发画质时保留既有列表；否则以过滤结果为准，避免残留已判定不可解的 HDR 档
+                            val qualities =
+                                if (playInfo.qualities.isEmpty()) {
+                                    it.availableQualities
+                                } else {
+                                    filterDecodableQualities(playInfo.qualities)
+                                }
+                            it.copy(
+                                availableQualities = qualities,
+                                currentQuality = resolveCurrentKey(qualities, playInfo.currentKey, key),
+                                availableLines = playInfo.lines,
+                                currentLine = line.order,
+                            )
+                        }
+                        videoPlayer?.playUrl(line.url)
+                        videoPlayer?.prepare()
+                        videoPlayer?.start()
+                    }.onFailureExceptCancellation { error ->
+                        if (generation != reloadGeneration) return@onFailureExceptCancellation
+                        logger.error(error) { "Failed to reload live stream" }
+                        failPlayback(error.toPlaybackLoadErrorMessage())
+                    }
                 }
-            }
         }
 
         /** 隐藏本机无法解码的 HDR 档（SDR 始终保留），避免选中后播放失败。 */
@@ -552,6 +599,8 @@ class LivePlayerViewModel
          * 弹幕播放器由 [DanmakuViewModel] 管理释放，此处不释放。
          */
         fun detachPlayer() {
+            loadJob?.cancel()
+            reloadJob?.cancel()
             wsJob?.cancel()
             stopDebugInfoUpdater()
             videoPlayer?.release()

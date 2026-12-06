@@ -13,8 +13,10 @@ import dev.frost819.newbv.data.repository.SearchHistoryRepository
 import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.mockk
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.StandardTestDispatcher
@@ -22,6 +24,7 @@ import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
+import kotlinx.coroutines.withContext
 import org.junit.jupiter.api.AfterAll
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeAll
@@ -244,6 +247,53 @@ class SearchInputViewModelTest {
 
             assertThat(viewModel.uiState.value.hotwordsError).isFalse()
             assertThat(viewModel.uiState.value.hotwords).hasSize(1)
+        }
+
+    @Test
+    fun `suggests of an older keyword never replace the current ones`() =
+        runTest(testDispatcher) {
+            advanceUntilIdle()
+            val slowResponse = CompletableDeferred<List<String>>()
+            coEvery { searchRepo.getSearchSuggest("旧词", any()) } coAnswers
+                { withContext(NonCancellable) { slowResponse.await() } }
+            coEvery { searchRepo.getSearchSuggest("新词", any()) } returns listOf("新词的建议")
+
+            viewModel.updateKeyword("旧词")
+            testScheduler.runCurrent()
+            assertThat(viewModel.uiState.value.isLoadingSuggests).isTrue()
+
+            // 输入继续变化，上一个关键词的请求还没回来
+            viewModel.updateKeyword("新词")
+            testScheduler.runCurrent()
+            assertThat(viewModel.uiState.value.suggests).containsExactly("新词的建议")
+
+            // 旧请求这时才返回，不能盖掉当前关键词的建议
+            slowResponse.complete(listOf("旧词的建议"))
+            advanceUntilIdle()
+
+            assertThat(viewModel.uiState.value.suggests).containsExactly("新词的建议")
+            assertThat(viewModel.uiState.value.isLoadingSuggests).isFalse()
+        }
+
+    @Test
+    fun `clearing the keyword drops the pending suggest response`() =
+        runTest(testDispatcher) {
+            advanceUntilIdle()
+            val slowResponse = CompletableDeferred<List<String>>()
+            coEvery { searchRepo.getSearchSuggest("词", any()) } coAnswers {
+                withContext(NonCancellable) { slowResponse.await() }
+            }
+
+            viewModel.updateKeyword("词")
+            testScheduler.runCurrent()
+            // 输入被清空，上一个关键词的请求这才回来
+            viewModel.updateKeyword("")
+            testScheduler.runCurrent()
+            slowResponse.complete(listOf("迟到的建议"))
+            testScheduler.runCurrent()
+
+            assertThat(viewModel.uiState.value.suggests).isEmpty()
+            assertThat(viewModel.uiState.value.isLoadingSuggests).isFalse()
         }
 
     @Test
