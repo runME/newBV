@@ -14,6 +14,7 @@ import com.kuaishou.akdanmaku.ui.DanmakuPlayer
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dev.frost819.newbv.app.data.danmaku.DanmakuFilterRepository
 import dev.frost819.newbv.app.ui.action.player.DanmakuSettingAction
+import dev.frost819.newbv.app.ui.state.player.PlayerState
 import dev.frost819.newbv.biliapi.entity.ApiType
 import dev.frost819.newbv.biliapi.entity.danmaku.DanmakuMask
 import dev.frost819.newbv.biliapi.entity.danmaku.DanmakuMeta
@@ -566,6 +567,23 @@ class DanmakuViewModel
                     }
                 }
         }
+
+        /**
+         * 弹幕引擎现在是否应该运行。
+         *
+         * 视频在播、没在缓冲、并且用户开着弹幕，三者同时满足才运行。弹幕关着的时候如果只是把弹幕层
+         * 的透明度设成 0，引擎照样逐帧渲染，白白占用 CPU/GPU——在电视盒子上这是界面侧最大的开销。
+         *
+         * @param playerState 视频播放状态。
+         * @param isBuffering 视频是否在缓冲。
+         * @param danmakuEnabled 用户是否开着弹幕。
+         * @return 弹幕引擎是否应该运行。
+         */
+        fun shouldRun(
+            playerState: PlayerState,
+            isBuffering: Boolean,
+            danmakuEnabled: Boolean,
+        ): Boolean = danmakuEnabled && playerState == PlayerState.Playing && !isBuffering
 
         /** 播放弹幕（与视频播放同步）。 */
         fun play() {

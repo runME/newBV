@@ -1329,7 +1329,16 @@ class PlayerViewModel
             return MediaUrls(videoUrl, audioUrl)
         }
 
-        private fun executePlayback(mediaUrls: MediaUrls) {
+        /**
+         * 用解析出的地址开始播放。
+         *
+         * 有断点续播进度时，在 `prepare()` 之后、起播之前就 seek 到续播点：
+         * 播放器直接从续播点开始缓冲。原先要等第一帧渲染完（播放器的 onPlay 回调）才 seek，
+         * 观众会先看到片头闪一下再跳走，还要多缓冲一遍开头。
+         *
+         * @param mediaUrls 解析出的视频 / 音频地址。
+         */
+        internal fun executePlayback(mediaUrls: MediaUrls) {
             val player =
                 videoPlayer ?: run {
                     logger.error { "VideoPlayer is not initialized!" }
@@ -1337,6 +1346,14 @@ class PlayerViewModel
                 }
             player.playUrl(mediaUrls.videoUrl, mediaUrls.audioUrl)
             player.prepare()
+            // 历史接口和 UiState 以秒保存进度，播放器 seek API 使用毫秒
+            val resumePositionMs = _uiState.value.lastPlayed.toLong() * 1000L
+            if (resumePositionMs > 0) {
+                player.seekTo(resumePositionMs)
+                // 续播位置已经生效，onPlay 里不必再 seek 一次
+                _uiState.update { it.copy(lastPlayed = 0) }
+                showBackToStart()
+            }
             player.start()
         }
 
@@ -1430,10 +1447,16 @@ class PlayerViewModel
             }
         }
 
+        /** 兜底：起播时没能提前 seek（比如 [executePlayback] 之外的起播路径）的话，在这里补上。 */
         private fun seekToLastPlayed() {
             // 历史接口和 UiState 以秒保存进度，播放器 seek API 使用毫秒。
             val time = _uiState.value.lastPlayed.toLong() * 1000L
             videoPlayer?.seekTo(time)
+            showBackToStart()
+        }
+
+        /** 弹出「回到开头」提示，并在倒计时结束后自动收起。 */
+        private fun showBackToStart() {
             _uiState.update { it.copy(showBackToStart = true) }
             backToStartCountdownJob?.cancel()
             backToStartCountdownJob =
@@ -1664,7 +1687,8 @@ class PlayerViewModel
             val audio: Audio,
         )
 
-        private data class MediaUrls(
+        /** 解析出的视频 / 音频播放地址。 */
+        internal data class MediaUrls(
             val videoUrl: String,
             val audioUrl: String?,
         )

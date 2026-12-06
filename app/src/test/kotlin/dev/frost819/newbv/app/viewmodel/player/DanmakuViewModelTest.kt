@@ -5,6 +5,7 @@ import com.kuaishou.akdanmaku.data.DanmakuItemData
 import com.kuaishou.akdanmaku.ui.DanmakuPlayer
 import dev.frost819.newbv.app.data.danmaku.DanmakuFilterRepository
 import dev.frost819.newbv.app.ui.action.player.DanmakuSettingAction
+import dev.frost819.newbv.app.ui.state.player.PlayerState
 import dev.frost819.newbv.biliapi.entity.danmaku.DanmakuMeta
 import dev.frost819.newbv.biliapi.http.BiliHttpApi
 import dev.frost819.newbv.biliapi.http.entity.danmaku.DanmakuData
@@ -118,6 +119,17 @@ class DanmakuViewModelTest {
         assertThat(state.speedFactor).isEqualTo(1f)
         assertThat(state.maskEnabled).isFalse()
         assertThat(state.enabledTypes).isNotEmpty()
+    }
+
+    @Test
+    fun `engine runs only while playing, not buffering and danmaku enabled`() {
+        assertThat(viewModel.shouldRun(PlayerState.Playing, isBuffering = false, danmakuEnabled = true)).isTrue()
+
+        assertThat(viewModel.shouldRun(PlayerState.Paused, isBuffering = false, danmakuEnabled = true)).isFalse()
+        assertThat(viewModel.shouldRun(PlayerState.Error("boom"), isBuffering = false, danmakuEnabled = true)).isFalse()
+        assertThat(viewModel.shouldRun(PlayerState.Playing, isBuffering = true, danmakuEnabled = true)).isFalse()
+        // 弹幕关着时引擎不该继续渲染（原来只是把透明度设成 0）
+        assertThat(viewModel.shouldRun(PlayerState.Playing, isBuffering = false, danmakuEnabled = false)).isFalse()
     }
 
     @Test

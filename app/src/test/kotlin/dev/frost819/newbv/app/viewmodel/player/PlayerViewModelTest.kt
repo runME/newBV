@@ -45,6 +45,7 @@ import io.mockk.mockk
 import io.mockk.mockkObject
 import io.mockk.unmockkObject
 import io.mockk.verify
+import io.mockk.verifyOrder
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.cancel
@@ -750,6 +751,42 @@ class PlayerViewModelTest {
             verify { mockPlayer.seekTo(30_000L) }
             assertThat(viewModel.uiState.value.lastPlayed).isEqualTo(0)
             assertThat(viewModel.uiState.value.showBackToStart).isTrue()
+        }
+
+    @Test
+    fun `resume position is seeked before playback starts`() =
+        runTest(testDispatcher) {
+            setVideoPlayer(mockPlayer)
+            updateUiState { it.copy(lastPlayed = 30) }
+
+            viewModel.executePlayback(
+                PlayerViewModel.MediaUrls("https://cdn.example/v.m4s", "https://cdn.example/a.m4s"),
+            )
+
+            // prepare 之后、start 之前 seek：播放器直接从续播点开始缓冲，不会先播一下片头
+            verifyOrder {
+                mockPlayer.playUrl("https://cdn.example/v.m4s", "https://cdn.example/a.m4s")
+                mockPlayer.prepare()
+                mockPlayer.seekTo(30_000L)
+                mockPlayer.start()
+            }
+            assertThat(viewModel.uiState.value.lastPlayed).isEqualTo(0)
+            assertThat(viewModel.uiState.value.showBackToStart).isTrue()
+
+            // 第一帧渲染完的 onPlay 不再重复 seek
+            getVideoPlayerListener().onPlay()
+            verify(exactly = 1) { mockPlayer.seekTo(any()) }
+        }
+
+    @Test
+    fun `playback starts from the beginning when there is no resume position`() =
+        runTest(testDispatcher) {
+            setVideoPlayer(mockPlayer)
+
+            viewModel.executePlayback(PlayerViewModel.MediaUrls("https://cdn.example/v.m4s", null))
+
+            verify(exactly = 0) { mockPlayer.seekTo(any()) }
+            verify { mockPlayer.start() }
         }
 
     @Test

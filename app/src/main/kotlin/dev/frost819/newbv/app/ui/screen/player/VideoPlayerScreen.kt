@@ -198,20 +198,25 @@ fun VideoPlayerScreen(
         }
     }
 
-    // 弹幕时间轴同步：喂入视频位置，VM 内驱动分段加载并按位置跳变自动对齐引擎时钟
-    LaunchedEffect(Unit) {
-        playerViewModel.seekerState
-            .map { it.currentTime }
-            .collect { danmakuViewModel.onVideoPositionChanged(it) }
-    }
-
-    // 弹幕运行同步：视频播放中且未缓冲时弹幕运行，其余情况（暂停/出错/结束/缓冲）暂停
-    LaunchedEffect(uiState.playerState, uiState.isBuffering) {
-        if (uiState.playerState == PlayerState.Playing && !uiState.isBuffering) {
+    // 弹幕开着：视频播放中且未缓冲时弹幕运行；暂停/出错/结束/缓冲/弹幕关着时引擎停下，
+    // 关着弹幕时不再只是把透明度设成 0 白白渲染
+    val danmakuEnabled = danmakuState.enabledTypes.isNotEmpty()
+    LaunchedEffect(uiState.playerState, uiState.isBuffering, danmakuEnabled) {
+        if (danmakuViewModel.shouldRun(uiState.playerState, uiState.isBuffering, danmakuEnabled)) {
             danmakuViewModel.play()
         } else {
             danmakuViewModel.pause()
         }
+    }
+
+    // 弹幕时间轴同步：喂入视频位置，VM 内驱动分段加载并按位置跳变自动对齐引擎时钟。
+    // 弹幕关着时不喂：引擎已停，也不必下载弹幕分段；重新打开后下一次节拍就会对齐并补加载
+    LaunchedEffect(danmakuEnabled) {
+        playerViewModel.seekerState
+            .map { it.currentTime }
+            .collect { position ->
+                if (danmakuEnabled) danmakuViewModel.onVideoPositionChanged(position)
+            }
     }
 
     // 弹幕倍速同步：初始默认倍速、菜单/快捷键切换、播放器重建等所有路径统一由播放速度状态驱动
@@ -403,7 +408,7 @@ fun VideoPlayerScreen(
                     modifier =
                         Modifier
                             .fillMaxSize()
-                            .alpha(if (danmakuState.enabledTypes.isNotEmpty()) danmakuState.alpha else 0f)
+                            .alpha(if (danmakuEnabled) danmakuState.alpha else 0f)
                             .danmakuMask(
                                 frame = currentDanmakuMaskFrame,
                                 aspectRatio = aspectRatio,
