@@ -1,5 +1,6 @@
 package dev.frost819.newbv.app.ui.screen.home
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -54,6 +55,11 @@ fun HomeContent(
     val firstTab = remember { Prefs.firstHomeTopNavItem }
     var selectedTab by rememberSaveable { mutableStateOf(firstTab) }
     var focusOnContent by remember { mutableStateOf(false) }
+
+    // 内容区持有焦点时，返回键先把焦点移回顶部分类（点一下分类即可刷新），再次返回才退出应用
+    BackHandler(enabled = focusOnContent) {
+        runCatching { navFocusRequester.requestFocus() }
+    }
     val uiState by viewModel.uiState.collectAsState()
 
     val reorderedItems =

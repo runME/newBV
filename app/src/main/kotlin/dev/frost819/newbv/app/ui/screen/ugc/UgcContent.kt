@@ -1,5 +1,6 @@
 package dev.frost819.newbv.app.ui.screen.ugc
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.PaddingValues
@@ -94,6 +95,11 @@ fun UgcContent(
 ) {
     var selectedTab by rememberSaveable { mutableStateOf(UgcTabItem.Douga) }
     var focusOnContent by remember { mutableStateOf(false) }
+
+    // 内容区持有焦点时，返回键先把焦点移回顶部分类（点一下分类即可刷新），再次返回才退出应用
+    BackHandler(enabled = focusOnContent) {
+        runCatching { navFocusRequester.requestFocus() }
+    }
     val uiState by viewModel.uiState.collectAsState()
 
     Material3Scaffold(
