@@ -1,18 +1,15 @@
 package dev.frost819.newbv.app.ui.screen.detail
 
 import androidx.compose.animation.animateContentSize
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -48,12 +45,9 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.navigation.NavController
 import androidx.navigation.NavGraphBuilder
@@ -79,6 +73,7 @@ import dev.frost819.newbv.app.ui.component.comment.CommentDialogMode
 import dev.frost819.newbv.app.ui.component.comment.CommentsDialog
 import dev.frost819.newbv.app.ui.component.dialog.EpisodeListButton
 import dev.frost819.newbv.app.ui.component.dialog.EpisodeListDialog
+import dev.frost819.newbv.app.ui.component.dialog.FavoriteFolderDialog
 import dev.frost819.newbv.app.ui.component.focusSaverItem
 import dev.frost819.newbv.app.ui.component.rememberFocusSaver
 import dev.frost819.newbv.app.ui.component.videocard.SmallVideoCard
@@ -97,7 +92,6 @@ import dev.frost819.newbv.app.viewmodel.common.WatchLaterViewModel
 import dev.frost819.newbv.app.viewmodel.detail.VideoDetailUiEffect
 import dev.frost819.newbv.app.viewmodel.detail.VideoDetailUiState
 import dev.frost819.newbv.app.viewmodel.detail.VideoDetailViewModel
-import dev.frost819.newbv.biliapi.entity.FavoriteFolderMetadata
 import dev.frost819.newbv.biliapi.entity.video.RelatedVideo
 import dev.frost819.newbv.biliapi.entity.video.Tag
 import dev.frost819.newbv.biliapi.entity.video.VideoDetail
@@ -410,89 +404,6 @@ private fun VideoDetailContent(
             viewModel = commentViewModel,
             onDismiss = { showCommentsDialog = false },
         )
-    }
-}
-
-@OptIn(ExperimentalTvMaterial3Api::class)
-@Composable
-private fun FavoriteFolderDialog(
-    folders: List<FavoriteFolderMetadata>,
-    selectedFolderIds: Set<Long>,
-    onDismiss: () -> Unit,
-    onUpdate: (List<Long>) -> Unit,
-) {
-    val selectedIds = remember { androidx.compose.runtime.mutableStateListOf<Long>() }
-    val defaultFocusRequester = remember { FocusRequester() }
-
-    LaunchedEffect(selectedFolderIds) {
-        selectedIds.clear()
-        selectedIds.addAll(selectedFolderIds)
-    }
-
-    Dialog(
-        onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false),
-    ) {
-        Box(
-            modifier =
-                Modifier
-                    .focusRequester(defaultFocusRequester)
-                    .onGloballyPositioned {
-                        runCatching { defaultFocusRequester.requestFocus() }
-                    }.width(500.dp)
-                    .clip(MaterialTheme.shapes.large)
-                    .background(MaterialTheme.colorScheme.surface)
-                    .padding(20.dp),
-        ) {
-            Column {
-                Text(
-                    text = "选择收藏夹",
-                    style = MaterialTheme.typography.titleMedium,
-                    color = MaterialTheme.colorScheme.onSurface,
-                    modifier = Modifier.padding(bottom = 16.dp),
-                )
-
-                androidx.compose.foundation.layout.FlowRow(
-                    modifier =
-                        Modifier
-                            .heightIn(max = 300.dp)
-                            .verticalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    folders.forEachIndexed { index, folder ->
-                        val selected = selectedIds.contains(folder.id)
-                        androidx.tv.material3.FilterChip(
-                            selected = selected,
-                            onClick = {
-                                if (selectedIds.contains(folder.id)) {
-                                    selectedIds.remove(folder.id)
-                                } else {
-                                    selectedIds.add(folder.id)
-                                }
-                                onUpdate(selectedIds.toList())
-                            },
-                            modifier =
-                                Modifier.touchClickable(
-                                    onClick = {
-                                        if (selectedIds.contains(folder.id)) {
-                                            selectedIds.remove(folder.id)
-                                        } else {
-                                            selectedIds.add(folder.id)
-                                        }
-                                        onUpdate(selectedIds.toList())
-                                    },
-                                ),
-                        ) {
-                            Text(
-                                text = folder.title,
-                                style = MaterialTheme.typography.labelMedium,
-                            )
-                        }
-                    }
-                }
-            }
-        }
     }
 }
 

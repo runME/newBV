@@ -16,7 +16,6 @@ import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Apps
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
@@ -27,6 +26,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.focusRestorer
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
@@ -178,10 +178,7 @@ fun <T> EpisodeListDialog(
     var selectedTab by remember { mutableIntStateOf(0) }
     val dialogFocusRequester = remember { FocusRequester() }
     val tabFocusRequester = remember { FocusRequester() }
-
-    LaunchedEffect(Unit) {
-        runCatching { dialogFocusRequester.requestFocus() }
-    }
+    val initialFocus = remember { InitialFocusRequest(dialogFocusRequester) }
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -194,6 +191,8 @@ fun <T> EpisodeListDialog(
             modifier =
                 Modifier
                     .focusRequester(dialogFocusRequester)
+                    // 首次布局完成后请求一次初始焦点，落在第一个可聚焦元素上
+                    .onGloballyPositioned(initialFocus)
                     .size(width = 600.dp, height = 330.dp)
                     .clip(MaterialTheme.shapes.large)
                     .background(MaterialTheme.colorScheme.surface),
