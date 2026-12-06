@@ -95,4 +95,31 @@ object PlayerConstants {
 
     /** 返回键退出确认窗口（毫秒）。 */
     const val BACK_EXIT_WINDOW_MS = 3_000L
+
+    /**
+     * 起播后单次缓冲持续超过这个时长（毫秒）仍没恢复，视为线路卡顿并换线。
+     *
+     * 正常线路的重新缓冲一般 1~2 秒内恢复（卡顿恢复只需先缓冲 3 秒媒体）。
+     */
+    const val BUFFERING_CDN_SWITCH_DELAY_MS = 8_000L
+
+    /** 「反复缓冲」判定的时间窗口（毫秒）：窗口内重新缓冲次数达到阈值即视为线路卡顿。 */
+    const val REBUFFER_WINDOW_MS = 30_000L
+
+    /**
+     * [REBUFFER_WINDOW_MS] 内重新缓冲达到这个次数即视为线路卡顿。
+     *
+     * 与 [BUFFERING_CDN_SWITCH_DELAY_MS] 的分工见 `PlayerViewModel.evaluateBuffering`。
+     */
+    const val REBUFFER_SWITCH_THRESHOLD = 3
+
+    /** 每次换源（新视频 / 换画质）最多因为缓冲主动换线几次，避免在几条都不好的线路间来回折腾。 */
+    const val MAX_BUFFERING_CDN_SWITCHES = 2
+
+    /**
+     * 用户拖动进度后，紧接着的那次缓冲视为拖动造成、不计入换线判定；这个标记保留的时长（毫秒）。
+     *
+     * 拖到已缓冲的位置不会产生缓冲，标记不能一直留着，否则会吞掉之后真正的卡顿。
+     */
+    const val SEEK_REBUFFER_GRACE_MS = 3_000L
 }

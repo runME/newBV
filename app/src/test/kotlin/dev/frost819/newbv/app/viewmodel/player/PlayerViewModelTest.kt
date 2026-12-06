@@ -38,6 +38,7 @@ import dev.frost819.newbv.player.AbstractVideoPlayer
 import dev.frost819.newbv.player.CdnSelector
 import dev.frost819.newbv.player.VideoPlayerListener
 import dev.frost819.newbv.player.impl.exo.ExoPlayerFactory
+import io.mockk.clearMocks
 import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
@@ -167,6 +168,16 @@ class PlayerViewModelTest {
     }
 
     /**
+     * 让 ViewModel 进入「用户要播放」的意图。
+     *
+     * 正式代码里加载视频（loadVideoWithResources）就会落下这个意图；
+     * 直接调 executePlayback 的用例在这里补上。
+     */
+    private fun wantPlayback() {
+        viewModel.resumePlayback()
+    }
+
+    /**
      * Get the private videoPlayerListener field via reflection.
      *
      * The listener is a `private val` anonymous object implementing [VideoPlayerListener].
@@ -284,11 +295,77 @@ class PlayerViewModelTest {
         runTest(testDispatcher) {
             setVideoPlayer(mockPlayer)
             every { mockPlayer.isPlaying } returns true
+            getVideoPlayerListener().onPlay()
 
             viewModel.togglePlayPause()
 
             verify { mockPlayer.pause() }
+            assertThat(viewModel.uiState.value.playerState).isEqualTo(PlayerState.Paused)
         }
+
+    @Test
+    fun `togglePlayPause pauses while rebuffering`() =
+        runTest(testDispatcher) {
+            setVideoPlayer(mockPlayer)
+            getVideoPlayerListener().onPlay()
+            // 重新缓冲时 isPlaying 恒为 false，但用户并没有暂停
+            every { mockPlayer.isPlaying } returns false
+            getVideoPlayerListener().onBuffering()
+
+            viewModel.togglePlayPause()
+
+            // 以前按 isPlaying 判断，这里会走成分支 start()，缓冲期间暂停键无效
+            verify { mockPlayer.pause() }
+            verify(exactly = 0) { mockPlayer.start() }
+            assertThat(viewModel.uiState.value.playerState).isEqualTo(PlayerState.Paused)
+        }
+
+    @Test
+    fun `pausePlayback pauses while rebuffering`() =
+        runTest(testDispatcher) {
+            setVideoPlayer(mockPlayer)
+            getVideoPlayerListener().onPlay()
+            every { mockPlayer.isPlaying } returns false
+            getVideoPlayerListener().onBuffering()
+
+            viewModel.pausePlayback()
+
+            // 打开评论面板、切到后台都走这里；以前缓冲期间不调 pause()，缓冲一结束就在后台出声
+            verify { mockPlayer.pause() }
+            assertThat(viewModel.uiState.value.playerState).isEqualTo(PlayerState.Paused)
+        }
+
+    @Test
+    fun `rebuffering keeps the Playing state`() =
+        runTest(testDispatcher) {
+            val listener = getVideoPlayerListener()
+            listener.onPlay()
+
+            // ExoPlayer 重新缓冲时先回调 STATE_BUFFERING，再回调 isPlaying=false
+            listener.onBuffering()
+            listener.onPause()
+
+            assertThat(viewModel.uiState.value.playerState).isEqualTo(PlayerState.Playing)
+            assertThat(viewModel.uiState.value.isBuffering).isTrue()
+        }
+
+    // 不放进 runTest：onReady 会启动进度轮询（无限循环任务），虚拟时间会被无限推进直到 OOM（AGENTS.md §11.5.4）；
+    // 这里断言的都是同步状态变更，用不到虚拟时间
+    @Test
+    fun `onReady stops the spinner when the user paused during buffering`() {
+        setVideoPlayer(mockPlayer)
+        every { Prefs.showPlayerDebugInfo } returns false
+        val listener = getVideoPlayerListener()
+        listener.onPlay()
+        listener.onBuffering()
+        viewModel.pausePlayback()
+
+        // 用户暂停后数据就绪：播放器不会起播、也没有 onPlay 来收起转圈
+        listener.onReady()
+
+        assertThat(viewModel.uiState.value.playerState).isEqualTo(PlayerState.Paused)
+        assertThat(viewModel.uiState.value.isBuffering).isFalse()
+    }
 
     @Test
     fun `togglePlayPause starts when paused`() =
@@ -758,6 +835,7 @@ class PlayerViewModelTest {
         runTest(testDispatcher) {
             setVideoPlayer(mockPlayer)
             updateUiState { it.copy(lastPlayed = 30) }
+            wantPlayback()
 
             viewModel.executePlayback(
                 PlayerViewModel.MediaUrls("https://cdn.example/v.m4s", "https://cdn.example/a.m4s"),
@@ -782,11 +860,27 @@ class PlayerViewModelTest {
     fun `playback starts from the beginning when there is no resume position`() =
         runTest(testDispatcher) {
             setVideoPlayer(mockPlayer)
+            wantPlayback()
 
             viewModel.executePlayback(PlayerViewModel.MediaUrls("https://cdn.example/v.m4s", null))
 
             verify(exactly = 0) { mockPlayer.seekTo(any()) }
             verify { mockPlayer.start() }
+        }
+
+    @Test
+    fun `playback stays paused when the user paused while the video was loading`() =
+        runTest(testDispatcher) {
+            setVideoPlayer(mockPlayer)
+            // 加载期间离开了播放页或切到后台
+            viewModel.pausePlayback()
+
+            viewModel.executePlayback(PlayerViewModel.MediaUrls("https://cdn.example/v.m4s", null))
+
+            // 人已经不在播放页，不能等地址解析完就在后台出声
+            verify(exactly = 0) { mockPlayer.start() }
+            verify(atLeast = 1) { mockPlayer.pause() }
+            assertThat(viewModel.uiState.value.playerState).isEqualTo(PlayerState.Paused)
         }
 
     @Test
@@ -1259,6 +1353,286 @@ class PlayerViewModelTest {
 
             verify(exactly = 0) { mockPlayer.playUrl(any(), any()) }
             assertThat(viewModel.uiState.value.playerState).isInstanceOf(PlayerState.Error::class.java)
+        }
+
+    // ── 起播后持续 / 反复缓冲换线 (#339) ──────────────────────
+
+    private val cdn1 = "https://cdn1.example/v.m4s"
+    private val cdn2 = "https://cdn2.example/v.m4s"
+    private val cdn3 = "https://cdn3.example/v.m4s"
+    private val cdn4 = "https://cdn4.example/v.m4s"
+    private val cdnAudio = "https://cdn1.example/a.m4s"
+
+    /** 开启自动选源、给出候选 CDN，并处于「用户要播放」的意图下（播放器还没出过画面）。 */
+    private fun preparePlaybackWithCdnCandidates(videoUrls: List<String>) {
+        setVideoPlayer(mockPlayer)
+        every { Prefs.autoSelectCdn } returns true
+        every { mockPlayer.currentPosition } returns 5_000L
+        setCdnCandidates(video = videoUrls, audio = listOf(cdnAudio))
+        wantPlayback()
+        // 准备阶段的调用（wantPlayback 触发的 start）不属于被测行为
+        clearMocks(mockPlayer, answers = false, recordedCalls = true)
+    }
+
+    /** [preparePlaybackWithCdnCandidates] 之后让播放器回调过一次 onPlay（已经出过画面）。 */
+    private fun startedPlaybackWithCdnCandidates(videoUrls: List<String>) {
+        preparePlaybackWithCdnCandidates(videoUrls)
+        getVideoPlayerListener().onPlay()
+    }
+
+    @Test
+    fun `buffering before the first frame never switches CDN`() =
+        runTest(testDispatcher) {
+            preparePlaybackWithCdnCandidates(listOf(cdn1, cdn2))
+
+            // 还没有 onPlay：这是起播阶段的缓冲，建连、拉首帧本来就慢
+            getVideoPlayerListener().onBuffering()
+            advanceTimeBy(PlayerConstants.BUFFERING_CDN_SWITCH_DELAY_MS * 2)
+
+            verify(exactly = 0) { mockPlayer.playUrl(any(), any()) }
+        }
+
+    @Test
+    fun `buffering that lasts too long switches to the next CDN at the current position`() =
+        runTest(testDispatcher) {
+            startedPlaybackWithCdnCandidates(listOf(cdn1, cdn2, cdn3))
+            val listener = getVideoPlayerListener()
+
+            listener.onBuffering()
+            advanceTimeBy(PlayerConstants.BUFFERING_CDN_SWITCH_DELAY_MS - 1)
+            // 还在等待时间内：不急着换线
+            verify(exactly = 0) { mockPlayer.playUrl(any(), any()) }
+
+            advanceTimeBy(1)
+            runCurrent()
+
+            verifyOrder {
+                mockPlayer.playUrl(cdn2, cdnAudio)
+                mockPlayer.prepare()
+                mockPlayer.seekTo(5_000L)
+                mockPlayer.start()
+            }
+            assertThat(viewModel.uiState.value.playerState).isNotInstanceOf(PlayerState.Error::class.java)
+            assertThat(viewModel.uiState.value.isBuffering).isTrue()
+
+            // 新线路起播阶段的缓冲同样不计入：不会再继续往下换
+            listener.onBuffering()
+            advanceTimeBy(PlayerConstants.BUFFERING_CDN_SWITCH_DELAY_MS * 2)
+            verify(exactly = 0) { mockPlayer.playUrl(cdn3, any()) }
+        }
+
+    @Test
+    fun `buffering that recovers in time does not switch CDN`() =
+        runTest(testDispatcher) {
+            startedPlaybackWithCdnCandidates(listOf(cdn1, cdn2))
+            val listener = getVideoPlayerListener()
+
+            listener.onBuffering()
+            advanceTimeBy(PlayerConstants.BUFFERING_CDN_SWITCH_DELAY_MS / 2)
+            listener.onPlay()
+            advanceTimeBy(PlayerConstants.BUFFERING_CDN_SWITCH_DELAY_MS * 2)
+
+            verify(exactly = 0) { mockPlayer.playUrl(any(), any()) }
+        }
+
+    @Test
+    fun `frequent rebuffers switch CDN without waiting for the long buffering timeout`() =
+        runTest(testDispatcher) {
+            startedPlaybackWithCdnCandidates(listOf(cdn1, cdn2))
+            val listener = getVideoPlayerListener()
+
+            repeat(2) {
+                listener.onBuffering()
+                listener.onPlay()
+                advanceTimeBy(5_000)
+            }
+            verify(exactly = 0) { mockPlayer.playUrl(any(), any()) }
+
+            // 15 秒内第 3 次缓冲：每次都不长，但明显撑不起这个码率
+            listener.onBuffering()
+
+            verify { mockPlayer.playUrl(cdn2, cdnAudio) }
+            verify { mockPlayer.seekTo(5_000L) }
+        }
+
+    @Test
+    fun `rebuffers spread beyond the window do not switch CDN`() =
+        runTest(testDispatcher) {
+            startedPlaybackWithCdnCandidates(listOf(cdn1, cdn2))
+            val listener = getVideoPlayerListener()
+
+            repeat(3) {
+                listener.onBuffering()
+                listener.onPlay()
+                // 间隔 16 秒：第 3 次缓冲时第 1 次的标记已经出了 30 秒窗口
+                advanceTimeBy(16_000)
+            }
+            advanceTimeBy(PlayerConstants.BUFFERING_CDN_SWITCH_DELAY_MS)
+
+            verify(exactly = 0) { mockPlayer.playUrl(any(), any()) }
+        }
+
+    @Test
+    fun `buffering caused by seeking does not count towards a CDN switch`() =
+        runTest(testDispatcher) {
+            startedPlaybackWithCdnCandidates(listOf(cdn1, cdn2))
+            val listener = getVideoPlayerListener()
+
+            // 连续拖动几次进度，每次都重新缓冲
+            repeat(5) {
+                viewModel.seekToTime(30_000L * (it + 1))
+                listener.onBuffering()
+                listener.onPlay()
+                advanceTimeBy(1_000)
+            }
+            advanceTimeBy(PlayerConstants.BUFFERING_CDN_SWITCH_DELAY_MS)
+
+            verify(exactly = 0) { mockPlayer.playUrl(any(), any()) }
+        }
+
+    @Test
+    fun `seek exemption expires so a real stall afterwards still counts`() =
+        runTest(testDispatcher) {
+            startedPlaybackWithCdnCandidates(listOf(cdn1, cdn2))
+            val listener = getVideoPlayerListener()
+
+            // 拖到已缓冲的位置：没有产生缓冲，标记在 3 秒后作废
+            viewModel.seekToTime(60_000L)
+            advanceTimeBy(PlayerConstants.SEEK_REBUFFER_GRACE_MS)
+            runCurrent()
+
+            repeat(PlayerConstants.REBUFFER_SWITCH_THRESHOLD) {
+                listener.onBuffering()
+                listener.onPlay()
+                advanceTimeBy(1_000)
+            }
+
+            verify { mockPlayer.playUrl(cdn2, cdnAudio) }
+        }
+
+    @Test
+    fun `pausing cancels the pending CDN switch`() =
+        runTest(testDispatcher) {
+            startedPlaybackWithCdnCandidates(listOf(cdn1, cdn2))
+            val listener = getVideoPlayerListener()
+
+            listener.onBuffering()
+            viewModel.pausePlayback()
+            advanceTimeBy(PlayerConstants.BUFFERING_CDN_SWITCH_DELAY_MS * 2)
+
+            // 换线重播会 start()，用户暂停着的视频不能被它拉起来
+            verify(exactly = 0) { mockPlayer.playUrl(any(), any()) }
+            verify(exactly = 0) { mockPlayer.start() }
+            assertThat(viewModel.uiState.value.playerState).isEqualTo(PlayerState.Paused)
+        }
+
+    @Test
+    fun `resuming during the same buffering restarts the CDN switch timer`() =
+        runTest(testDispatcher) {
+            startedPlaybackWithCdnCandidates(listOf(cdn1, cdn2))
+            val listener = getVideoPlayerListener()
+
+            listener.onBuffering()
+            advanceTimeBy(4_000)
+            viewModel.pausePlayback()
+            advanceTimeBy(4_000)
+            viewModel.resumePlayback()
+            // 播放器不会重发 onBuffering，暂停时取消的计时要从恢复这一刻重新算
+            advanceTimeBy(PlayerConstants.BUFFERING_CDN_SWITCH_DELAY_MS - 1)
+            verify(exactly = 0) { mockPlayer.playUrl(any(), any()) }
+
+            advanceTimeBy(1)
+            runCurrent()
+
+            verify { mockPlayer.playUrl(cdn2, cdnAudio) }
+        }
+
+    @Test
+    fun `buffering switches are limited per playback`() =
+        runTest(testDispatcher) {
+            startedPlaybackWithCdnCandidates(listOf(cdn1, cdn2, cdn3, cdn4))
+            val listener = getVideoPlayerListener()
+
+            repeat(PlayerConstants.MAX_BUFFERING_CDN_SWITCHES) {
+                listener.onBuffering()
+                advanceTimeBy(PlayerConstants.BUFFERING_CDN_SWITCH_DELAY_MS)
+                runCurrent()
+                // 新线路起播了，但之后又卡住
+                listener.onPlay()
+            }
+            verify { mockPlayer.playUrl(cdn2, cdnAudio) }
+            verify { mockPlayer.playUrl(cdn3, cdnAudio) }
+
+            // 已经到上限：第 4 条候选留着给报错回退用，不再因为缓冲去试
+            listener.onBuffering()
+            advanceTimeBy(PlayerConstants.BUFFERING_CDN_SWITCH_DELAY_MS)
+            runCurrent()
+            verify(exactly = 0) { mockPlayer.playUrl(cdn4, any()) }
+        }
+
+    @Test
+    fun `buffering never switches CDN when autoSelectCdn is disabled`() =
+        runTest(testDispatcher) {
+            setVideoPlayer(mockPlayer)
+            every { Prefs.autoSelectCdn } returns false
+            setCdnCandidates(video = listOf(cdn1, cdn2), audio = listOf(cdnAudio))
+            val listener = getVideoPlayerListener()
+            listener.onPlay()
+
+            listener.onBuffering()
+            advanceTimeBy(PlayerConstants.BUFFERING_CDN_SWITCH_DELAY_MS * 2)
+            repeat(PlayerConstants.REBUFFER_SWITCH_THRESHOLD) {
+                listener.onBuffering()
+                listener.onPlay()
+            }
+
+            verify(exactly = 0) { mockPlayer.playUrl(any(), any()) }
+        }
+
+    @Test
+    fun `buffering does nothing when no CDN candidate is left`() =
+        runTest(testDispatcher) {
+            startedPlaybackWithCdnCandidates(listOf(cdn1))
+            val listener = getVideoPlayerListener()
+
+            repeat(PlayerConstants.REBUFFER_SWITCH_THRESHOLD) {
+                listener.onBuffering()
+                listener.onPlay()
+            }
+            listener.onBuffering()
+            advanceTimeBy(PlayerConstants.BUFFERING_CDN_SWITCH_DELAY_MS)
+            runCurrent()
+
+            verify(exactly = 0) { mockPlayer.playUrl(any(), any()) }
+        }
+
+    @Test
+    fun `starting another source drops the pending buffering switch`() =
+        runTest(testDispatcher) {
+            startedPlaybackWithCdnCandidates(listOf(cdn1, cdn2))
+            getVideoPlayerListener().onBuffering()
+
+            // 旧视频的计时还挂着，此时换了画质 / 换了集
+            viewModel.executePlayback(PlayerViewModel.MediaUrls(cdn1, cdnAudio))
+            advanceTimeBy(PlayerConstants.BUFFERING_CDN_SWITCH_DELAY_MS * 2)
+
+            // 只允许换源本身这一次 playUrl，不能再用旧候选去重播
+            verify(exactly = 1) { mockPlayer.playUrl(any(), any()) }
+        }
+
+    @Test
+    fun `buffering CDN switch toasts the line switch`() =
+        runTest(testDispatcher) {
+            startedPlaybackWithCdnCandidates(listOf(cdn1, cdn2))
+            viewModel.uiEffect.test {
+                getVideoPlayerListener().onBuffering()
+                advanceTimeBy(PlayerConstants.BUFFERING_CDN_SWITCH_DELAY_MS)
+                runCurrent()
+
+                val effect = awaitItem()
+                assertThat(effect).isInstanceOf(PlayerUiEffect.ShowToast::class.java)
+                assertThat((effect as PlayerUiEffect.ShowToast).message).contains("缓冲")
+            }
         }
 
     private fun dashVideo(

@@ -82,6 +82,12 @@ private const val PLAYER_ACTION_TIMEOUT_MS = 10_000L
 /** 同时观看人数刷新间隔（cid 就绪后周期轮询）。 */
 private const val ONLINE_WATCH_REFRESH_MS = 60_000L
 
+/** 播放报错后换线的提示。 */
+private const val CDN_ERROR_SWITCH_TOAST = "当前播放线路异常，已切换到备用线路"
+
+/** 播放中因持续或反复缓冲而换线的提示。 */
+private const val CDN_BUFFERING_SWITCH_TOAST = "当前线路缓冲缓慢，已切换到备用线路"
+
 /**
  * 音频解码失败时的回退顺序。
  *
@@ -170,6 +176,30 @@ class PlayerViewModel
         /** 运行时 CDN 回退已尝试到的候选下标。 */
         private var cdnFallbackIndex = 0
 
+        /**
+         * 用户是否要求播放（ExoPlayer 的 playWhenReady 语义）。
+         *
+         * 不能用 `isPlaying` 代替：重新缓冲时它恒为 false，会被当成「已暂停」，
+         * 于是缓冲期间按暂停没有效果，换线重播还会把用户暂停的视频拉起来。
+         */
+        private var playbackWanted = false
+
+        /** 当前媒体源是否已经出过画面。起播阶段的缓冲不算线路问题，见 [evaluateBuffering]。 */
+        private var playbackStarted = false
+
+        /** 本次换源（新视频 / 换画质）以来，因为缓冲主动换线的次数。 */
+        private var bufferingSwitchCount = 0
+
+        /** 「单次缓冲持续过久」的计时任务。 */
+        private var bufferingSwitchJob: Job? = null
+
+        /** 用户刚拖动过进度：紧接着的那次缓冲是拖动造成的。 */
+        private var seekRebufferExpected = false
+        private var seekRebufferGraceJob: Job? = null
+
+        /** 「反复缓冲」滑动窗口内的标记，每个标记在 [PlayerConstants.REBUFFER_WINDOW_MS] 后过期。 */
+        private val recentRebuffers = mutableListOf<Any>()
+
         private val detachedWorkScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
         private val _uiState = MutableStateFlow(PlayerUiState())
@@ -244,7 +274,15 @@ class PlayerViewModel
 
                 override fun onReady() {
                     logger.info { "onReady" }
-                    _uiState.update { it.copy(playerState = PlayerState.Ready) }
+                    _uiState.update {
+                        when {
+                            playbackWanted -> it.copy(playerState = PlayerState.Ready)
+                            // 用户在缓冲期间按了暂停：数据就绪后播放器不会起播、也没有 onPlay 回调，
+                            // 转圈要在这里收起，状态保持暂停
+                            it.playerState == PlayerState.Paused -> it.copy(isBuffering = false)
+                            else -> it
+                        }
+                    }
                     updatePlaySpeed(forceUpdate = true)
                     startSeekerUpdater()
                     startDebugInfoUpdater()
@@ -252,6 +290,9 @@ class PlayerViewModel
 
                 override fun onPlay() {
                     logger.info { "onPlay" }
+                    playbackWanted = true
+                    playbackStarted = true
+                    cancelBufferingSwitch()
                     _uiState.update { it.copy(playerState = PlayerState.Playing, isBuffering = false) }
                     if (_uiState.value.lastPlayed > 0) {
                         seekToLastPlayed()
@@ -263,16 +304,22 @@ class PlayerViewModel
                     logger.info { "onPause" }
                     // 出错后 ExoPlayer 会紧跟着回调 isPlaying=false，不能把错误态覆盖成暂停态
                     if (_uiState.value.playerState is PlayerState.Error) return
+                    // 重新缓冲、换源重播时 isPlaying 也会变 false，但用户并没有暂停：
+                    // 只有用户主动暂停（[playbackWanted] 为 false）才进入暂停态，否则缓冲结束会接着播
+                    if (playbackWanted) return
                     _uiState.update { it.copy(playerState = PlayerState.Paused) }
                 }
 
                 override fun onBuffering() {
                     logger.info { "onBuffering" }
                     _uiState.update { it.copy(isBuffering = true) }
+                    if (playbackWanted && playbackStarted) evaluateBuffering()
                 }
 
                 override fun onEnd() {
                     logger.info { "onEnd" }
+                    playbackWanted = false
+                    cancelBufferingSwitch()
                     stopSeekerUpdater()
                     stopDebugInfoUpdater()
                     _uiState.update { it.copy(playerState = PlayerState.Ended) }
@@ -473,6 +520,7 @@ class PlayerViewModel
         /** 释放播放器资源，同步进度到 B 站。 */
         fun detachPlayer() {
             syncProgress(scope = detachedWorkScope, isDetaching = true)
+            cancelBufferingSwitch()
             videoPlayer?.release()
             videoPlayer = null
             stopSeekerUpdater()
@@ -483,17 +531,26 @@ class PlayerViewModel
 
         /** 播放/暂停切换。 */
         fun togglePlayPause() {
-            val player = videoPlayer ?: return
-            if (player.isPlaying) {
-                player.pause()
-            } else {
-                player.start()
-            }
+            if (videoPlayer == null) return
+            // 不能看 isPlaying：重新缓冲时它恒为 false，会被当成「已暂停」，结果缓冲期间暂停键无效
+            if (playbackWanted) pausePlayback() else resumePlayback()
         }
 
-        /** 暂停视频，不改变其它播放器设置。 */
+        /**
+         * 暂停视频，不改变其它播放器设置。
+         *
+         * 无论是正在播放还是正在缓冲都会暂停；缓冲期间 `isPlaying` 本来就是 false，
+         * 只在那里判断会让「打开评论面板」「切到后台」时的暂停失效，缓冲一结束就在后台出声。
+         */
         fun pausePlayback() {
-            if (videoPlayer?.isPlaying == true) videoPlayer?.pause()
+            // 先落意图再暂停：播放器的 onPause 回调靠它区分「用户暂停」和「缓冲导致的 isPlaying=false」
+            playbackWanted = false
+            cancelBufferingSwitch()
+            videoPlayer?.pause()
+            // 缓冲期间 pause() 不会再触发 onPause 回调（isPlaying 没有变化），状态在这里直接落定
+            if (_uiState.value.playerState !is PlayerState.Error) {
+                _uiState.update { it.copy(playerState = PlayerState.Paused) }
+            }
         }
 
         /**
@@ -510,7 +567,10 @@ class PlayerViewModel
 
         /** 恢复视频播放。 */
         fun resumePlayback() {
+            playbackWanted = true
             if (videoPlayer?.isPlaying != true) videoPlayer?.start()
+            // 暂停时取消了换线计时；恢复时如果还在缓冲，播放器不会重发 onBuffering，这里把计时接上
+            if (_uiState.value.isBuffering) scheduleBufferingCdnSwitch()
         }
 
         /** 切换当前视频点赞状态，并同步详情页。 */
@@ -627,6 +687,7 @@ class PlayerViewModel
 
         /** 跳转到指定位置（毫秒）。 */
         fun seekToTime(time: Long) {
+            expectSeekRebuffer()
             videoPlayer?.seekTo(time)
             _seekerState.update { it.copy(currentTime = time) }
         }
@@ -635,6 +696,7 @@ class PlayerViewModel
         fun backToStart() {
             backToStartCountdownJob?.cancel()
             _uiState.update { it.copy(showBackToStart = false) }
+            expectSeekRebuffer()
             videoPlayer?.seekTo(0)
         }
 
@@ -735,6 +797,9 @@ class PlayerViewModel
          * 通过 [videoSwitchEvent] 通知 UI 层协调弹幕/字幕重载。
          */
         fun playNewVideo(newVideo: VideoListItem) {
+            // 旧视频的缓冲计时不能带到新视频上：新地址解析出来之前到点的话，会用旧候选去重播
+            playbackWanted = false
+            enterStartupPhase()
             videoPlayer?.pause()
 
             val state = _uiState.value
@@ -832,6 +897,10 @@ class PlayerViewModel
          * 并行加载：播放地址 + 弹幕 + 字幕 + 蒙版 + 缩略图 + 分 P。
          */
         fun loadVideoWithResources() {
+            // 发起加载即代表用户要播放；加载期间按了暂停（见 pausePlayback）则起播时停在首帧
+            playbackWanted = true
+            cancelBufferingSwitch()
+
             val state = _uiState.value
             val aid = state.aid
             val cid = state.cid
@@ -942,6 +1011,8 @@ class PlayerViewModel
             position: Long,
         ) {
             val player = videoPlayer ?: return
+            playbackWanted = true
+            enterStartupPhase()
             _uiState.update { it.copy(playerState = PlayerState.Ready, isBuffering = true) }
             player.pause()
             player.playUrl(urls.videoUrl, urls.audioUrl)
@@ -1101,6 +1172,8 @@ class PlayerViewModel
 
         /** 置播放错误状态。 */
         private fun failPlayback(message: String) {
+            playbackWanted = false
+            cancelBufferingSwitch()
             _uiState.update {
                 it.copy(
                     playerState = PlayerState.Error(message),
@@ -1321,6 +1394,7 @@ class PlayerViewModel
                     audioCandidates
                 }
             cdnFallbackIndex = 0
+            bufferingSwitchCount = 0
 
             val videoUrl = videoCdnCandidates.firstOrNull() ?: return null
             val audioUrl = audioCdnCandidates.firstOrNull()
@@ -1336,6 +1410,9 @@ class PlayerViewModel
          * 播放器直接从续播点开始缓冲。原先要等第一帧渲染完（播放器的 onPlay 回调）才 seek，
          * 观众会先看到片头闪一下再跳走，还要多缓冲一遍开头。
          *
+         * 加载期间用户按了暂停或离开了播放页（[playbackWanted] 为 false）时停在首帧、不起播：
+         * 否则人已经不在播放页，缓冲一完成就在后台出声。
+         *
          * @param mediaUrls 解析出的视频 / 音频地址。
          */
         internal fun executePlayback(mediaUrls: MediaUrls) {
@@ -1344,6 +1421,7 @@ class PlayerViewModel
                     logger.error { "VideoPlayer is not initialized!" }
                     return
                 }
+            enterStartupPhase()
             player.playUrl(mediaUrls.videoUrl, mediaUrls.audioUrl)
             player.prepare()
             // 历史接口和 UiState 以秒保存进度，播放器 seek API 使用毫秒
@@ -1354,7 +1432,7 @@ class PlayerViewModel
                 _uiState.update { it.copy(lastPlayed = 0) }
                 showBackToStart()
             }
-            player.start()
+            if (playbackWanted) player.start() else player.pause()
         }
 
         private suspend fun updateVideoShot() {
@@ -1563,10 +1641,12 @@ class PlayerViewModel
         /**
          * 尝试切换到下一个候选 CDN 地址重播。
          *
-         * 仅在开启自动选源且仍有未尝试的候选时生效。保留当前播放位置，
+         * 仅在仍有未尝试的候选时生效（已试过的下标不会再回来）。保留当前播放位置，
          * 切换成功返回 `true`，无候选可用返回 `false`（由调用方上报错误）。
+         *
+         * @param message 换线成功后的提示，报错回退与缓冲换线各自的措辞不同
          */
-        private fun tryNextCdnFallback(): Boolean {
+        private fun tryNextCdnFallback(message: String = CDN_ERROR_SWITCH_TOAST): Boolean {
             val player = videoPlayer ?: return false
             val nextIndex = cdnFallbackIndex + 1
             val videoUrl = videoCdnCandidates.getOrNull(nextIndex) ?: return false
@@ -1575,10 +1655,101 @@ class PlayerViewModel
             val position = player.currentPosition
             logger.info { "CDN fallback #$nextIndex -> $videoUrl" }
             viewModelScope.launch {
-                _uiEffect.emit(PlayerUiEffect.ShowToast("当前播放线路异常，已切换到备用线路"))
+                _uiEffect.emit(PlayerUiEffect.ShowToast(message))
             }
             replayMedia(MediaUrls(videoUrl = videoUrl, audioUrl = audioUrl), position)
             return true
+        }
+
+        /** 是否还有没试过的候选 CDN。 */
+        private fun hasRemainingCdnCandidate(): Boolean = cdnFallbackIndex + 1 < videoCdnCandidates.size
+
+        /**
+         * 起播后进入缓冲时，判断当前线路是不是不行、要不要换到下一个候选 CDN。
+         *
+         * 起播测速只取文件开头，之后吞吐掉下来时不会报错，只会表现为持续或反复缓冲（issue #339），
+         * 所以除了报错回退之外还要看缓冲本身。两类正常缓冲不计入：起播阶段（还没出过画面）
+         * 和用户拖动进度紧接着的那次。其余缓冲命中任一信号就换线：
+         * - **持续缓冲**：单次缓冲超过 [PlayerConstants.BUFFERING_CDN_SWITCH_DELAY_MS] 仍未恢复；
+         * - **反复缓冲**：[PlayerConstants.REBUFFER_WINDOW_MS] 内重新缓冲达到
+         *   [PlayerConstants.REBUFFER_SWITCH_THRESHOLD] 次。
+         *
+         * 卡顿恢复要先缓冲 3 秒媒体，按此估算两个信号正好接上：吞吐掉到码率的四成以下时
+         * 单次缓冲就超过 8 秒，走持续缓冲；四成到七成之间是十几秒一次的频繁卡顿，走反复缓冲；
+         * 七成以上只是偶尔卡一下，不值得为换线重播付出重新起播的代价。
+         */
+        private fun evaluateBuffering() {
+            if (bufferingSwitchCount >= PlayerConstants.MAX_BUFFERING_CDN_SWITCHES) return
+            if (!Prefs.autoSelectCdn || !hasRemainingCdnCandidate()) return
+
+            if (seekRebufferExpected) {
+                seekRebufferExpected = false
+                seekRebufferGraceJob?.cancel()
+            } else {
+                val marker = Any()
+                recentRebuffers += marker
+                viewModelScope.launch {
+                    delay(PlayerConstants.REBUFFER_WINDOW_MS)
+                    recentRebuffers.remove(marker)
+                }
+                if (recentRebuffers.size >= PlayerConstants.REBUFFER_SWITCH_THRESHOLD) {
+                    switchCdnForBuffering()
+                    return
+                }
+            }
+            scheduleBufferingCdnSwitch()
+        }
+
+        /**
+         * 缓冲持续过久时换线。期间恢复播放（onPlay）、用户暂停、换源重播都会取消这个计时。
+         *
+         * 起播阶段的缓冲不计时：建连、拉首帧本来就慢，不算线路问题。
+         */
+        private fun scheduleBufferingCdnSwitch() {
+            if (!playbackStarted) return
+            if (bufferingSwitchJob?.isActive == true) return
+            bufferingSwitchJob =
+                viewModelScope.launch {
+                    delay(PlayerConstants.BUFFERING_CDN_SWITCH_DELAY_MS)
+                    // 接下来的换线重播会取消「上一个计时任务」，先把自己摘掉，别把自己取消了
+                    bufferingSwitchJob = null
+                    switchCdnForBuffering()
+                }
+        }
+
+        /** 因为缓冲换线：此刻仍在缓冲、用户仍要播放才换，并计入本次换源的换线次数。 */
+        private fun switchCdnForBuffering() {
+            if (!playbackWanted || !_uiState.value.isBuffering) return
+            if (tryNextCdnFallback(CDN_BUFFERING_SWITCH_TOAST)) bufferingSwitchCount++
+        }
+
+        /** 进入新一轮起播：换源后的缓冲从零开始观察，出画面之前的缓冲不计入换线判定。 */
+        private fun enterStartupPhase() {
+            cancelBufferingSwitch()
+            recentRebuffers.clear()
+            playbackStarted = false
+        }
+
+        private fun cancelBufferingSwitch() {
+            bufferingSwitchJob?.cancel()
+            bufferingSwitchJob = null
+        }
+
+        /**
+         * 记录一次用户拖动进度：紧接着的那次缓冲是拖动造成的，不计入换线判定。
+         *
+         * 连续拖动几次会在几秒内制造多次缓冲，不排除的话会被误判成「反复缓冲」。
+         * 拖到已缓冲的位置不会产生缓冲，所以标记只保留 [PlayerConstants.SEEK_REBUFFER_GRACE_MS]，
+         * 过期作废，不会吞掉之后真正的卡顿。
+         */
+        private fun expectSeekRebuffer() {
+            seekRebufferExpected = true
+            seekRebufferGraceJob?.cancel()
+            seekRebufferGraceJob =
+                viewModelScope.launch {
+                    delay(PlayerConstants.SEEK_REBUFFER_GRACE_MS)
+                    seekRebufferExpected = false
+                }
         }
 
         private fun findNextPlayTarget(): NextPlayTarget? {
