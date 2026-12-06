@@ -22,6 +22,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogProperties
@@ -32,13 +35,26 @@ import androidx.tv.material3.Text
 import dev.frost819.newbv.BuildConfig
 import dev.frost819.newbv.app.network.GithubApi
 import dev.frost819.newbv.app.network.entity.GithubRelease
+import dev.frost819.newbv.app.ui.component.dialog.InitialFocusRequest
 import dev.frost819.newbv.app.util.CacheManager
 import dev.frost819.newbv.core.focus.touchClickable
 import dev.frost819.newbv.core.log.Loggers
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.launch
 import java.io.File
+
+/** Release 中用于更新的正式版 APK 附件；文件名形如 `newBV_232_1.2.2.r232.dd6a8f5e_release.apk`。 */
+private fun GithubRelease.releaseApk(): GithubRelease.Asset? =
+    assets.firstOrNull { it.name.startsWith("newBV") && it.name.contains("release") }
+
+/** Release 对应的 versionCode（取自 APK 文件名第二段，如 `newBV_232_…` → 232）。 */
+private fun GithubRelease.releaseApkVersionCode(): Int {
+    val assetName = releaseApk()?.name ?: error("Release 中没有正式版 APK")
+    return assetName.split("_").getOrNull(1)?.toIntOrNull() ?: error("无法从 $assetName 解析版本号")
+}
 
 /**
  * 更新检查弹窗。
@@ -53,12 +69,14 @@ import java.io.File
  *
  * @param show 是否显示弹窗。
  * @param onHideDialog 关闭弹窗回调。
+ * @param latestReleaseProvider 最新 Release 的数据源，默认访问 GitHub；测试时替换成固定数据。
  */
 @Composable
 fun UpdateDialog(
     modifier: Modifier = Modifier,
     show: Boolean,
     onHideDialog: () -> Unit,
+    latestReleaseProvider: suspend () -> GithubRelease = GithubApi::getLatestBuild,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -87,23 +105,24 @@ fun UpdateDialog(
         updateStatus = UpdateStatus.UpdatingInfo
         scope.launch(Dispatchers.IO) {
             runCatching {
-                latestRelease = GithubApi.getLatestBuild()
-                val revision =
-                    latestRelease!!
-                        .assets
-                        .first { it.name.startsWith("newBV") && it.name.contains("release") }
-                        .name
-                        .split("_")[1]
-                        .toInt()
-                if (revision <= BuildConfig.VERSION_CODE) {
+                val release = latestReleaseProvider()
+                latestRelease = release
+                // 版本号写在 APK 文件名里：newBV_<versionCode>_<versionName>_release.apk
+                val remoteVersionCode = release.releaseApkVersionCode()
+                if (remoteVersionCode <= BuildConfig.VERSION_CODE) {
                     updateStatus = UpdateStatus.NoAvailableUpdate
                     return@launch
                 }
-            }.onFailure {
-                logger.error(it) { "Failed to get latest version" }
+                release
+            }.onFailure { error ->
+                // 关闭弹窗会取消协程，这不是检查失败
+                if (error is CancellationException && error !is TimeoutCancellationException) {
+                    throw error
+                }
+                logger.error(error) { "Failed to get latest version" }
                 updateStatus = UpdateStatus.CheckError
-            }.onSuccess {
-                logger.info { "Find latest version ${latestRelease!!.name}" }
+            }.onSuccess { release ->
+                logger.info { "Find latest version ${release.name}" }
                 updateStatus = UpdateStatus.Ready
             }
         }
@@ -151,22 +170,28 @@ fun UpdateDialog(
         }
     }
 
-    val startUpdate: () -> Unit = {
+    // 更新日志逐行可聚焦，排在按钮前面，成了对话框里的第一个可聚焦元素。打开弹窗、以及状态切换
+    // 让原来聚焦的按钮消失时，仍把焦点放在关闭按钮上（与更新日志不可聚焦时一致）；
+    // 需要阅读更新日志时按上键进入，读完按向下回到「立即更新」
+    val updateButtonFocusRequester = remember { FocusRequester() }
+    val dismissButtonFocusRequester = remember { FocusRequester() }
+    val dismissButtonInitialFocus =
+        remember(show, updateStatus) { InitialFocusRequest(dismissButtonFocusRequester) }
+
+    /** 下载 Release 的 APK 并调起安装。 */
+    fun startUpdate() {
+        val release = latestRelease ?: return
         updateStatus = UpdateStatus.Downloading
         downloadJob =
             scope.launch(Dispatchers.IO) {
-                val tempFilename =
-                    latestRelease!!
-                        .assets
-                        .first { it.name.startsWith("newBV") && it.name.contains("release") }
-                        .name
+                val tempFilename = release.releaseApk()?.name ?: "newBV_update.apk"
                 val tempDir = File(context.cacheDir, "update_downloader")
                 if (!tempDir.exists()) tempDir.mkdirs()
                 val tempFile = File(tempDir, tempFilename)
                 tempFile.createNewFile()
                 runCatching {
                     GithubApi.downloadUpdate(
-                        release = latestRelease!!,
+                        release = release,
                         file = tempFile,
                         onProgress = { downloaded, total ->
                             bytesSentTotal = downloaded
@@ -182,8 +207,12 @@ fun UpdateDialog(
                     // 缓存写入后检查阈值，保留刚下载的 APK 待安装
                     CacheManager(context).checkCache(preserve = tempFile)
                     if (show) installUpdate(tempFile)
-                }.onFailure {
-                    logger.error(it) { "Failed to download update" }
+                }.onFailure { error ->
+                    // 关闭弹窗会取消下载，这不是下载失败
+                    if (error is CancellationException && error !is TimeoutCancellationException) {
+                        throw error
+                    }
+                    logger.error(error) { "Failed to download update" }
                     updateStatus = UpdateStatus.DownloadError
                 }
             }
@@ -199,7 +228,8 @@ fun UpdateDialog(
 
     if (show) {
         AlertDialog(
-            modifier = modifier.width(400.dp),
+            // 更新日志逐行可聚焦，加宽后每条更新内容折行更少，读起来更省事
+            modifier = modifier.width(560.dp),
             onDismissRequest = onHideDialog,
             title = {
                 Text(
@@ -224,7 +254,11 @@ fun UpdateDialog(
                     }
 
                     UpdateStatus.Ready -> {
-                        Text(text = latestRelease?.body ?: "Empty content")
+                        ReleaseNotes(
+                            body = latestRelease?.body ?: "",
+                            // 读完更新日志往下走，直接回到「立即更新」而不是旁边的关闭按钮
+                            downFromLastLine = updateButtonFocusRequester,
+                        )
                     }
 
                     UpdateStatus.Downloading -> {
@@ -281,8 +315,11 @@ fun UpdateDialog(
 
                     UpdateStatus.Ready -> {
                         Button(
-                            onClick = startUpdate,
-                            modifier = Modifier.touchClickable(onClick = startUpdate),
+                            onClick = { startUpdate() },
+                            modifier =
+                                Modifier
+                                    .focusRequester(updateButtonFocusRequester)
+                                    .touchClickable(onClick = { startUpdate() }),
                         ) {
                             Text(text = "立即更新")
                         }
@@ -317,16 +354,19 @@ fun UpdateDialog(
                             ),
                     onClick = onHideDialog,
                     modifier =
-                        Modifier.touchClickable(onClick = {
-                            if (updateStatus !in
-                                setOf(
-                                    UpdateStatus.Downloading,
-                                    UpdateStatus.Installing,
-                                )
-                            ) {
-                                onHideDialog()
-                            }
-                        }),
+                        Modifier
+                            .focusRequester(dismissButtonFocusRequester)
+                            .onGloballyPositioned(dismissButtonInitialFocus)
+                            .touchClickable(onClick = {
+                                if (updateStatus !in
+                                    setOf(
+                                        UpdateStatus.Downloading,
+                                        UpdateStatus.Installing,
+                                    )
+                                ) {
+                                    onHideDialog()
+                                }
+                            }),
                 ) {
                     Text(
                         text =
