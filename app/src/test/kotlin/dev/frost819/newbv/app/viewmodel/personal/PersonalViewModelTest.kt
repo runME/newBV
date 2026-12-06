@@ -4,6 +4,7 @@ import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.datastore.preferences.core.Preferences
 import com.google.common.truth.Truth.assertThat
+import dev.frost819.newbv.app.util.FakeAndroidMainDispatcher
 import dev.frost819.newbv.biliapi.entity.FavoriteFolderData
 import dev.frost819.newbv.biliapi.entity.FavoriteFolderMetadata
 import dev.frost819.newbv.biliapi.entity.FavoriteItem
@@ -27,12 +28,14 @@ import dev.frost819.newbv.data.datastore.Prefs
 import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.mockk
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import org.junit.jupiter.api.AfterAll
@@ -348,6 +351,118 @@ class PersonalViewModelTest {
             assertThat(vm.uiState.value.historyHasMore).isFalse()
         }
 
+    @Test
+    fun `mergeHistory prepends new items and updates existing ones in place`() {
+        val watched = fakeHistoryItem(1, progress = 10)
+        val second = fakeHistoryItem(2)
+        val third = fakeHistoryItem(3)
+        val current = listOf(watched, second, third)
+        // 服务端第一页：新看的 9 排最前，1 的进度已更新
+        val firstPage = listOf(fakeHistoryItem(9), watched.copy(progress = 200), second)
+
+        val merged = mergeHistory(current, firstPage)
+
+        // 已有记录保持原位置，新记录只插在最前面
+        assertThat(merged.map { it.oid }).containsExactly(9L, 1L, 2L, 3L).inOrder()
+        assertThat(merged[1].progress).isEqualTo(200)
+        assertThat(merged[2]).isSameInstanceAs(second)
+        assertThat(merged[3]).isSameInstanceAs(third)
+    }
+
+    @Test
+    fun `mergeHistory returns the same list when nothing changed`() {
+        val current = listOf(fakeHistoryItem(1), fakeHistoryItem(2))
+        val firstPage = listOf(fakeHistoryItem(1), fakeHistoryItem(2))
+
+        assertThat(mergeHistory(current, firstPage)).isSameInstanceAs(current)
+    }
+
+    @Test
+    fun `syncHistory prepends newly watched items and keeps the pagination cursor`() =
+        runTest(testDispatcher) {
+            var firstPage = fakeHistoryData(listOf(fakeHistoryItem(1), fakeHistoryItem(2)), cursor = 100)
+            coEvery { historyRepo.getHistories(0, any()) } coAnswers { firstPage }
+            coEvery { historyRepo.getHistories(100, any()) } returns
+                fakeHistoryData(listOf(fakeHistoryItem(3)), cursor = 0)
+
+            val vm = createViewModel()
+            advanceUntilIdle()
+            assertThat(
+                vm.uiState.value.historyItems
+                    .map { it.oid },
+            ).containsExactly(1L, 2L).inOrder()
+
+            // When: 看过视频 9 后回到历史页，第一页多了一条新记录
+            firstPage = fakeHistoryData(listOf(fakeHistoryItem(9), fakeHistoryItem(1)), cursor = 100)
+            vm.syncHistory()
+            advanceUntilIdle()
+
+            // Then: 列表没有被清空，新记录插在最前面
+            assertThat(
+                vm.uiState.value.historyItems
+                    .map { it.oid },
+            ).containsExactly(9L, 1L, 2L).inOrder()
+
+            // 翻页仍从原来的游标继续
+            vm.loadHistory()
+            advanceUntilIdle()
+            coVerify(exactly = 1) { historyRepo.getHistories(100, any()) }
+            assertThat(
+                vm.uiState.value.historyItems
+                    .map { it.oid },
+            ).containsExactly(9L, 1L, 2L, 3L).inOrder()
+        }
+
+    @Test
+    fun `syncHistory does not touch the list when the first page is unchanged`() =
+        runTest(testDispatcher) {
+            val firstPage = fakeHistoryData(listOf(fakeHistoryItem(1), fakeHistoryItem(2)), cursor = 100)
+            coEvery { historyRepo.getHistories(0, any()) } returns firstPage
+
+            val vm = createViewModel()
+            advanceUntilIdle()
+            val loaded = vm.uiState.value.historyItems
+
+            vm.syncHistory()
+            advanceUntilIdle()
+
+            assertThat(vm.uiState.value.historyItems).isSameInstanceAs(loaded)
+        }
+
+    @Test
+    fun `syncHistory bootstraps the list when the initial load failed`() =
+        runTest(testDispatcher) {
+            coEvery { historyRepo.getHistories(any(), any()) } throws RuntimeException("error")
+
+            val vm = createViewModel()
+            advanceUntilIdle()
+            assertThat(vm.uiState.value.historyItems).isEmpty()
+            assertThat(vm.uiState.value.historyError).isTrue()
+
+            coEvery { historyRepo.getHistories(0, any()) } returns
+                fakeHistoryData(listOf(fakeHistoryItem(1), fakeHistoryItem(2)), cursor = 100)
+            coEvery { historyRepo.getHistories(100, any()) } returns
+                fakeHistoryData(listOf(fakeHistoryItem(3)), cursor = 0)
+
+            vm.syncHistory()
+            advanceUntilIdle()
+
+            assertThat(
+                vm.uiState.value.historyItems
+                    .map { it.oid },
+            ).containsExactly(1L, 2L).inOrder()
+            assertThat(vm.uiState.value.historyHasMore).isTrue()
+
+            // 以第一页为准建立分页游标，后续翻页从第一页之后继续
+            vm.loadHistory()
+            advanceUntilIdle()
+            assertThat(
+                vm.uiState.value.historyItems
+                    .map { it.oid },
+            ).containsExactly(1L, 2L, 3L).inOrder()
+            assertThat(vm.uiState.value.historyHasMore).isFalse()
+        }
+
     // endregion
 
     // region Favorite
@@ -410,6 +525,106 @@ class PersonalViewModelTest {
 
             assertThat(vm.uiState.value.favoriteFolders).isEmpty()
             assertThat(vm.uiState.value.favoriteError).isTrue()
+        }
+
+    @Test
+    fun `loadFavoriteFolders loads first folder items when nested launch runs inline`() {
+        // 生产环境 viewModelScope 基于 Dispatchers.Main.immediate：收藏夹请求返回后协程经主线程消息队列恢复，
+        // 这一步里 launch 出的列表加载会内联执行。StandardTestDispatcher 下嵌套 launch 总是排队，
+        // 测不出「列表加载被尚未清除的 loading 标志拦掉」，因此用模拟主线程语义的调度器
+        val mainDispatcher = FakeAndroidMainDispatcher()
+        Dispatchers.setMain(mainDispatcher)
+        val folders = listOf(fakeFolder(1), fakeFolder(2))
+        val items = listOf(fakeFavoriteItem(10), fakeFavoriteItem(11))
+        val pendingFolders = CompletableDeferred<List<FavoriteFolderMetadata>>()
+        coEvery { favoriteRepo.getAllFavoriteFolderMetadataList(any(), any(), any(), any()) } coAnswers {
+            pendingFolders.await()
+        }
+        coEvery { favoriteRepo.getFavoriteFolderData(1, any(), any(), any()) } returns
+            fakeFavoriteFolderData(items, hasMore = false)
+
+        // Given: 收藏夹请求挂起中
+        val vm = createViewModel()
+        mainDispatcher.runUntilIdle()
+        assertThat(vm.uiState.value.favoriteLoading).isTrue()
+
+        // When: 收藏夹请求返回，协程经消息队列恢复
+        pendingFolders.complete(folders)
+        mainDispatcher.runUntilIdle()
+
+        // Then: 第一个收藏夹的视频被加载出来
+        assertThat(vm.uiState.value.favoriteFolders).containsExactlyElementsIn(folders).inOrder()
+        assertThat(vm.uiState.value.currentFolderId).isEqualTo(1)
+        assertThat(vm.uiState.value.favoriteItems).containsExactlyElementsIn(items)
+        assertThat(vm.uiState.value.favoriteLoading).isFalse()
+    }
+
+    @Test
+    fun `loadFavoriteItems cancels in-flight load when switching to another folder`() =
+        runTest(testDispatcher) {
+            val folders = listOf(fakeFolder(1), fakeFolder(2))
+            coEvery { favoriteRepo.getAllFavoriteFolderMetadataList(any(), any(), any(), any()) } returns folders
+            val pendingFirstFolder = CompletableDeferred<FavoriteFolderData>()
+            coEvery { favoriteRepo.getFavoriteFolderData(1, any(), any(), any()) } coAnswers {
+                pendingFirstFolder.await()
+            }
+            val items2 = listOf(fakeFavoriteItem(20))
+            coEvery { favoriteRepo.getFavoriteFolderData(2, any(), any(), any()) } returns
+                fakeFavoriteFolderData(items2, hasMore = false)
+
+            val vm = createViewModel()
+            runCurrent()
+
+            // Given: 文件夹 1 的请求仍挂起
+            assertThat(vm.uiState.value.favoriteItems).isEmpty()
+            assertThat(vm.uiState.value.favoriteLoading).isTrue()
+
+            // When: 切换到文件夹 2
+            vm.loadFavoriteItems(2, forceRefresh = true)
+            runCurrent()
+
+            // Then: 文件夹 2 的内容直接显示
+            assertThat(vm.uiState.value.currentFolderId).isEqualTo(2)
+            assertThat(vm.uiState.value.favoriteItems).containsExactlyElementsIn(items2)
+            assertThat(vm.uiState.value.favoriteLoading).isFalse()
+
+            // 旧请求此时才返回：已被取消，不会覆盖文件夹 2 的内容
+            pendingFirstFolder.complete(
+                fakeFavoriteFolderData(listOf(fakeFavoriteItem(10)), hasMore = false),
+            )
+            runCurrent()
+
+            assertThat(vm.uiState.value.favoriteItems).containsExactlyElementsIn(items2)
+        }
+
+    @Test
+    fun `refreshFavorite cancels in-flight folder load and reloads`() =
+        runTest(testDispatcher) {
+            val pendingFolders = CompletableDeferred<List<FavoriteFolderMetadata>>()
+            coEvery { favoriteRepo.getAllFavoriteFolderMetadataList(any(), any(), any(), any()) } coAnswers {
+                pendingFolders.await()
+            }
+
+            val vm = createViewModel()
+            runCurrent()
+
+            // Given: 收藏夹列表请求挂起中
+            assertThat(vm.uiState.value.favoriteLoading).isTrue()
+
+            val folders = listOf(fakeFolder(7))
+            val items = listOf(fakeFavoriteItem(70))
+            coEvery { favoriteRepo.getAllFavoriteFolderMetadataList(any(), any(), any(), any()) } returns folders
+            coEvery { favoriteRepo.getFavoriteFolderData(7, any(), any(), any()) } returns
+                fakeFavoriteFolderData(items, hasMore = false)
+
+            // When
+            vm.refreshFavorite()
+            runCurrent()
+
+            // Then
+            assertThat(vm.uiState.value.favoriteFolders).containsExactlyElementsIn(folders)
+            assertThat(vm.uiState.value.favoriteItems).containsExactlyElementsIn(items)
+            assertThat(vm.uiState.value.favoriteLoading).isFalse()
         }
 
     // endregion

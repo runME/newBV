@@ -18,6 +18,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.navigation.NavController
 import dev.frost819.newbv.app.ui.component.FocusSaver
 import dev.frost819.newbv.app.ui.component.ListFooterTip
@@ -28,6 +29,7 @@ import dev.frost819.newbv.app.ui.component.videocard.VideoCardData
 import dev.frost819.newbv.app.ui.navigation.UserSpaceRoute
 import dev.frost819.newbv.app.ui.navigation.navigateFromVideoCard
 import dev.frost819.newbv.app.util.formatHourMinSec
+import dev.frost819.newbv.app.util.stableKey
 import dev.frost819.newbv.app.viewmodel.common.CollectWatchLaterEffects
 import dev.frost819.newbv.app.viewmodel.common.WatchLaterViewModel
 import dev.frost819.newbv.app.viewmodel.personal.PersonalViewModel
@@ -56,6 +58,15 @@ fun HistoryScreen(
     val watchLaterViewModel: WatchLaterViewModel = hiltViewModel()
 
     CollectWatchLaterEffects(watchLaterViewModel)
+
+    // 回到页面（看完视频返回、切回该 Tab）时增量同步：只补新记录、更新进度，不清空列表，
+    // 焦点与滚动位置不受影响。需要在「没有观看记录」的提前返回之前调用，空列表返回后也要能补上记录
+    LifecycleResumeEffect(Unit) {
+        viewModel.syncHistory()
+        onPauseOrDispose {
+            // 无需在暂停时处理
+        }
+    }
 
     if (state.historyItems.isEmpty() && !state.historyLoading && !state.historyError) {
         Box(
@@ -93,7 +104,8 @@ fun HistoryScreen(
     ) {
         itemsIndexed(
             items = state.historyItems,
-            key = { index, _ -> index },
+            // 稳定 key：增量同步在头部插入记录时，网格按 key 锚定视口，已有卡片节点不被重建
+            key = { _, item -> item.stableKey },
         ) { index, item ->
             val cardData =
                 remember(item) {

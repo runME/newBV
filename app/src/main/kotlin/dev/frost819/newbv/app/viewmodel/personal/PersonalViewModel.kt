@@ -4,6 +4,7 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import dagger.hilt.android.lifecycle.HiltViewModel
+import dev.frost819.newbv.app.util.stableKey
 import dev.frost819.newbv.biliapi.entity.FavoriteFolderData
 import dev.frost819.newbv.biliapi.entity.FavoriteFolderMetadata
 import dev.frost819.newbv.biliapi.entity.FavoriteItem
@@ -19,6 +20,7 @@ import dev.frost819.newbv.biliapi.repositories.ToViewRepository
 import dev.frost819.newbv.core.log.Loggers
 import dev.frost819.newbv.data.datastore.Prefs
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -256,10 +258,16 @@ class PersonalViewModel
             }
         }
 
+        /** 历史增量同步任务，用于防重入。 */
+        private var historySyncJob: Job? = null
+
         /**
          * 刷新历史记录。
+         *
+         * 清空后从第一页重新加载，列表恢复服务端顺序。
          */
         fun refreshHistory() {
+            historySyncJob?.cancel()
             historyCursor = 0L
             _uiState.update {
                 it.copy(historyItems = emptyList(), historyHasMore = true, historyError = false)
@@ -267,50 +275,118 @@ class PersonalViewModel
             loadHistory()
         }
 
+        /**
+         * 增量同步历史记录。
+         *
+         * 拉取第一页并与已加载列表原地合并（见 [mergeHistory]），不清空列表，
+         * 焦点与滚动位置不受影响。用于看完视频返回历史页时自动补上新记录：
+         * 页面内 ViewModel 不会重建，init 里的加载不会重跑。
+         *
+         * 同步进行中或历史正在翻页时忽略本次调用；失败静默处理，不打扰当前浏览。
+         */
+        fun syncHistory() {
+            if (historySyncJob?.isActive == true || _uiState.value.historyLoading) return
+            historySyncJob =
+                viewModelScope.launch {
+                    val firstPage =
+                        runCatching {
+                            withTimeout(LOAD_TIMEOUT_MS) {
+                                historyRepository.getHistories(
+                                    cursor = 0L,
+                                    preferApiType = prefApiType(),
+                                )
+                            }
+                        }.onFailure { error ->
+                            if (error is CancellationException && error !is TimeoutCancellationException) {
+                                throw error
+                            }
+                            logger.warn(error) { "Failed to sync history" }
+                        }.getOrNull() ?: return@launch
+
+                    val current = _uiState.value
+                    val merged = mergeHistory(current.historyItems, firstPage.data)
+                    if (merged == current.historyItems) return@launch
+
+                    // 列表原本为空（首次加载失败或当时还没有记录）：以第一页为准建立分页游标
+                    val startsFromFirstPage = current.historyItems.isEmpty()
+                    if (startsFromFirstPage) {
+                        historyCursor = firstPage.cursor
+                    }
+                    _uiState.update {
+                        it.copy(
+                            historyItems = merged,
+                            historyHasMore =
+                                if (startsFromFirstPage) {
+                                    firstPage.cursor != 0L
+                                } else {
+                                    it.historyHasMore
+                                },
+                        )
+                    }
+                }
+        }
+
         // endregion
 
         // region Favorite
+
+        /** 收藏夹列表加载任务，用于防重入；刷新时取消旧请求。 */
+        private var favoriteFolderJob: Job? = null
+
+        /** 收藏夹视频列表加载任务；切换收藏夹或刷新时取消旧请求。 */
+        private var favoriteItemJob: Job? = null
 
         /**
          * 加载收藏夹列表。
          *
          * 加载完成后自动加载第一个收藏夹的视频列表。
+         * 加载过程中重复调用会被忽略；需要重新加载请用 [refreshFavorite]。
          */
         fun loadFavoriteFolders() {
-            viewModelScope.launch {
-                if (_uiState.value.favoriteLoading) return@launch
+            if (favoriteFolderJob?.isActive == true) return
+            favoriteFolderJob =
+                viewModelScope.launch {
+                    _uiState.update { it.copy(favoriteLoading = true, favoriteError = false) }
 
-                _uiState.update { it.copy(favoriteLoading = true, favoriteError = false) }
+                    val folders =
+                        runCatching {
+                            withTimeout(LOAD_TIMEOUT_MS) {
+                                val mid = Prefs.uid
+                                favoriteRepository.getAllFavoriteFolderMetadataList(
+                                    mid = mid,
+                                    preferApiType = prefApiType(),
+                                )
+                            }
+                        }.onFailure { error ->
+                            if (error is CancellationException && error !is TimeoutCancellationException) {
+                                throw error
+                            }
+                            logger.error(error) { "Failed to load favorite folders" }
+                            _uiState.update { it.copy(favoriteError = true) }
+                        }.getOrNull()
 
-                runCatching {
-                    withTimeout(LOAD_TIMEOUT_MS) {
-                        val mid = Prefs.uid
-                        val folders =
-                            favoriteRepository.getAllFavoriteFolderMetadataList(
-                                mid = mid,
-                                preferApiType = prefApiType(),
+                    if (folders != null) {
+                        _uiState.update {
+                            it.copy(
+                                favoriteFolders = folders,
+                                currentFolderId = folders.firstOrNull()?.id ?: it.currentFolderId,
                             )
-                        _uiState.update { it.copy(favoriteFolders = folders) }
-                        if (folders.isNotEmpty()) {
-                            val firstFolder = folders.first()
-                            _uiState.update { it.copy(currentFolderId = firstFolder.id) }
-                            loadFavoriteItems(firstFolder.id, forceRefresh = true)
                         }
                     }
-                }.onFailure { error ->
-                    if (error is CancellationException && error !is TimeoutCancellationException) {
-                        throw error
-                    }
-                    logger.error(error) { "Failed to load favorite folders" }
-                    _uiState.update { it.copy(favoriteError = true) }
-                }
+                    _uiState.update { it.copy(favoriteLoading = false) }
 
-                _uiState.update { it.copy(favoriteLoading = false) }
-            }
+                    // 必须先清掉 loading 标志再加载列表：生产环境 viewModelScope 基于 Main.immediate，
+                    // 收藏夹请求返回后协程经主线程消息队列恢复，这一步里 launch 出的嵌套协程会内联
+                    // 执行到第一个挂起点，标志未清时列表加载会被防重入判断直接拦掉，收藏页一直停在空白
+                    folders?.firstOrNull()?.let { loadFavoriteItems(it.id, forceRefresh = true) }
+                }
         }
 
         /**
          * 加载收藏夹视频列表。
+         *
+         * 同一收藏夹正在加载时忽略重复触发；切换到其他收藏夹则取消进行中的请求，
+         * 旧收藏夹的响应不会覆盖新收藏夹的内容。
          *
          * @param folderId 收藏夹 ID。
          * @param forceRefresh 是否强制刷新（切换收藏夹时为 true）。
@@ -319,63 +395,71 @@ class PersonalViewModel
             folderId: Long,
             forceRefresh: Boolean = false,
         ) {
-            viewModelScope.launch {
-                val current = _uiState.value
-                if (current.favoriteLoading) return@launch
+            if (favoriteItemJob?.isActive == true) {
+                if (folderId == _uiState.value.currentFolderId && !forceRefresh) return
+                favoriteItemJob?.cancel()
+            }
+            favoriteItemJob =
+                viewModelScope.launch {
+                    val current = _uiState.value
 
-                if (forceRefresh || folderId != current.currentFolderId) {
-                    favoritePageNumber = 1
-                    _uiState.update {
-                        it.copy(
-                            favoriteItems = emptyList(),
-                            favoriteHasMore = true,
-                            favoriteError = false,
-                            currentFolderId = folderId,
-                        )
-                    }
-                }
-
-                if (!current.favoriteHasMore && !forceRefresh) return@launch
-
-                _uiState.update { it.copy(favoriteLoading = true, favoriteError = false) }
-
-                runCatching {
-                    withTimeout(LOAD_TIMEOUT_MS) {
-                        val data: FavoriteFolderData =
-                            favoriteRepository.getFavoriteFolderData(
-                                mediaId = folderId,
-                                pageNumber = favoritePageNumber,
-                                preferApiType = prefApiType(),
-                            )
-                        favoritePageNumber++
-                        val videoItems =
-                            data.medias.filter {
-                                it.type ==
-                                    dev.frost819.newbv.biliapi.entity.FavoriteItemType.Video
-                            }
+                    if (forceRefresh || folderId != current.currentFolderId) {
+                        favoritePageNumber = 1
                         _uiState.update {
                             it.copy(
-                                favoriteItems = it.favoriteItems + videoItems,
-                                favoriteHasMore = data.hasMore,
+                                favoriteItems = emptyList(),
+                                favoriteHasMore = true,
+                                favoriteError = false,
+                                currentFolderId = folderId,
                             )
                         }
                     }
-                }.onFailure { error ->
-                    if (error is CancellationException && error !is TimeoutCancellationException) {
-                        throw error
-                    }
-                    logger.error(error) { "Failed to load favorite items for folder $folderId" }
-                    _uiState.update { it.copy(favoriteError = true) }
-                }
 
-                _uiState.update { it.copy(favoriteLoading = false) }
-            }
+                    if (!current.favoriteHasMore && !forceRefresh) return@launch
+
+                    _uiState.update { it.copy(favoriteLoading = true, favoriteError = false) }
+
+                    runCatching {
+                        withTimeout(LOAD_TIMEOUT_MS) {
+                            val data: FavoriteFolderData =
+                                favoriteRepository.getFavoriteFolderData(
+                                    mediaId = folderId,
+                                    pageNumber = favoritePageNumber,
+                                    preferApiType = prefApiType(),
+                                )
+                            favoritePageNumber++
+                            val videoItems =
+                                data.medias.filter {
+                                    it.type ==
+                                        dev.frost819.newbv.biliapi.entity.FavoriteItemType.Video
+                                }
+                            _uiState.update {
+                                it.copy(
+                                    favoriteItems = it.favoriteItems + videoItems,
+                                    favoriteHasMore = data.hasMore,
+                                )
+                            }
+                        }
+                    }.onFailure { error ->
+                        if (error is CancellationException && error !is TimeoutCancellationException) {
+                            throw error
+                        }
+                        logger.error(error) { "Failed to load favorite items for folder $folderId" }
+                        _uiState.update { it.copy(favoriteError = true) }
+                    }
+
+                    _uiState.update { it.copy(favoriteLoading = false) }
+                }
         }
 
         /**
-         * 刷新收藏夹列表。
+         * 刷新收藏：清空数据并重新加载收藏夹列表。
+         *
+         * 进行中的加载会被取消，避免其响应写回已清空的状态。
          */
         fun refreshFavorite() {
+            favoriteItemJob?.cancel()
+            favoriteFolderJob?.cancel()
             _uiState.update {
                 it.copy(
                     favoriteFolders = emptyList(),
@@ -383,6 +467,7 @@ class PersonalViewModel
                     favoriteHasMore = true,
                     favoriteError = false,
                     currentFolderId = -1L,
+                    favoriteLoading = false,
                 )
             }
             loadFavoriteFolders()
@@ -490,3 +575,25 @@ class PersonalViewModel
             }
         }
     }
+
+/**
+ * 合并历史第一页与已加载列表。
+ *
+ * 已有记录保持原位置（焦点所在卡片不动），字段取第一页的最新值（如观看进度）；
+ * 第一页里尚未加载过的记录按服务端顺序插到最前面。
+ *
+ * @param current 已加载的历史列表
+ * @param firstPage 服务端返回的第一页
+ * @return 合并后的列表；没有变化时返回 [current] 本身
+ */
+internal fun mergeHistory(
+    current: List<HistoryItem>,
+    firstPage: List<HistoryItem>,
+): List<HistoryItem> {
+    val currentKeys = current.mapTo(HashSet()) { it.stableKey }
+    val freshByKey = firstPage.associateBy { it.stableKey }
+    val merged =
+        firstPage.filter { it.stableKey !in currentKeys } +
+            current.map { freshByKey[it.stableKey] ?: it }
+    return if (merged == current) current else merged
+}
