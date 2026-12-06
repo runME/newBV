@@ -38,16 +38,15 @@ class ControllerVideoInfoBottomTest {
     val composeRule = createComposeRule()
 
     private fun setContent(isPgc: Boolean) {
+        val seekerState =
+            mutableStateOf(SeekerState(totalDuration = 600_000L, currentTime = 120_000L))
         composeRule.setContent {
             TvMaterialTheme {
                 Box(modifier = Modifier.fillMaxSize()) {
                     ControllerVideoInfoBottom(
                         isSeeking = false,
                         goTime = 0L,
-                        seekerState =
-                            mutableStateOf(
-                                SeekerState(totalDuration = 600_000L, currentTime = 120_000L),
-                            ),
+                        seekerState = seekerState,
                         videoShot = null,
                         videoShotCache = VideoShotImageCache(),
                         isPgc = isPgc,
@@ -86,13 +85,14 @@ class ControllerVideoInfoBottomTest {
     @Test
     fun dpad_movesBetweenSeekBarAndButtonRow() {
         var playPauseClicks = 0
+        val seekerState = mutableStateOf(SeekerState(totalDuration = 600_000L))
         composeRule.setContent {
             TvMaterialTheme {
                 Box(modifier = Modifier.fillMaxSize()) {
                     ControllerVideoInfoBottom(
                         isSeeking = false,
                         goTime = 0L,
-                        seekerState = mutableStateOf(SeekerState(totalDuration = 600_000L)),
+                        seekerState = seekerState,
                         videoShot = null,
                         videoShotCache = VideoShotImageCache(),
                         isPgc = false,
@@ -160,13 +160,14 @@ class ControllerVideoInfoBottomTest {
     @Test
     fun back_button_click_invokesCallback() {
         var backClicks = 0
+        val seekerState = mutableStateOf(SeekerState(totalDuration = 600_000L))
         composeRule.setContent {
             TvMaterialTheme {
                 Box(modifier = Modifier.fillMaxSize()) {
                     ControllerVideoInfoBottom(
                         isSeeking = false,
                         goTime = 0L,
-                        seekerState = mutableStateOf(SeekerState(totalDuration = 600_000L)),
+                        seekerState = seekerState,
                         videoShot = null,
                         videoShotCache = VideoShotImageCache(),
                         isPgc = false,

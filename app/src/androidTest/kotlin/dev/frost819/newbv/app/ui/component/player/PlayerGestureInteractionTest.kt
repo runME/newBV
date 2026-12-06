@@ -220,6 +220,7 @@ class PlayerGestureInteractionTest {
     fun controllerButtonRow_isClickable() {
         val recorder = Recorder()
         var playPauseClicks = 0
+        val seekerState = mutableStateOf(SeekerState(totalDuration = TOTAL_DURATION_MS))
         composeRule.setContent {
             TvMaterialTheme {
                 Box(
@@ -236,7 +237,7 @@ class PlayerGestureInteractionTest {
                         modifier = Modifier.align(Alignment.BottomCenter),
                         isSeeking = false,
                         goTime = 0L,
-                        seekerState = mutableStateOf(SeekerState(totalDuration = TOTAL_DURATION_MS)),
+                        seekerState = seekerState,
                         videoShot = null,
                         videoShotCache = VideoShotImageCache(),
                         isPgc = false,

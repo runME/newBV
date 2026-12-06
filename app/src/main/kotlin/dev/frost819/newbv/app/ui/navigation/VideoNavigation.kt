@@ -1,5 +1,6 @@
 package dev.frost819.newbv.app.ui.navigation
 
+import android.annotation.SuppressLint
 import android.os.Bundle
 import androidx.navigation.NavBackStackEntry
 import androidx.navigation.NavController
@@ -86,7 +87,12 @@ fun NavController.navigateToVideoPlayer(route: VideoPlayerRoute) {
 
 /**
  * 返回栈中最后一个点播播放器之上的全部页面，自下而上；栈里没有播放器时为空。
+ *
+ * 读取完整返回栈没有公开 API（[NavController.previousBackStackEntry] 只能看到当前条目的下一个），
+ * 只能用限制在库组内使用的 [NavController.currentBackStack]。它自 Navigation 2.9 起是稳定的
+ * StateFlow；升级 Navigation 时若签名有变会在编译期暴露，不会悄悄出错。
  */
+@SuppressLint("RestrictedApi")
 private fun NavController.pagesAboveLastVideoPlayer(): List<NavBackStackEntry> {
     val entries = currentBackStack.value
     val playerIndex = entries.indexOfLast { it.destination.hasRoute(VideoPlayerRoute::class) }
