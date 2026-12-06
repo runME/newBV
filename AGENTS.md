@@ -1,7 +1,7 @@
 # AGENTS.md — new BV 开发指南
 
 > 本文档是 new BV 项目的 AI 协作开发规范，所有贡献者（含 AI Agent）必须遵守。
-> 配套文档：[PRD](docs/PRD.md) | [开发计划](docs/开发计划.md)
+> 配套资料：[BV 原版源码](https://github.com/aaa1115910/bv) | [B 站 API 文档](https://github.com/SocialSisterYi/bilibili-API-collect)（都不在本仓库内，见 §1.2）
 
 ---
 
@@ -9,7 +9,7 @@
 
 ### 1.1 项目定位
 
-new BV 是基于 [BV](https://github.com/aaa1115910/bv)（源码在 `bv/` 目录）重构的哔哩哔哩第三方 Android TV 客户端。**不是 1:1 复刻**，而是架构重构 + 功能增强。
+new BV 是基于 [BV](https://github.com/aaa1115910/bv)（源码不在本仓库内）重构的哔哩哔哩第三方 Android TV 客户端。**不是 1:1 复刻**，而是架构重构 + 功能增强。
 
 ### 1.2 必读文档
 
@@ -17,11 +17,13 @@ new BV 是基于 [BV](https://github.com/aaa1115910/bv)（源码在 `bv/` 目录
 
 | 文档 | 位置 | 用途 |
 |---|---|---|
-| PRD | `docs/PRD.md` | 完整需求规格（功能/架构/设置项/接口清单） |
-| 开发计划 | `docs/开发计划.md` | 阶段任务分解与验收标准 |
-| BV 源码 | `bv/` | 参考实现（接口写法、数据模型、播放器逻辑） |
-| B 站 API 文档 | `docs/bilibili-API-collect-master/docs/` | 接口字段定义与参数说明 |
 | 本文件 | `AGENTS.md` | 开发规范、测试策略、代码风格 |
+| BV 源码 | <https://github.com/aaa1115910/bv>（**不在本仓库内**） | 参考实现（接口写法、数据模型、播放器逻辑） |
+| B 站 API 文档 | <https://github.com/SocialSisterYi/bilibili-API-collect> 的 `docs/` 目录（**不在本仓库内**） | 接口字段定义与参数说明 |
+
+> 本仓库没有 `docs/` 目录，也没有 `bv/` 目录：PRD、开发计划与 API 文档的离线副本都不随仓库分发，不要在仓库里找它们。
+> 需要对照时直接看上面的链接，或把它们克隆到仓库之外。本文其余章节里的 `bv/...` 路径均相对 BV 原版仓库，
+> `docs/xxx.md` 均相对 bilibili-API-collect 仓库的 `docs/` 目录。需求以现有代码、测试与 issue 为准。
 
 ### 1.3 关键架构决策（不可违背）
 
@@ -40,19 +42,18 @@ new BV 是基于 [BV](https://github.com/aaa1115910/bv)（源码在 `bv/` 目录
 ```
 newBV/
 ├── app/                    # 主应用（UI、ViewModel、Navigation）
-├── core/                   # [待建] 通用工具、主题、交互模式抽象、日志基础设施
-├── data/                   # [待建] Room、DataStore、Repository 接口
-├── bili-api/               # [待迁移] B 站 HTTP + gRPC 接口封装（从 bv/ 迁移）
-├── bili-api-grpc/          # [待迁移] Protobuf 定义（从 bv/ 迁移）
-├── bili-subtitle/          # [待迁移] 字幕解析（从 bv/ 迁移）
-├── player/                 # [待建] 播放器引擎抽象 + Media3 实现（从 bv/bv-player 迁移）
-├── danmaku/                # [待建] 弹幕渲染封装（从 bv/app 散落代码抽取）
-├── docs/
-│   ├── PRD.md
-│   ├── 开发计划.md
-│   └── bilibili-API-collect-master/   # B 站 API 参考文档
-└── bv/                     # 原版 BV 源码（只读参考，不修改）
+├── core/                   # 通用工具、主题、焦点/触屏交互抽象、日志基础设施（不依赖其它模块）
+├── data/                   # Room、DataStore（Prefs）
+├── bili-api/               # B 站 HTTP + gRPC 接口封装（纯 JVM，依赖不了 Android 模块）
+├── bili-api-grpc/          # Protobuf 定义与生成代码
+├── bili-subtitle/          # 字幕解析
+├── player/                 # 播放器引擎抽象 + Media3（ExoPlayer）实现
+├── danmaku/                # 弹幕渲染封装
+└── danmaku-engine/         # 收编的弹幕引擎源码（见 §11.13.2）
 ```
+
+依赖方向：`app →` 其余全部模块；`data / player / danmaku → bili-api`；`danmaku → danmaku-engine`；`bili-api → bili-api-grpc`。
+`core` 与 `bili-api` 互不可见（一个是 Android 库，一个是纯 JVM 模块），两边共用的工具（如 `onFailureExceptCancellation`）各留一份同义实现。
 
 ---
 
@@ -268,6 +269,19 @@ dev.frost819.newbv/
 - 避免 `!!`，用 `?.` + elvis 或 `requireNotNull`
 - 避免 `lateinit var`，用 `by lazy` 或构造注入
 
+### 3.5 日志规范
+
+| 场景 | 用法 |
+|---|---|
+| Android 模块（`app` 等） | `Loggers.get(tag)`（`core/log/Logger.kt`），按级别调用 `debug { }` / `info { }` / `warn { }` / `error { }` |
+| `bili-api`（纯 JVM） | `BiliLogger.debug { }` / `info { }` / `warn { }` / `error { }`（`util/BiliLogger.kt`） |
+
+- **禁止** `println` / `printStackTrace`：它们绕过级别过滤，Release 包也会输出
+- **日志里不许出现登录凭证**（SESSDATA、access_token、bili_jct）与完整的响应体。logcat 会被崩溃日志和手动日志采集，并可能上传到用户配置的服务器。登录接口的响应只记业务码
+- Release 包丢弃 Debug 级别（`BVApplication` 启动时设置 `BiliLogger.minLevel`）。逐请求的签名 URL 带着搜索词、视频号，属于 Debug 级
+- 消息一律写成 lambda（`logger.info { "..." }`）：级别被过滤时不会去拼接字符串
+- 超长消息交给 `Loggers.println`：它按 UTF-8 字节上限分段，不会被 Logcat 截掉尾部
+
 ---
 
 ## 4. 接口开发规范
@@ -277,18 +291,18 @@ dev.frost819.newbv/
 开发 B 站接口时，按以下优先级参考：
 
 ```
-1. BV 原版源码（bv/bili-api/）  ← 首要参考，已验证可用的实现
+1. BV 原版源码（GitHub，见 §1.2） ← 首要参考，已验证可用的实现
        ↓ 若字段/参数不明确
 2. bilibili-API-collect 文档    ← 字段定义与参数说明
        ↓ 若文档与实际不一致或文档缺失
-3. Playwright 抓取实际请求      ← 验证真实接口行为（见 4.3）
+3. Playwright 抓取实际请求      ← 验证真实接口行为（见 §4.4）
        ↓ App gRPC 接口
 4. App 接口基本不用担心不可用    ← 原 BV 已验证，直接迁移
 ```
 
 ### 4.2 参考 BV 原版写法
 
-**原版 `bili-api` 模块是经过验证的可用实现，迁移时优先参考其写法**：
+**原版 `bili-api` 模块是经过验证的可用实现，迁移时优先参考其写法**（下表路径相对 [BV 原版仓库](https://github.com/aaa1115910/bv)，本仓库没有 `bv/` 目录）：
 
 | 参考内容 | 原版位置 |
 |---|---|
@@ -311,7 +325,7 @@ dev.frost819.newbv/
 
 ### 4.3 参考 bilibili-API-collect 文档
 
-`docs/bilibili-API-collect-master/docs/` 是社区维护的 B 站 API 文档，包含字段定义、参数说明、错误码。
+[bilibili-API-collect](https://github.com/SocialSisterYi/bilibili-API-collect) 是社区维护的 B 站 API 文档，包含字段定义、参数说明、错误码。它不在本仓库内，下表路径相对该仓库的 `docs/` 目录。
 
 **常用文档**：
 
@@ -381,7 +395,7 @@ npx playwright install chromium
 /**
  * 获取视频流地址（Web API）。
  *
- * 对应文档：docs/bilibili-API-collect-master/docs/video/videostream_url.md
+ * 对应文档：bilibili-API-collect 的 video/videostream_url.md
  * 鉴权：SESSDATA Cookie + WBI 签名
  *
  * @param aid 视频 AV 号
@@ -694,7 +708,7 @@ fun HomeScreen(viewModel: HomeViewModel = hiltViewModel()) { ... }
 
 1. **超时保护**：用 `withTimeout(10_000L)` 包裹网络请求，防止无限 loading
 2. **错误状态**：UiState 中为每个加载源添加 `xxxError: Boolean` 字段
-3. **CancellationException 陷阱**：`withTimeout` 超时抛出 `TimeoutCancellationException`（是 `CancellationException` 子类），但普通协程取消（如 ViewModel cleared）也会抛 `CancellationException`，**必须 re-throw** 非 timeout 的取消异常，否则会破坏协程取消机制
+3. **CancellationException 陷阱**：`runCatching` 会连 `CancellationException` 一起捕获。`withTimeout` 超时抛出的 `TimeoutCancellationException` 是取消异常的子类，但它是业务失败；普通协程取消（如 ViewModel cleared）则**必须原样抛出**，否则会破坏协程取消机制，还会把正常的页面销毁记成加载失败。失败分支一律用 `onFailureExceptCancellation`（`core/util/CoroutineExt.kt`；`bili-api` 里有同名的 internal 版本）：普通取消原样抛出，超时取消与其余异常才交给回调。**不要**手写 `is CancellationException` 判断，也**不要**用裸的 `onFailure`、`getOrNull()`、`getOrDefault()` 包挂起调用
 4. **刷新清除错误**：`refreshXxx()` 必须清除对应 error 字段
 
 ```kotlin
@@ -712,11 +726,7 @@ fun loadRecommend() {
             withTimeout(LOAD_TIMEOUT_MS) {
                 // 网络请求逻辑
             }
-        }.onFailure { error ->
-            // ⚠️ 必须 re-throw 非 timeout 的 CancellationException
-            if (error is CancellationException && error !is TimeoutCancellationException) {
-                throw error
-            }
+        }.onFailureExceptCancellation { error ->
             logger.error(error) { "Failed to load" }
             _uiState.update { it.copy(recommendError = true) }
         }
@@ -754,6 +764,21 @@ item(span = { GridItemSpan(maxLineSpan) }) {
 
 错误态在文本下方居中显示统一的 `RetryButton`（`ui/component/RetryButton.kt`，与详情页错误页、播放器错误覆盖层同一套样式）。
 `onRetry = null` 时退回"只有文本"，仅供预览/非分页场景使用——分页信息流不允许省略，因为「滚动重试」在错误态并不会重新触发（`distinctUntilChanged` 后 lastVisibleIndex 不再变化）。
+
+#### 6.4.3 过期响应：取消旧请求 + 代次校验
+
+用户可以快速连续触发同一类请求（逐字符的搜索建议、切 Tab、切画质、切集），响应的先后顺序不受控，迟到的旧响应会把新状态覆盖掉。**发起新一轮请求时必须作废上一轮**，两步都要做：
+
+1. 取消上一轮的 `Job`
+2. 给每轮请求一个递增的代次（`generation`），协程启动时记住自己的代次；**写状态的三处**（成功、失败、清理 loading）都要先核对代次没变
+
+只做第 1 步不够：请求在被取消后仍然返回时（不可取消的调用段），没有代次校验照样覆盖。参考 `LivePlayerViewModel.loadLiveInternal`、`SearchResultViewModel.loadMore`；回归测试的写法见 §11.5.5、§11.5.6。
+
+#### 6.4.4 写操作防重复提交：launchSingleFlight
+
+遥控器上连按确认键（或长按触发按键重复）时，同一个写操作会在上一次请求返回前被再次触发。「读当前状态 → 发请求 → 成功后取反」的操作第二次读到的是旧状态，结果是投币投两遍、追番/关注的状态与服务端对不上。
+
+投币、点赞、收藏、关注、三连等写操作一律用 `launchSingleFlight(guard, key) { ... }`（`viewmodel/common/SingleFlightGuard.kt`）：同一个 key 进行中时忽略新的调用，协程结束（成功、失败、超时、取消）自动放行下一次。
 
 ### 6.5 ViewModel 拆分原则
 
@@ -904,10 +929,8 @@ items(detail.tags) { tag ->
 
 ## 10. 参考资源
 
-- [BV 原版源码](bv/) — 接口实现、数据模型、播放器逻辑参考
-- [B 站 API 文档](docs/bilibili-API-collect-master/docs/) — 接口字段与参数
-- [PRD](docs/PRD.md) — 完整需求规格
-- [开发计划](docs/开发计划.md) — 阶段任务分解
+- [BV 原版源码](https://github.com/aaa1115910/bv) — 接口实现、数据模型、播放器逻辑参考（不在本仓库内）
+- [B 站 API 文档](https://github.com/SocialSisterYi/bilibili-API-collect) — 接口字段与参数（不在本仓库内）
 - [Jetpack Compose for TV](https://developer.android.com/training/tv/compose)
 - [Navigation-Compose](https://developer.android.com/guide/navigation)
 - [Hilt](https://dagger.dev/hilt/)
@@ -1041,6 +1064,47 @@ Card(
 
 **常见遗漏**：LazyRow / LazyColumn 中的可点击 item（如 Tag Chip、相关视频卡片）容易忘记接入焦点追踪，导致从这些 item 跳转返回后焦点恢复到其他元素。
 
+#### 11.2.6 Dialog 初始焦点：首次布局后只请求一次
+
+**问题**：对话框的初始焦点要么请求不到（内容还没组合，`requestFocus()` 静默失败，打开后对话框里没有元素获得焦点），要么每次重新布局都被抢回初始位置——遥控器把焦点移到别的项上，一有布局变化就被拉回第一项（部分电视 ROM 上按一下键就触发重新布局）。
+
+**原因**：Dialog 内容在独立的子组合里，比外层的 `LaunchedEffect` 晚应用，在外层请求时 FocusRequester 还没绑定到节点；内容内部的 `LaunchedEffect` 又早于首次布局，此时经容器回退到「第一个可聚焦后代」的请求不生效。而无条件写在 `onGloballyPositioned` 里，则此后每次重新布局都会再请求一次。
+
+**解决方案**：用 `InitialFocusRequest`（`ui/component/dialog/InitialFocusRequest.kt`），经 `Modifier.onGloballyPositioned` 挂在对话框内容上，首次布局完成后只请求一次。FocusRequester 绑在目标可聚焦节点上；绑在不可聚焦的容器上时，聚焦它的第一个可聚焦后代。不要把初始焦点请求写在 Dialog 外层。
+
+#### 11.2.7 TV FilterChip 聚焦时容器反色，文字颜色不能写死
+
+**问题**：搜索筛选弹窗里，已选中的筛选项聚焦后变成白底白字。
+
+**原因**：TV Material3 的 Chip 聚焦时容器反色成 `inverseSurface`，而选中项的文字色仍取选中态的浅色。
+
+**解决方案**：不要给 Chip 里的文字写死颜色，由 Chip 按焦点/选中状态下发内容色；并显式把「聚焦 + 选中」的内容色指定为 `inverseOnSurface`（`FilterChipDefaults.colors(focusedSelectedContentColor = ...)`）。参考 `SearchResultFilter.kt` 的 `FilterChipGroup`。
+
+#### 11.2.8 用方向键滚动的长文本：focusable 必须包在滚动容器外面
+
+**问题**：长评论展开后限高滚动，想让它成为独立的焦点停靠点（聚焦后上下键先在正文内滚动，滚到头再把焦点交给上/下一个元素）。但焦点从下面的按钮往上走时进不到正文。
+
+**原因**：`focusable()` 写在 `verticalScroll()` 里面时，焦点节点的范围是整篇全文，方向搜索时它和下方按钮在纵向上重叠，会被判定为「不在上方」而直接略过。
+
+**解决方案**（`CommentsDialog.kt` 的 `CommentMessage`）：
+
+```kotlin
+Box(
+    modifier = modifier
+        .heightIn(max = ...)                 // 限高
+        .onPreviewKeyEvent { /* 上下键滚动正文 */ }
+        .onFocusChanged { ... }
+        .focusable(enabled = scrollable),    // 焦点节点 = 限高后的可视区域
+) {
+    Box(modifier = Modifier.verticalScroll(scrollState)) { Text(text) }
+}
+```
+
+- `scrollable = scrollState.maxValue > 0`：全文放得下时不可聚焦，不额外占用一次方向键（`maxValue` 首次布局后才有值，读取它会自动订阅）
+- `onPreviewKeyEvent` 只处理 KeyDown：把焦点移进来的那一次按键（KeyDown 派发给上一个焦点）不会重复触发滚动
+- 滚动方向上还有内容才消费按键，到头后返回 `false` 交给列表移动焦点
+- 按住不放时系统连发 KeyDown（`repeatCount > 0`），此时改为逐行推进而不是每次翻一屏
+
 ### 11.3 StateFlow 与 Compose
 
 #### 11.3.1 必须用 collectAsState()
@@ -1054,6 +1118,14 @@ val uiState by viewModel.uiState.collectAsState()
 // ❌ 错误：UI 不响应更新
 val uiState = viewModel.uiState.value
 ```
+
+#### 11.3.2 `StateFlow.update` 的变换里不做 IO
+
+**问题**：`updateUgcPages` 原先在 `StateFlow.update { }` 的变换里逐个视频串行请求分 P。
+
+**原因**：`update` 是 CAS 循环——变换执行期间列表一旦被别的写入替换，整个变换会用新值从头再跑一遍，里面的网络请求也跟着重跑；变换里挂起得越久，越容易撞上。
+
+**解决方案**：变换函数必须是纯计算。先取快照、在 `update` 外面做 IO，结果一次性合并回去（合并前核对状态没有换代）。给多个条目补数据时限制并发（最多 3 个，避免触发风控），已经查过的不再请求。
 
 ### 11.4 第三方库迁移注意事项
 
@@ -1082,6 +1154,14 @@ SingletonImageLoader.setSafe(imageLoader)
 - `biliapi.entity.ApiType` — Repository 调用接口时用
 
 两者枚举值不同，需要手动映射转换。
+
+#### 11.4.4 BiliHttpApi 持有登录凭证的副本，换号 / 退出必须同步
+
+`BiliHttpApi` 的 `sessData` / `biliJct` / `mid` / `accessToken` 是自己存的一份，Web 请求的 Cookie 注入拦截器直接读它。只更新 `AuthRepository`（和 `Prefs`）不会影响后续请求：退出登录后直到进程重启，每个 Web 请求仍带着旧账号的 SESSDATA——历史与进度照常上报到旧账号，在共用一台电视的场景下是隐私问题。
+
+- 换号、退出登录都要同步 `BiliHttpApi`；退出登录调 `BiliHttpApi.clearAccountCredentials()`（设备标识 buvid3 保留）
+- 这些字段在主线程写、在 OkHttp / gRPC 的请求线程读，必须 `@Volatile`，否则请求线程可能一直读到旧值
+- `HttpClient` 这类懒加载的单例用 `by lazy` 创建：手写的「为空就创建」在预热线程与首个请求并发时会各建一个实例，输家的连接池和线程一直留到进程结束
 
 ### 11.5 测试踩坑
 
@@ -1131,6 +1211,53 @@ Prefs 是全局单例，测试时需注意：
 2. 测试用例只用**有界虚拟时间**（`runCurrent()` / `advanceTimeBy(固定值)` + `runCurrent()`），绝不 `advanceUntilIdle`；测试结尾显式 `viewModelScope.cancel()` 清理
 3. 需要挂起 mock 时用 `coAnswers { CompletableDeferred<T>().await() }`（永久挂起且不调度虚拟时间任务），不要用 `awaitCancellation()`
 4. 含无限任务的入口函数（如 `init()`）在测试中避免与 `advanceUntilIdle` 同用；断言同步状态变更的用例可不进 `runTest`
+
+#### 11.5.5 MockK 的挂起应答被取消后，runTest 会挂死
+
+**问题**：`coAnswers { deferred.await() }` 的桩，在被测代码取消这个协程后 `runTest` 不结束，1 分钟后报 `After waiting for 1m, the test body did not run to completion`（`UncompletedCoroutinesError`）。
+
+**原因**：取消没有让应答协程真正结束，`runTest` 一直等不到它（MockK 的应答中途被取消时行为不可靠）。
+
+**解决方案**：模拟「取消后仍然会返回的慢响应」时写成 `coAnswers { withContext(NonCancellable) { deferred.await() } }`——请求不会被取消打断，旧响应照样到达，正好用来验证代次校验（§6.4.3）。
+
+#### 11.5.6 旧请求还挂着时用 runCurrent，不要 advanceUntilIdle
+
+**问题**：给「丢弃过期响应」的守卫写回归测试，测试通过；但把守卫去掉它照样通过。
+
+**原因**：被测请求通常包在 `withTimeout` 里。`advanceUntilIdle()` 会把虚拟时间一路推过超时时刻，挂着的旧请求被超时丢弃，根本走不到守卫。
+
+**解决方案**：旧请求挂着的时候只用 `testScheduler.runCurrent()`（只跑当前时刻的任务，不推进时间）。超时本身的行为另写用例，用 `advanceTimeBy` 精确推进到超时。
+
+#### 11.5.7 回归测试要做变异验证
+
+新增「修 bug」的回归测试后，**临时把修复去掉再跑一遍**，确认对应用例会失败。看上去合理、实际测不出问题的测试通常是这几种：
+
+- 断言的是另一层守卫：两层保护去掉一层仍然通过，说明这一层没被测到
+- 推进虚拟时间到计时点恰好相等（见 §11.5.9），任务没执行，「没有发生」的断言自然成立
+- 被测入口根本没走到判定逻辑（例如 `playbackWanted` 为 false 时不会评估缓冲）
+
+做法：逐个守卫做最小改动（删掉一行判断、把阈值改大），跑测试、记下失败的用例名，最后还原并用 `cmp` 确认源码与原来逐字节一致。把这套流程写成脚本，避免手工还原出错。
+
+#### 11.5.8 会启动周期任务的入口，测试不要放进 runTest
+
+§11.5.4 的推论：不只是显式的 `advanceUntilIdle`。测试体结束时只要有 `while (isActive) { ...; delay(N) }` 形式的任务在跑（例如 `PlayerViewModel.onReady()` 会启动进度轮询），即使测试体里一次都没有推进时间，测试进程也会在几秒内 OOM。
+
+**表现**很迷惑：XML 结果里用例全部显示通过，Gradle 却报 `Could not complete execution for Gradle Test Executor`，`--stacktrace` 里是 `OutOfMemoryError: Java heap space`。
+
+**解决方案**：断言的都是同步状态变更时，用例写成普通函数（不进 `runTest`）——任务入队后没有调度器去跑它，`@AfterEach` 里取消 `viewModelScope` 即可。需要虚拟时间的用例，避免调用会启动周期任务的入口。
+
+#### 11.5.9 测试调度器与 MockK 的两个边界
+
+- `advanceTimeBy(n)` **不保证**执行恰好排在第 n 毫秒的任务。做「某件事没有发生」的断言之前补一个 `runCurrent()`，否则任务没跑、断言空转
+- `clearMocks(mock)` 默认连 answers 一起清掉（`answers = true`）。只想清调用记录、保留 `every { }` 桩时要写 `clearMocks(mock, answers = false, recordedCalls = true)`
+
+#### 11.5.10 Android 主线程会内联执行嵌套 launch，测试调度器不会
+
+**问题**：收藏页「加载器 A 在请求返回后调用加载器 B，而 B 用 A 尚未释放的 loading 标志防重入」。真机上 B 被拦掉、刷新后加载不出视频；在 `StandardTestDispatcher` / `UnconfinedTestDispatcher` 下嵌套 `launch` 总是排队，测试全绿。
+
+**原因**：Android 的 `Dispatchers.Main.immediate` 在协程经消息队列分发（启动或挂起后恢复）的那一步里，会把其中第一次 `launch` 出的嵌套协程内联执行到它自己的第一个挂起点。
+
+**解决方案**：涉及「挂起恢复后立刻 launch」的时序，用 `FakeAndroidMainDispatcher`（`app/src/test/.../util/FakeAndroidMainDispatcher.kt`）替换 Main。这类防重入同时要靠各自的 `Job` 判活，不要靠跨加载器共享的 loading 标志。
 
 ### 11.6 构建与部署
 
@@ -1231,6 +1358,18 @@ val progress = if (nextExp > currentMin) {
 
 `setCurrentUser()` 切换账号时必须先重置 level/exp/currentMin/nextExp 为 0，再调 `refreshUserInfo()` 从网络拉取新数据，否则 UI 会短暂显示旧用户等级。
 
+#### 11.7.4 Prefs 的派生 Flow 不要写成每次访问都 `stateIn` 的 getter
+
+**问题**：`Prefs.themeModeFlow` 原先是带 getter 的属性，每读一次就执行一遍 `map(...).stateIn(scope, SharingStarted.Eagerly, 初始值)`。
+
+**后果**：
+- `MainActivity` 每次重组都各建一条常驻 IO 线程的收集链，旧的永不释放
+- 新建的 StateFlow 在首个值到达之前只能给出写死的初始值（`FollowSystem` / `2f`），和用户当前的设置无关，重组时可能闪一下错误的主题或缩放
+
+**解决方案**：`MappedStateFlow`（`data/datastore/MappedStateFlow.kt`）——直接映射 PrefDelegate 的内存缓存，`value` 同步换算，`collect` 复用源流，不启动协程。派生 Flow 一律声明成只创建一次的 `val`。
+
+测试清理：DataStore 的写入是异步的，删临时目录之前先 `Prefs.awaitPendingWrites()`，否则写入失败会以未捕获异常报到后面的测试里。
+
 ### 11.8 B 站接口与风控
 
 #### 11.8.1 playurl 端点选择与 WBI 签名
@@ -1294,6 +1433,12 @@ if (sessData.isEmpty()) {
     parameter("try_look", "1")
 }
 ```
+
+#### 11.8.5 网络重试不能重放 POST
+
+`HttpRequestRetry` 默认不区分请求方法。B 站接口里 POST 全是写操作（投币、点赞/三连、发评论与弹幕、关注、收藏、发短信验证码），请求可能已经被服务端执行、只是响应没回来，重试一次就等于重复提交一次：多投一枚币、评论发两遍、验证码短信收到多条。
+
+只重试幂等请求（非 POST），超时与取消同样不重试（`http/util/RequestRetryPolicy.kt`）。POST 失败交给调用方，由用户决定是否重发。
 
 ### 11.9 bili-api 集成测试与单元测试分离
 
@@ -1516,13 +1661,15 @@ suspend fun loadVideoDetail(aid: Long, bvid: String = "") {
 **目标行为**：
 - 播放器内点“详情”**始终在播放器之上新开详情页**，播放器保留（返回后可继续播放）；即使下层已是详情页也再开一层，保证“从播放器打开详情”语义一致。
 - 浏览链路（`详情 → 播放 → 播放器 → 详情 → 推荐详情`）全部保留，可逐步返回原始播放器。
-- 详情页里点播放（含 `showVideoInfo=false` 时相关视频直接播放）用 `popUpTo<VideoPlayerRoute> { inclusive = true }`，**保证返回栈中只有一个播放器**；代价是旧播放器及其上方从播放器打开的详情页会一并弹出（线性返回栈无法只删中间播放器）。
+- 点播放（含 `showVideoInfo=false` 时相关视频直接播放）统一走 `NavController.navigateToVideoPlayer(route)`，**保证返回栈中只有一个播放器**。旧播放器之上还开着页面时（从播放器进入的 UP 主页、详情页，以及从它们继续进入的页面），这些页面按原顺序放回到新播放器之下，返回会回到刚才所在的页面（#366）；放回去的页面是新的返回栈条目，返回时重新加载。不要自己手写 `popUpTo<VideoPlayerRoute>`。
 
 **历史坑**：曾把 `onGoToVideoDetail` 改成无条件 `popBackStack()`，在“直进播放器”（`showVideoInfo=false`，来源→播放器，无下层详情页）时会误退出到来源页而非打开详情。现统一由 `NavController.navigateToVideoDetailFromPlayer(aid)` 处理（恒 `navigate(VideoDetailRoute)`）。
 
 **关键辅助**（`app/ui/navigation/`）：
 - `navigateToVideoDetailFromPlayer(aid)` — 播放器内打开详情
-- `navigateFromVideoCard(data, forceDetail)` — 视频卡统一导航：番剧（有 EP ID）→ 番剧详情；否则按 `showVideoInfo` 进详情或直进播放器（`popUpTo<VideoPlayerRoute>{inclusive}` 保证播放器单例）；`forceDetail=true` 用于卡片“详情”操作
+- `navigateToVideoPlayer(route)` — 所有「进入点播播放器」的导航都必须经过这里（见上）
+- `navigateFromVideoCard(data, forceDetail)` — 视频卡统一导航：番剧（有 EP ID）→ 番剧详情；否则按 `showVideoInfo` 进详情，或经 `navigateToVideoPlayer` 直进播放器；`forceDetail=true` 用于卡片“详情”操作
+- `navigateFromSearch(keyword)` — 搜索提交入口：关键词是 BV 号时直接打开对应视频（遵循 `showVideoInfo`），否则进搜索结果页
 
 #### 11.10.9 断点续播/切集后弹幕引擎时钟不对齐（长时间无弹幕）
 
@@ -1531,6 +1678,35 @@ suspend fun loadVideoDetail(aid: Long, bvid: String = "") {
 **根因**：akdanmaku 引擎是**自计时**实体（`DanmakuTimer` 从 0 起步、独立推进，`DataSystem` 按引擎时钟的时间窗二分选取弹幕渲染），而修复杂度此前被表达为“引擎自由走 + UI 在个别入口记得单独 seek”（仅用户 `onGoTime` 同步）。断点续播 seek 在 `PlayerViewModel.onPlay` 内部发生、切集后引擎时钟残留在旧视频位置，两者都绕过了该入口。叠加分段加载只加载目标段附近（时钟在 0 时第 1 段根本没加载），引擎窗口内无数据可渲染且不会自愈——引擎时钟要按真实时间“爬”进已加载分段才恢复。
 
 **解决方案（结构性修复，不逐入口打补丁）**：把“引擎时钟 = 视频位置”收敛为进度喂入通道的不变量。UI 层本就以 10Hz 把 `seekerState.currentTime` 喂给 `DanmakuViewModel.onVideoPositionChanged()`，该方法除驱动分段加载外，还检测位置与引擎时钟的偏差，超过阈值（500ms，高于采样抖动、低于可感知错位）即自动 `seekTo` 引擎。任何改变视频位置的路径（断点续播、切集、用户 seek、回到开头、循环重播，含未来新增入口）自动被覆盖，无需各自记得通知弹幕。原 `DanmakuViewModel.seekTo()` 因失去存在意义而删除；seek 时的引擎暂停由缓冲同步（`isBuffering`）承接。
+
+#### 11.10.10 断点续播：prepare 之后、起播之前 seek
+
+原先等到第一帧渲染完（播放器 `onPlay` 回调）才 seek 到续播点：观众先看到片头闪一下再跳走，开头那段也白缓冲一遍。应在 `executePlayback` 里 `prepare()` → `seekTo(续播点)` → `start()`，播放器直接从续播点开始缓冲和起播。
+
+#### 11.10.11 `isPlaying` 在缓冲期间恒为 false，不能当作「用户是否要播放」
+
+**问题**：重新缓冲时 ExoPlayer 的 `isPlaying` 为 false（`playWhenReady` 仍为 true）。用 `isPlaying` 判断播放/暂停的代码会把缓冲当成已暂停：
+
+- 缓冲期间按暂停键无效（走成了 `start()`）
+- 打开评论面板、切到后台时的暂停不生效，缓冲一结束就在后台出声
+- 播放器的 `onPause` 回调（`onIsPlayingChanged(false)`）在重新缓冲时也会触发，界面被显示成暂停态
+
+**解决方案**：ViewModel 自己维护播放意图 `playbackWanted`（ExoPlayer 的 `playWhenReady` 语义），由用户操作入口（`pausePlayback` / `resumePlayback` / `togglePlayPause` / 发起加载）和 `onPlay` 回调维护：
+
+- `togglePlayPause` 以它为准；`pausePlayback` 无条件调用 `player.pause()`（缓冲期间也能暂停）并直接把状态落成暂停
+- `onPause` 回调只在 `playbackWanted == false` 时才置为暂停态
+- 起播时尊重意图：加载期间用户按了暂停或离开了播放页，`executePlayback` 停在首帧不起播；数据就绪时若用户已暂停，`onReady` 收起转圈
+- 任何会 `start()` 播放器的自动逻辑（如缓冲换线重播）触发之前都要核对 `playbackWanted`
+
+#### 11.10.12 播放中缓冲换线（#339）
+
+起播测速只取文件开头，之后的吞吐掉下来时不会报错，只会表现为持续或反复缓冲，原先只有报错才换 CDN。`PlayerViewModel.evaluateBuffering` 在起播后的缓冲上判断两个信号：单次缓冲超过 8 秒、30 秒内重新缓冲 3 次。实现要点：
+
+- **起播阶段豁免**：用 `playbackStarted` 标记「当前媒体源出过画面」，换源重播后清零
+- **拖动豁免**：`seekToTime` / `backToStart` 置 `seekRebufferExpected`，消耗掉紧接着的那次缓冲；标记由一次性 `delay` 任务在 3 秒后作废（拖到已缓冲的位置不会产生缓冲，标记不能一直留着）
+- **滑动窗口不用时钟**：每个事件加一个标记并 `launch { delay(窗口); 移除标记 }`，窗口内标记的个数就是次数。全部走虚拟时间，测试里 `advanceTimeBy` 即可，不需要注入时钟
+- **计时任务到点后先把引用置空再换线**：换线重播会取消「上一个计时任务」，不先摘掉会把自己取消
+- 暂停时取消计时，恢复时若仍在缓冲要重新起算（播放器不会重发 `onBuffering`）
 
 ### 11.11 TV Material3 触屏适配
 
@@ -1806,3 +1982,9 @@ BVTheme(themeMode = ThemeMode.Dark, density = ..., surfaceColor = Color.Black) {
 注意：`TvSurface` 的 `contentColor` 必须**显式**给 `colorScheme.onSurface`。`SurfaceDefaults.colors` 默认是 `contentColor = contentColorFor(containerColor)`；`ColorScheme.contentColorFor` 只对配色方案中已有的容器色配对，`Color.Black` 配不上会返回 `Unspecified`，composable 版 `contentColorFor` 再用 `takeOrElse { LocalContentColor.current }` 回退到**外层继承**的内容色（浅色 App 主题下是深色文字），叠在黑底上会看不见。原实现 `containerColor = colorScheme.surface` 恰好命中 `surface` 才自动得到 `onSurface`——**改 containerColor 会连带影响 contentColor 的自动配对**。
 
 **备选**：① 在主题内层、content 之前再铺一层黑 Box（局部绕过）；② 让 `TvSurface` 恒透明、背景交给 `MainActivity` 的 `Surface`；③ 拆分"提供配色"与"绘制 Surface"两个 composable（最彻底）。当前只有 `MainActivity` + 两个播放器 Controller 三处调用 `BVTheme`，改动面很小。
+
+### 11.15 B 站业务上的隐性约束
+
+#### 11.15.1 默认收藏夹可以改名
+
+默认收藏夹是注册时自动创建的，删不掉，id 在所有收藏夹里最小，但**标题可以被用户改掉**。按标题「默认收藏夹」去找，改过名的用户点收藏只会得到「未找到默认收藏夹」。用 `defaultFavoriteFolder()`（`util/FavoriteFolders.kt`）：先按标题找，找不到取 id 最小的那个，没有任何收藏夹才提示。
