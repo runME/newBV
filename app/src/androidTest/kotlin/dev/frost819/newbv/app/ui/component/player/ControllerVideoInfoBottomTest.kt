@@ -2,6 +2,7 @@ package dev.frost819.newbv.app.ui.component.player
 
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
@@ -31,7 +32,10 @@ class ControllerVideoInfoBottomTest {
                     ControllerVideoInfoBottom(
                         isSeeking = false,
                         goTime = 0L,
-                        seekerState = SeekerState(totalDuration = 600_000L, currentTime = 120_000L),
+                        seekerState =
+                            mutableStateOf(
+                                SeekerState(totalDuration = 600_000L, currentTime = 120_000L),
+                            ),
                         videoShot = null,
                         videoShotCache = VideoShotImageCache(),
                         isPgc = isPgc,

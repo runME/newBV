@@ -8,6 +8,7 @@ import androidx.compose.material3.LocalRippleConfiguration
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.remember
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.toArgb
@@ -53,82 +54,88 @@ fun BVTheme(
     val systemIsDark = isSystemInDarkTheme()
     val isDark = themeMode.isDark(systemIsDark)
 
+    // 两套配色方案只在深浅色切换时才变化；不 remember 的话主题每次重组都要重建十几个 Color 对象，
+    // 而根主题的重组范围覆盖整个应用
     val tvColorScheme =
-        if (isDark) {
-            tvDark(
-                primary = BVColors.Primary,
-                onPrimary = Color.White,
-                primaryContainer = BVColors.PrimaryStrong,
-                onPrimaryContainer = Color.White,
-                secondary = BVColors.Secondary,
-                onSecondary = BVColors.DarkOnBackground,
-                secondaryContainer = BVColors.DarkSurfaceVariant,
-                onSecondaryContainer = BVColors.DarkOnSurface,
-                background = BVColors.DarkBackground,
-                onBackground = BVColors.DarkOnBackground,
-                surface = BVColors.DarkSurface,
-                onSurface = BVColors.DarkOnSurface,
-                surfaceVariant = BVColors.DarkSurfaceVariant,
-                onSurfaceVariant = BVColors.DarkOnSurfaceVariant,
-                border = BVColors.DarkBorder,
-            )
-        } else {
-            tvLight(
-                primary = BVColors.PrimaryStrong,
-                onPrimary = Color.White,
-                primaryContainer = BVColors.PrimaryLight,
-                onPrimaryContainer = BVColors.LightOnBackground,
-                // secondary 作为强调色（选中态文字/图标）使用时需要足够对比度，
-                // 浅色背景下使用加深变体，避免低对比导致文字发虚
-                secondary = BVColors.SecondaryStrong,
-                onSecondary = Color.White,
-                secondaryContainer = BVColors.LightSurfaceVariant,
-                onSecondaryContainer = BVColors.LightOnBackground,
-                background = BVColors.LightBackground,
-                onBackground = BVColors.LightOnBackground,
-                surface = BVColors.LightSurface,
-                onSurface = BVColors.LightOnSurface,
-                surfaceVariant = BVColors.LightSurfaceVariant,
-                onSurfaceVariant = BVColors.LightOnSurfaceVariant,
-                border = BVColors.LightBorder,
-            )
+        remember(isDark) {
+            if (isDark) {
+                tvDark(
+                    primary = BVColors.Primary,
+                    onPrimary = Color.White,
+                    primaryContainer = BVColors.PrimaryStrong,
+                    onPrimaryContainer = Color.White,
+                    secondary = BVColors.Secondary,
+                    onSecondary = BVColors.DarkOnBackground,
+                    secondaryContainer = BVColors.DarkSurfaceVariant,
+                    onSecondaryContainer = BVColors.DarkOnSurface,
+                    background = BVColors.DarkBackground,
+                    onBackground = BVColors.DarkOnBackground,
+                    surface = BVColors.DarkSurface,
+                    onSurface = BVColors.DarkOnSurface,
+                    surfaceVariant = BVColors.DarkSurfaceVariant,
+                    onSurfaceVariant = BVColors.DarkOnSurfaceVariant,
+                    border = BVColors.DarkBorder,
+                )
+            } else {
+                tvLight(
+                    primary = BVColors.PrimaryStrong,
+                    onPrimary = Color.White,
+                    primaryContainer = BVColors.PrimaryLight,
+                    onPrimaryContainer = BVColors.LightOnBackground,
+                    // secondary 作为强调色（选中态文字/图标）使用时需要足够对比度，
+                    // 浅色背景下使用加深变体，避免低对比导致文字发虚
+                    secondary = BVColors.SecondaryStrong,
+                    onSecondary = Color.White,
+                    secondaryContainer = BVColors.LightSurfaceVariant,
+                    onSecondaryContainer = BVColors.LightOnBackground,
+                    background = BVColors.LightBackground,
+                    onBackground = BVColors.LightOnBackground,
+                    surface = BVColors.LightSurface,
+                    onSurface = BVColors.LightOnSurface,
+                    surfaceVariant = BVColors.LightSurfaceVariant,
+                    onSurfaceVariant = BVColors.LightOnSurfaceVariant,
+                    border = BVColors.LightBorder,
+                )
+            }
         }
 
     val commonColorScheme =
-        if (isDark) {
-            commonDark(
-                primary = BVColors.Primary,
-                onPrimary = Color.White,
-                primaryContainer = BVColors.PrimaryStrong,
-                onPrimaryContainer = Color.White,
-                secondary = BVColors.Secondary,
-                onSecondary = BVColors.DarkOnBackground,
-                secondaryContainer = BVColors.DarkSurfaceVariant,
-                onSecondaryContainer = BVColors.DarkOnSurface,
-                background = BVColors.DarkBackground,
-                onBackground = BVColors.DarkOnBackground,
-                surface = BVColors.DarkSurface,
-                onSurface = BVColors.DarkOnSurface,
-                surfaceVariant = BVColors.DarkSurfaceVariant,
-                onSurfaceVariant = BVColors.DarkOnSurfaceVariant,
-            )
-        } else {
-            commonLight(
-                primary = BVColors.PrimaryStrong,
-                onPrimary = Color.White,
-                primaryContainer = BVColors.PrimaryLight,
-                onPrimaryContainer = BVColors.LightOnBackground,
-                secondary = BVColors.SecondaryStrong,
-                onSecondary = Color.White,
-                secondaryContainer = BVColors.LightSurfaceVariant,
-                onSecondaryContainer = BVColors.LightOnBackground,
-                background = BVColors.LightBackground,
-                onBackground = BVColors.LightOnBackground,
-                surface = BVColors.LightSurface,
-                onSurface = BVColors.LightOnSurface,
-                surfaceVariant = BVColors.LightSurfaceVariant,
-                onSurfaceVariant = BVColors.LightOnSurfaceVariant,
-            )
+        remember(isDark) {
+            if (isDark) {
+                commonDark(
+                    primary = BVColors.Primary,
+                    onPrimary = Color.White,
+                    primaryContainer = BVColors.PrimaryStrong,
+                    onPrimaryContainer = Color.White,
+                    secondary = BVColors.Secondary,
+                    onSecondary = BVColors.DarkOnBackground,
+                    secondaryContainer = BVColors.DarkSurfaceVariant,
+                    onSecondaryContainer = BVColors.DarkOnSurface,
+                    background = BVColors.DarkBackground,
+                    onBackground = BVColors.DarkOnBackground,
+                    surface = BVColors.DarkSurface,
+                    onSurface = BVColors.DarkOnSurface,
+                    surfaceVariant = BVColors.DarkSurfaceVariant,
+                    onSurfaceVariant = BVColors.DarkOnSurfaceVariant,
+                )
+            } else {
+                commonLight(
+                    primary = BVColors.PrimaryStrong,
+                    onPrimary = Color.White,
+                    primaryContainer = BVColors.PrimaryLight,
+                    onPrimaryContainer = BVColors.LightOnBackground,
+                    secondary = BVColors.SecondaryStrong,
+                    onSecondary = Color.White,
+                    secondaryContainer = BVColors.LightSurfaceVariant,
+                    onSecondaryContainer = BVColors.LightOnBackground,
+                    background = BVColors.LightBackground,
+                    onBackground = BVColors.LightOnBackground,
+                    surface = BVColors.LightSurface,
+                    onSurface = BVColors.LightOnSurface,
+                    surfaceVariant = BVColors.LightSurfaceVariant,
+                    onSurfaceVariant = BVColors.LightOnSurfaceVariant,
+                )
+            }
         }
 
     TvMaterialTheme(

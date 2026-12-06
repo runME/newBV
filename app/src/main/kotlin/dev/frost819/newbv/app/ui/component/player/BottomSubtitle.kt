@@ -5,11 +5,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -52,14 +48,15 @@ fun BottomSubtitle(
     opacity: Float,
     padding: Dp,
 ) {
-    var currentText by remember { mutableStateOf("") }
-
-    LaunchedEffect(subtitleData, currentTime) {
-        runCatching {
-            currentText = subtitleData.find { it.isShowing(currentTime) }?.content
-                ?: if (BuildConfig.DEBUG) "【DEBUG】无内容" else ""
+    // 纯查找，同步计算即可；原先放在 LaunchedEffect 里，currentTime 每 100ms 变化一次，
+    // 等于每秒创建并取消 10 个协程
+    val currentText =
+        remember(subtitleData, currentTime) {
+            runCatching {
+                subtitleData.find { it.isShowing(currentTime) }?.content
+                    ?: if (BuildConfig.DEBUG) "【DEBUG】无内容" else ""
+            }.getOrDefault("")
         }
-    }
 
     Box(modifier = modifier.fillMaxSize()) {
         if (currentText.isNotEmpty()) {

@@ -1,8 +1,8 @@
 package dev.frost819.newbv.app.ui.component.player
 
-import android.app.Activity
 import android.content.Context
 import android.media.AudioManager
+import androidx.activity.compose.LocalActivity
 import androidx.compose.foundation.background
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Box
@@ -31,6 +31,9 @@ import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.TextUnit
+import androidx.compose.ui.unit.TextUnitType
 import androidx.compose.ui.unit.dp
 import dev.frost819.newbv.app.entity.player.VideoAspectRatio
 import dev.frost819.newbv.app.entity.player.VideoListItem
@@ -49,6 +52,7 @@ import dev.frost819.newbv.app.ui.state.player.SeekerState
 import dev.frost819.newbv.app.ui.state.player.errorMessage
 import dev.frost819.newbv.app.util.VideoShotImageCache
 import dev.frost819.newbv.biliapi.entity.video.Subtitle
+import dev.frost819.newbv.bilisubtitle.entity.SubtitleItem
 import dev.frost819.newbv.core.theme.BVTheme
 import dev.frost819.newbv.core.theme.ThemeMode
 import dev.frost819.newbv.data.datastore.Prefs
@@ -108,7 +112,12 @@ fun VideoPlayerController(
     content: @Composable () -> Unit,
 ) {
     val context = LocalContext.current
+    val activity = LocalActivity.current
     val scope = rememberCoroutineScope()
+
+    // 自定义快捷键映射只会在设置页修改，进入播放器时解析一次即可。
+    // 按住方向键会以几十次/秒的频率触发按键事件，不能每次都做一遍 JSON 反序列化。
+    val shortcutsByKey = remember { PlayerCustomShortcutsStore.getByKey() }
 
     // 覆盖层可见性
     var showListController by remember { mutableStateOf(false) }
@@ -299,7 +308,7 @@ fun VideoPlayerController(
         val shortcut =
             findShortcut(
                 keyCode = event.nativeKeyEvent.keyCode,
-                bindings = PlayerCustomShortcutsStore.getByKey(),
+                bindings = shortcutsByKey,
             ) ?: return false
         if (event.type == KeyEventType.KeyUp) return true
         if (event.type != KeyEventType.KeyDown) return false
@@ -444,7 +453,6 @@ fun VideoPlayerController(
                                 onInteraction()
                             },
                             onBrightnessChange = { deltaFraction ->
-                                val activity = context as? Activity
                                 if (activity != null) {
                                     currentBrightness = adjustBrightness(activity, deltaFraction, currentBrightness)
                                     gestureTipState.value =
@@ -508,49 +516,35 @@ fun VideoPlayerController(
             content()
 
             // 调试信息
+            // 以下三处都依赖 seekerState（播放中每 100ms 更新一次），各自封装成独立的 composable，
+            // 把状态读取与重组限制在叶子节点，避免整个控制层随进度更新重组
             if (Prefs.showPlayerDebugInfo) {
-                Box(
-                    modifier =
-                        Modifier
-                            .align(androidx.compose.ui.Alignment.TopStart)
-                            .padding(8.dp)
-                            .clip(MaterialTheme.shapes.medium)
-                            .background(Color.Black.copy(alpha = 0.5f)),
-                ) {
-                    Text(
-                        modifier = Modifier.padding(8.dp),
-                        text = seekerState.value.debugInfo,
-                        color = Color.White,
-                        style = MaterialTheme.typography.bodySmall,
-                    )
-                }
+                DebugInfoOverlay(
+                    seekerState = seekerState,
+                    modifier = Modifier.align(Alignment.TopStart),
+                )
             }
 
             // 常显进度条
             if (showPersistentSeek && !showInfoSeekController) {
-                VideoProgressSeek(
-                    modifier = Modifier.align(androidx.compose.ui.Alignment.BottomCenter),
-                    duration = seekerState.value.totalDuration,
-                    position = seekerState.value.currentTime,
-                    bufferedPercentage = seekerState.value.bufferedPercentage,
-                    isPersistentSeek = true,
+                PersistentProgressBar(
+                    seekerState = seekerState,
+                    modifier = Modifier.align(Alignment.BottomCenter),
                 )
             }
 
             // 字幕
             if (uiState.subtitleId != -1L) {
-                BottomSubtitle(
+                PlayerSubtitle(
+                    seekerState = seekerState,
                     subtitleData = uiState.subtitleData,
-                    currentTime = seekerState.value.currentTime,
                     fontSize =
-                        androidx.compose.ui.unit.TextUnit(
+                        TextUnit(
                             uiState.subtitleState.fontSize.toFloat(),
-                            androidx.compose.ui.unit.TextUnitType.Sp,
+                            TextUnitType.Sp,
                         ),
                     opacity = uiState.subtitleState.opacity,
-                    padding =
-                        androidx.compose.ui.unit
-                            .Dp(uiState.subtitleState.bottomPadding.toFloat()),
+                    padding = Dp(uiState.subtitleState.bottomPadding.toFloat()),
                 )
             }
 
@@ -593,7 +587,7 @@ fun VideoPlayerController(
                 show = showInfoSeekController,
                 isSeeking = isSeeking,
                 goTime = goTime,
-                seekerState = seekerState.value,
+                seekerState = seekerState,
                 title = uiState.title,
                 clock = uiState.clock,
                 onlineWatching = uiState.onlineWatching,
@@ -666,6 +660,87 @@ fun VideoPlayerController(
             )
         }
     }
+}
+
+/**
+ * 左上角调试信息浮层。
+ *
+ * 独立于 [VideoPlayerController] 的重组范围：[seekerState] 播放中每 100ms 更新一次，
+ * 在这里读取才能把重组限制在浮层自身。
+ *
+ * @param seekerState 进度条状态
+ * @param modifier 修饰符（对齐方式由调用方的 BoxScope 指定）
+ */
+@Composable
+private fun DebugInfoOverlay(
+    seekerState: State<SeekerState>,
+    modifier: Modifier = Modifier,
+) {
+    Box(
+        modifier =
+            modifier
+                .padding(8.dp)
+                .clip(MaterialTheme.shapes.medium)
+                .background(Color.Black.copy(alpha = 0.5f)),
+    ) {
+        Text(
+            modifier = Modifier.padding(8.dp),
+            text = seekerState.value.debugInfo,
+            color = Color.White,
+            style = MaterialTheme.typography.bodySmall,
+        )
+    }
+}
+
+/**
+ * 底部常驻迷你进度条。
+ *
+ * 独立于 [VideoPlayerController] 的重组范围，原因同 [DebugInfoOverlay]。
+ *
+ * @param seekerState 进度条状态
+ * @param modifier 修饰符（对齐方式由调用方的 BoxScope 指定）
+ */
+@Composable
+private fun PersistentProgressBar(
+    seekerState: State<SeekerState>,
+    modifier: Modifier = Modifier,
+) {
+    val state = seekerState.value
+    VideoProgressSeek(
+        modifier = modifier,
+        duration = state.totalDuration,
+        position = state.currentTime,
+        bufferedPercentage = state.bufferedPercentage,
+        isPersistentSeek = true,
+    )
+}
+
+/**
+ * 字幕层：按当前播放位置查找并显示字幕。
+ *
+ * 独立于 [VideoPlayerController] 的重组范围，原因同 [DebugInfoOverlay]。
+ *
+ * @param seekerState 进度条状态，取其 currentTime 作为字幕查找时间
+ * @param subtitleData 字幕数据列表
+ * @param fontSize 字幕字号
+ * @param opacity 字幕背景透明度
+ * @param padding 字幕与屏幕底部的间距
+ */
+@Composable
+private fun PlayerSubtitle(
+    seekerState: State<SeekerState>,
+    subtitleData: List<SubtitleItem>,
+    fontSize: TextUnit,
+    opacity: Float,
+    padding: Dp,
+) {
+    BottomSubtitle(
+        subtitleData = subtitleData,
+        currentTime = seekerState.value.currentTime,
+        fontSize = fontSize,
+        opacity = opacity,
+        padding = padding,
+    )
 }
 
 /**

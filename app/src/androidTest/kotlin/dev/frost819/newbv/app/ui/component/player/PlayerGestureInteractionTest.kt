@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
@@ -235,7 +236,7 @@ class PlayerGestureInteractionTest {
                         modifier = Modifier.align(Alignment.BottomCenter),
                         isSeeking = false,
                         goTime = 0L,
-                        seekerState = SeekerState(totalDuration = TOTAL_DURATION_MS),
+                        seekerState = mutableStateOf(SeekerState(totalDuration = TOTAL_DURATION_MS)),
                         videoShot = null,
                         videoShotCache = VideoShotImageCache(),
                         isPgc = false,

@@ -1,6 +1,7 @@
 package dev.frost819.newbv.app.util
 
 import dev.frost819.newbv.biliapi.entity.ApiType
+import java.util.concurrent.TimeUnit
 
 /**
  * 播放器相关常量。
@@ -57,8 +58,31 @@ object PlayerConstants {
     /** 进度条更新间隔（毫秒）。 */
     const val SEEKER_UPDATE_INTERVAL_MS = 100L
 
-    /** 时钟更新间隔（毫秒）。 */
-    const val CLOCK_UPDATE_INTERVAL_MS = 1_000L
+    /**
+     * 时钟对齐到分钟边界后的额外等待（毫秒）。
+     *
+     * 恰好在边界前一刻取到时间时，留出余量避免过早醒来后又空等一整分钟。
+     */
+    const val CLOCK_BOUNDARY_SLACK_MS = 1_000L
+
+    /**
+     * 计算时钟刷新距下一次分钟边界的等待时长。
+     *
+     * 时钟只精确到分钟，按此延迟唤醒即可每分钟只更新一次、且到点立即翻牌。
+     *
+     * @param secondOfMinute 当前秒（0-59）
+     * @param millisecondOfSecond 当前毫秒（0-999）
+     * @return 距下一次刷新的毫秒数，范围 [CLOCK_BOUNDARY_SLACK_MS, 60_000 + CLOCK_BOUNDARY_SLACK_MS]
+     */
+    fun clockRefreshDelayMs(
+        secondOfMinute: Int,
+        millisecondOfSecond: Int,
+    ): Long {
+        val elapsedMs =
+            TimeUnit.SECONDS.toMillis(secondOfMinute.toLong()) +
+                TimeUnit.MILLISECONDS.toMillis(millisecondOfSecond.toLong())
+        return TimeUnit.MINUTES.toMillis(1) - elapsedMs + CLOCK_BOUNDARY_SLACK_MS
+    }
 
     /** 倒计时默认时长（毫秒）：回到开头、跳下集、试看提示。 */
     const val COUNTDOWN_DURATION_MS = 5_000L

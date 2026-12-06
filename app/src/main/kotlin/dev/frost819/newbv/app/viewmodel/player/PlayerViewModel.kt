@@ -1484,18 +1484,28 @@ class PlayerViewModel
             }
         }
 
+        /**
+         * 启动播放页时钟。
+         *
+         * 时钟只精确到分钟，因此对齐到分钟边界唤醒：每分钟更新一次、到点立即翻牌，
+         * 而不是每秒轮询。
+         */
         private fun startClockUpdater() {
             clockUpdateJob?.cancel()
             clockUpdateJob =
                 viewModelScope.launch(Dispatchers.Main) {
                     while (isActive) {
-                        val cal = Calendar.getInstance()
-                        _uiState.update {
-                            it.copy(
-                                clock = Pair(cal.get(Calendar.HOUR_OF_DAY), cal.get(Calendar.MINUTE)),
-                            )
+                        val now = Calendar.getInstance()
+                        val clock = now.get(Calendar.HOUR_OF_DAY) to now.get(Calendar.MINUTE)
+                        if (_uiState.value.clock != clock) {
+                            _uiState.update { it.copy(clock = clock) }
                         }
-                        delay(PlayerConstants.CLOCK_UPDATE_INTERVAL_MS)
+                        delay(
+                            PlayerConstants.clockRefreshDelayMs(
+                                secondOfMinute = now.get(Calendar.SECOND),
+                                millisecondOfSecond = now.get(Calendar.MILLISECOND),
+                            ),
+                        )
                     }
                 }
         }

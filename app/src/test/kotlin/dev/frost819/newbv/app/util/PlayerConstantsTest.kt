@@ -56,4 +56,27 @@ class PlayerConstantsTest {
         assertThat(PlayerConstants.CONTROLLER_AUTO_HIDE_MS).isGreaterThan(0L)
         assertThat(PlayerConstants.BACK_EXIT_WINDOW_MS).isGreaterThan(0L)
     }
+
+    @Test
+    fun `clock refresh delay lands just after next minute boundary`() {
+        // 整分时刻取时间：等满一分钟再加余量
+        assertThat(PlayerConstants.clockRefreshDelayMs(secondOfMinute = 0, millisecondOfSecond = 0))
+            .isEqualTo(61_000L)
+        // 分钟末尾取时间：只需等余量
+        assertThat(PlayerConstants.clockRefreshDelayMs(secondOfMinute = 59, millisecondOfSecond = 999))
+            .isEqualTo(1_001L)
+        assertThat(PlayerConstants.clockRefreshDelayMs(secondOfMinute = 30, millisecondOfSecond = 500))
+            .isEqualTo(30_500L)
+    }
+
+    @Test
+    fun `clock refresh delay stays within one minute plus slack`() {
+        val delays =
+            (0..59).flatMap { second ->
+                listOf(0, 1, 500, 999).map { ms -> PlayerConstants.clockRefreshDelayMs(second, ms) }
+            }
+        // 分钟的最后一毫秒（59.999s）取时间：等待 1ms + 余量
+        assertThat(delays.min()).isEqualTo(1_001L)
+        assertThat(delays.max()).isEqualTo(60_000L + PlayerConstants.CLOCK_BOUNDARY_SLACK_MS)
+    }
 }

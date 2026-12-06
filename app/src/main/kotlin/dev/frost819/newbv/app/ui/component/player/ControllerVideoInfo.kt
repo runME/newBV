@@ -19,6 +19,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CornerSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
@@ -75,7 +77,8 @@ import kotlinx.coroutines.delay
  * @param show 是否显示
  * @param isSeeking 是否正在 seek
  * @param goTime seek 预览位置（毫秒）
- * @param seekerState 进度条状态
+ * @param seekerState 进度条状态。播放中每 100ms 更新一次，因此以 [State] 透传给底部信息栏，
+ *   由时间和进度条两个叶子节点读取：在更外层读取 `.value` 会让每次进度更新都重组整个播放器控制层
  * @param title 视频标题
  * @param clock 时钟（hour, minute）
  * @param onlineWatching 同时观看人数文案（空串时不显示）
@@ -104,7 +107,7 @@ fun ControllerVideoInfo(
     show: Boolean,
     isSeeking: Boolean,
     goTime: Long,
-    seekerState: SeekerState,
+    seekerState: State<SeekerState>,
     title: String,
     clock: Pair<Int, Int>,
     onlineWatching: String,
@@ -149,6 +152,7 @@ fun ControllerVideoInfo(
             exit = shrinkVertically(),
             label = "ControllerBottomVideoInfo",
         ) {
+            // 透传 State：在 AnimatedVisibility 的 content 里读 .value 只会让这段内容重组
             ControllerVideoInfoBottom(
                 modifier = Modifier.align(Alignment.BottomCenter),
                 isSeeking = isSeeking,
@@ -258,13 +262,37 @@ fun ControllerVideoInfoTop(
 
 /**
  * 控制器底部信息（缩略图预览 + 时间 + 进度条 + 操作按钮）。
+ *
+ * @param modifier 修饰符
+ * @param isSeeking 是否正在 seek
+ * @param goTime seek 预览位置（毫秒）
+ * @param seekerState 进度条状态。播放中每 100ms 更新一次，因此以 [State] 传入并只由
+ *   [SeekTimeText]、[ControllerSeekBar] 两个叶子节点读取，操作按钮行不随进度更新重组
+ * @param videoShot 缩略图数据（为 null 时不显示预览）
+ * @param videoShotCache 缩略图缓存
+ * @param isPgc 是否来自番剧（为 true 时隐藏详情/UP/相关视频按钮）
+ * @param danmakuEnabled 弹幕是否开启
+ * @param isLooping 是否循环播放
+ * @param onDirectionLeft seek 左移回调
+ * @param onDirectionRight seek 右移回调
+ * @param onSeekGoTime 确认 seek 回调
+ * @param onSeekToPosition 触屏拖拽/点击进度条时 seek 到指定位置（毫秒）
+ * @param onPlayPause 播放/暂停回调
+ * @param onDanmakuSwitchChange 弹幕开关回调
+ * @param onShowSettings 打开设置回调
+ * @param onShowRelatedVideos 打开相关视频回调
+ * @param onGoToVideoInfo 跳转视频详情回调
+ * @param onToggleLoop 切换循环回调
+ * @param onGoToUpPage 跳转 UP 主页面回调
+ * @param onShowInteraction 打开视频交互弹窗回调
+ * @param onShowComments 打开评论弹窗回调
  */
 @Composable
 fun ControllerVideoInfoBottom(
     modifier: Modifier = Modifier,
     isSeeking: Boolean,
     goTime: Long,
-    seekerState: SeekerState,
+    seekerState: State<SeekerState>,
     videoShot: VideoShot?,
     videoShotCache: VideoShotImageCache,
     isPgc: Boolean,
@@ -287,7 +315,8 @@ fun ControllerVideoInfoBottom(
     val seekFocusRequester = remember { FocusRequester() }
     val buttonsFocusRequester = remember { FocusRequester() }
 
-    var isSeekFocused by remember { mutableStateOf(false) }
+    // 只订阅总时长：直接读 seekerState.value 会让本层跟着每 100ms 一次的进度更新重组
+    val totalDuration by remember { derivedStateOf { seekerState.value.totalDuration } }
 
     LaunchedEffect(Unit) {
         delay(50)
@@ -311,112 +340,29 @@ fun ControllerVideoInfoBottom(
                 videoShot = videoShot,
                 imageCache = videoShotCache,
                 position = goTime,
-                duration = seekerState.totalDuration,
+                duration = totalDuration,
                 coercedOffset = (-24).dp,
             )
         }
 
         // 时间显示
         Row(modifier = Modifier.fillMaxWidth()) {
-            val timeText = if (isSeeking) goTime.formatHourMinSec() else seekerState.currentTime.formatHourMinSec()
-            Text(
-                modifier = Modifier.padding(bottom = 2.dp, start = 24.dp),
-                text = "$timeText / ${seekerState.totalDuration.formatHourMinSec()}",
-                color = MaterialTheme.colorScheme.onSurface,
-                style = TextStyle(shadow = Shadow(color = Color.Black, blurRadius = 1f)),
-            )
+            SeekTimeText(seekerState = seekerState, isSeeking = isSeeking, goTime = goTime)
         }
 
         // Seek bar（可聚焦，处理方向键 + 触屏拖拽）
-        Row(
-            modifier =
-                Modifier
-                    .padding(horizontal = 24.dp)
-                    .border(
-                        width = 1.dp,
-                        color =
-                            MaterialTheme.colorScheme.border.copy(
-                                alpha = if (isSeekFocused) 1f else 0f,
-                            ),
-                        shape =
-                            androidx.compose.foundation.shape
-                                .RoundedCornerShape(8.dp),
-                    ).focusable()
-                    .focusRequester(seekFocusRequester)
-                    .pointerInput(seekerState.totalDuration) {
-                        awaitEachGesture {
-                            val firstDown =
-                                awaitFirstDown(
-                                    requireUnconsumed = false,
-                                    pass = PointerEventPass.Initial,
-                                )
-                            firstDown.consume()
-
-                            while (true) {
-                                val event = awaitPointerEvent(PointerEventPass.Initial)
-                                val change = event.changes.firstOrNull() ?: break
-                                val w = this.size.width.toFloat()
-
-                                if (!change.pressed) {
-                                    // 手指抬起：seek 到最终位置
-                                    if (w > 0 && seekerState.totalDuration > 0) {
-                                        val ratio = (change.position.x / w).coerceIn(0f, 1f)
-                                        val targetTime = (ratio * seekerState.totalDuration).toLong()
-                                        onSeekToPosition(targetTime)
-                                    }
-                                    change.consume()
-                                    break
-                                }
-
-                                if (change.positionChanged()) {
-                                    // 拖拽中：持续 seek 到触摸位置
-                                    if (w > 0 && seekerState.totalDuration > 0) {
-                                        val ratio = (change.position.x / w).coerceIn(0f, 1f)
-                                        val targetTime = (ratio * seekerState.totalDuration).toLong()
-                                        onSeekToPosition(targetTime)
-                                    }
-                                    change.consume()
-                                }
-                            }
-                        }
-                    }.onKeyEvent {
-                        when (it.key) {
-                            Key.DirectionCenter, Key.Enter, Key.Spacebar -> {
-                                if (it.type == KeyEventType.KeyUp) return@onKeyEvent true
-                                if (isSeeking) onSeekGoTime() else onPlayPause()
-                                true
-                            }
-
-                            Key.DirectionLeft, Key.MediaRewind -> {
-                                if (it.type == KeyEventType.KeyUp) return@onKeyEvent true
-                                onDirectionLeft()
-                                true
-                            }
-
-                            Key.DirectionRight, Key.MediaFastForward -> {
-                                if (it.type == KeyEventType.KeyUp) return@onKeyEvent true
-                                onDirectionRight()
-                                true
-                            }
-
-                            Key.DirectionDown -> {
-                                if (it.type == KeyEventType.KeyUp) return@onKeyEvent true
-                                buttonsFocusRequester.requestFocus()
-                                true
-                            }
-
-                            else -> false
-                        }
-                    }.onFocusChanged { isSeekFocused = it.isFocused },
-        ) {
-            VideoProgressSeek(
-                modifier = Modifier.focusable().fillMaxWidth(),
-                duration = seekerState.totalDuration,
-                position = if (isSeeking) goTime else seekerState.currentTime,
-                bufferedPercentage = seekerState.bufferedPercentage,
-                isPersistentSeek = false,
-            )
-        }
+        ControllerSeekBar(
+            seekerState = seekerState,
+            isSeeking = isSeeking,
+            goTime = goTime,
+            seekFocusRequester = seekFocusRequester,
+            buttonsFocusRequester = buttonsFocusRequester,
+            onSeekGoTime = onSeekGoTime,
+            onPlayPause = onPlayPause,
+            onDirectionLeft = onDirectionLeft,
+            onDirectionRight = onDirectionRight,
+            onSeekToPosition = onSeekToPosition,
+        )
 
         // 操作按钮行
         val icons =
@@ -496,6 +442,164 @@ fun ControllerVideoInfoBottom(
 }
 
 /**
+ * 进度时间文本（"当前时间 / 总时长"）。
+ *
+ * 叶子节点：在这里读取进度状态，重组范围只限本文本。进度每 100ms 更新一次，
+ * 但显示精度只到秒，因此经 [derivedStateOf] 过滤，文本每秒才重组一次。
+ *
+ * @param seekerState 进度条状态
+ * @param isSeeking 是否正在 seek（seek 时显示预览位置而非实际播放位置）
+ * @param goTime seek 预览位置（毫秒）
+ */
+@Composable
+private fun SeekTimeText(
+    seekerState: State<SeekerState>,
+    isSeeking: Boolean,
+    goTime: Long,
+) {
+    val timeText =
+        remember(isSeeking, goTime) {
+            derivedStateOf {
+                val state = seekerState.value
+                val current = if (isSeeking) goTime else state.currentTime
+                "${current.formatHourMinSec()} / ${state.totalDuration.formatHourMinSec()}"
+            }
+        }
+    Text(
+        modifier = Modifier.padding(bottom = 2.dp, start = 24.dp),
+        text = timeText.value,
+        color = MaterialTheme.colorScheme.onSurface,
+        style = TextStyle(shadow = Shadow(color = Color.Black, blurRadius = 1f)),
+    )
+}
+
+/**
+ * 底部进度条：可聚焦，处理方向键 seek 与触屏拖拽。
+ *
+ * 叶子节点：在这里读取进度状态，重组范围只限进度条自身。
+ *
+ * @param modifier 修饰符
+ * @param seekerState 进度条状态
+ * @param isSeeking 是否正在 seek
+ * @param goTime seek 预览位置（毫秒）
+ * @param seekFocusRequester 进度条自身的焦点请求器
+ * @param buttonsFocusRequester 下方操作按钮行的焦点请求器（按方向键下时跳转）
+ * @param onSeekGoTime 确认 seek 回调
+ * @param onPlayPause 播放/暂停回调
+ * @param onDirectionLeft seek 左移回调
+ * @param onDirectionRight seek 右移回调
+ * @param onSeekToPosition 触屏拖拽/点击进度条时 seek 到指定位置（毫秒）
+ */
+@Composable
+private fun ControllerSeekBar(
+    modifier: Modifier = Modifier,
+    seekerState: State<SeekerState>,
+    isSeeking: Boolean,
+    goTime: Long,
+    seekFocusRequester: FocusRequester,
+    buttonsFocusRequester: FocusRequester,
+    onSeekGoTime: () -> Unit,
+    onPlayPause: () -> Unit,
+    onDirectionLeft: () -> Unit,
+    onDirectionRight: () -> Unit,
+    onSeekToPosition: (Long) -> Unit,
+) {
+    var isSeekFocused by remember { mutableStateOf(false) }
+    val totalDuration = seekerState.value.totalDuration
+    Row(
+        modifier =
+            modifier
+                .padding(horizontal = 24.dp)
+                .border(
+                    width = 1.dp,
+                    color =
+                        MaterialTheme.colorScheme.border.copy(
+                            alpha = if (isSeekFocused) 1f else 0f,
+                        ),
+                    shape =
+                        androidx.compose.foundation.shape
+                            .RoundedCornerShape(8.dp),
+                ).focusable()
+                .focusRequester(seekFocusRequester)
+                .pointerInput(Unit) {
+                    awaitEachGesture {
+                        val firstDown =
+                            awaitFirstDown(
+                                requireUnconsumed = false,
+                                pass = PointerEventPass.Initial,
+                            )
+                        firstDown.consume()
+
+                        while (true) {
+                            val event = awaitPointerEvent(PointerEventPass.Initial)
+                            val change = event.changes.firstOrNull() ?: break
+                            val w = this.size.width.toFloat()
+                            // 手势回调里现读总时长：playerInput 不随状态重组，不能用 key 重启的方式刷新
+                            val duration = seekerState.value.totalDuration
+
+                            if (!change.pressed) {
+                                // 手指抬起：seek 到最终位置
+                                if (w > 0 && duration > 0) {
+                                    val ratio = (change.position.x / w).coerceIn(0f, 1f)
+                                    val targetTime = (ratio * duration).toLong()
+                                    onSeekToPosition(targetTime)
+                                }
+                                change.consume()
+                                break
+                            }
+
+                            if (change.positionChanged()) {
+                                // 拖拽中：持续 seek 到触摸位置
+                                if (w > 0 && duration > 0) {
+                                    val ratio = (change.position.x / w).coerceIn(0f, 1f)
+                                    val targetTime = (ratio * duration).toLong()
+                                    onSeekToPosition(targetTime)
+                                }
+                                change.consume()
+                            }
+                        }
+                    }
+                }.onKeyEvent {
+                    when (it.key) {
+                        Key.DirectionCenter, Key.Enter, Key.Spacebar -> {
+                            if (it.type == KeyEventType.KeyUp) return@onKeyEvent true
+                            if (isSeeking) onSeekGoTime() else onPlayPause()
+                            true
+                        }
+
+                        Key.DirectionLeft, Key.MediaRewind -> {
+                            if (it.type == KeyEventType.KeyUp) return@onKeyEvent true
+                            onDirectionLeft()
+                            true
+                        }
+
+                        Key.DirectionRight, Key.MediaFastForward -> {
+                            if (it.type == KeyEventType.KeyUp) return@onKeyEvent true
+                            onDirectionRight()
+                            true
+                        }
+
+                        Key.DirectionDown -> {
+                            if (it.type == KeyEventType.KeyUp) return@onKeyEvent true
+                            buttonsFocusRequester.requestFocus()
+                            true
+                        }
+
+                        else -> false
+                    }
+                }.onFocusChanged { isSeekFocused = it.isFocused },
+    ) {
+        VideoProgressSeek(
+            modifier = Modifier.focusable().fillMaxWidth(),
+            duration = totalDuration,
+            position = if (isSeeking) goTime else seekerState.value.currentTime,
+            bufferedPercentage = seekerState.value.bufferedPercentage,
+            isPersistentSeek = false,
+        )
+    }
+}
+
+/**
  * 操作按钮数据三元组。
  */
 private data class ControllerIcon(
@@ -540,10 +644,12 @@ private fun ControllerVideoInfoPreview() {
             isSeeking = false,
             goTime = 0L,
             seekerState =
-                SeekerState(
-                    totalDuration = 600_000L,
-                    currentTime = 120_000L,
-                    bufferedPercentage = 50,
+                mutableStateOf(
+                    SeekerState(
+                        totalDuration = 600_000L,
+                        currentTime = 120_000L,
+                        bufferedPercentage = 50,
+                    ),
                 ),
             title = "示例视频标题",
             clock = Pair(14, 30),
