@@ -1178,6 +1178,17 @@ adb shell input keyevent KEYCODE_DPAD_CENTER  # 确认键
 adb shell input keyevent KEYCODE_BACK
 ```
 
+#### 11.6.5 Apple Silicon 无 Rosetta 时 gRPC 代码生成失败
+
+**问题**：Apple Silicon Mac（未安装 Rosetta 2）执行 `./gradlew assembleDebug`，在 `:bili-api-grpc:generateProto` 报
+`protoc-gen-grpc-java-x.y.z-osx-aarch_64.exe: program not found or is not executable`。
+
+**原因**：grpc-java 的 protoc 插件在 1.75 及之前，Maven 上的 `osx-aarch_64` 产物与 x86_64 二进制逐字节相同（SHA1 一致），只能经 Rosetta 2 执行。`protoc` 本身的 aarch_64 产物是真 arm64，不受影响，所以报错只指向 gRPC 插件，很难定位。
+
+**解决方案**：gRPC（运行时 + 代码生成插件）不低于 **1.76.0**，该版本起此产物是 x86_64 + arm64 通用二进制。版本号只在 `gradle/libs.versions.toml` 的 `grpc` 维护，插件坐标由 `bili-api-grpc/build.gradle.kts` 引用。
+
+**不要只升插件、保留旧运行时**：1.75 起生成的桩代码引用 `ClientCalls.blockingV2UnaryCall`，旧运行时没有该 API，`compileJava` 会失败。
+
 ### 11.7 Prefs 与 DataStore
 
 #### 11.7.1 不要用 `dataStore.data.collect` 监听变化

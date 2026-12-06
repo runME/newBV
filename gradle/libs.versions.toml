@@ -34,7 +34,10 @@ hilt-navigation-compose = "1.2.0"
 
 # === Networking ===
 ktor = "3.1.3"
-grpc = "1.72.0"
+# 不低于 1.76.0：grpc-java 的 protoc 插件在 1.75 及之前，其 osx-aarch_64 产物与 x86_64 二进制
+# 逐字节相同，Apple Silicon 上必须依赖 Rosetta 2 才能构建；1.76.0 起才是 x86_64 + arm64 通用二进制。
+# 代码生成插件与此处同版本（见 bili-api-grpc/build.gradle.kts）。
+grpc = "1.76.3"
 grpc-kotlin = "1.4.1"
 protobuf = "4.31.0"
 # 与 ktor-client-okhttp / media3-datasource-okhttp / coil-network-okhttp 的传递版本保持一致

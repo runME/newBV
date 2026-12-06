@@ -65,6 +65,7 @@ newBV 是基于 [BV](https://github.com/aaa1115910/bv) 重构的 [哔哩哔哩](
 
 - JDK 17
 - Android SDK（compileSdk 36）
+- Apple Silicon Mac 无需安装 Rosetta 2：gRPC ≥ 1.76.0 的代码生成插件是 x86_64 + arm64 通用二进制
 
 ## 开发文档
 
