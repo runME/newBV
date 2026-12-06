@@ -7,6 +7,7 @@ import dev.frost819.newbv.biliapi.entity.login.QrLoginState
 import dev.frost819.newbv.biliapi.entity.login.SmsLoginResult
 import dev.frost819.newbv.biliapi.entity.login.WebCookies
 import dev.frost819.newbv.biliapi.http.BiliPassportHttpApi
+import dev.frost819.newbv.biliapi.util.BiliLogger
 import io.ktor.util.date.toJvmDate
 import java.util.Date
 import java.util.UUID
@@ -18,6 +19,8 @@ private const val ACCOUNT_NOT_SUPPORTED = 48007
 private const val ACCOUNT_NOT_SUPPORTED_MESSAGE = "当前账号无法登录"
 
 class LoginRepository {
+    private val logger = BiliLogger
+
     /**
      * 请求扫码登录的二维码，仅支持 Http 接口使用
      */
@@ -108,7 +111,8 @@ class LoginRepository {
                 localId = "0",
                 ts = (System.currentTimeMillis() / 1000).toInt(),
             )
-        println(response)
+        // 登录成功时响应里带 access_token、refresh_token 与全部 Cookie，只能记业务码，不能记整个响应
+        logger.debug { "App QR login poll: code=${response.code}" }
         var resultCookies: WebCookies? = null
         val resultState =
             when (response.code) {

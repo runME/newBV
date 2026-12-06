@@ -1,6 +1,8 @@
 package dev.frost819.newbv.biliapi.entity.video
 
 import dev.frost819.newbv.biliapi.http.BiliHttpApi
+import dev.frost819.newbv.biliapi.util.BiliLogger
+import dev.frost819.newbv.biliapi.util.onFailureExceptCancellation
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -17,6 +19,8 @@ data class VideoShot(
     val imageHeight: Int,
 ) {
     companion object {
+        private val logger = BiliLogger
+
         suspend fun fromVideoShot(videoShot: dev.frost819.newbv.biliapi.http.entity.video.VideoShot): VideoShot? =
             withContext(Dispatchers.IO) {
                 val images =
@@ -25,11 +29,14 @@ data class VideoShot(
                             async {
                                 runCatching {
                                     BiliHttpApi.download(imageUrl)
+                                }.onFailureExceptCancellation {
+                                    logger.debug(it) { "download video shot image failed" }
                                 }.getOrNull()
                             }
                         }.awaitAll()
-                if (images.contains(null)) {
-                    println("download video shot images failed")
+                val failedImages = images.count { it == null }
+                if (failedImages > 0) {
+                    logger.warn { "download video shot images failed: $failedImages/${images.size}" }
                     return@withContext null
                 }
 
@@ -38,8 +45,8 @@ data class VideoShot(
                         BiliHttpApi.download(
                             videoShot.pvData ?: throw IllegalStateException("pvData is null"),
                         )
-                    }.onFailure {
-                        println("download video shot times binary failed: ${it.stackTraceToString()}")
+                    }.onFailureExceptCancellation {
+                        logger.warn(it) { "download video shot times binary failed" }
                         return@withContext null
                     }.getOrNull()
 
@@ -52,7 +59,7 @@ data class VideoShot(
                         }
                     }
                 }.onFailure {
-                    println("parse video shot times binary failed: ${it.stackTraceToString()}")
+                    logger.warn(it) { "parse video shot times binary failed" }
                     return@withContext null
                 }
 

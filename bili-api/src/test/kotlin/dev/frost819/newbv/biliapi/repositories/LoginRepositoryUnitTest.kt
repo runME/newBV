@@ -11,6 +11,7 @@ import dev.frost819.newbv.biliapi.http.entity.login.qr.RequestWebQRData
 import dev.frost819.newbv.biliapi.http.entity.login.qr.WebQRLoginData
 import dev.frost819.newbv.biliapi.http.entity.login.sms.SendSmsResponse
 import dev.frost819.newbv.biliapi.http.entity.login.sms.SmsLoginResponse
+import dev.frost819.newbv.biliapi.util.BiliLogger
 import io.ktor.http.Cookie
 import io.ktor.util.date.GMTDate
 import io.mockk.coEvery
@@ -20,6 +21,8 @@ import kotlinx.coroutines.test.runTest
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
+import java.io.ByteArrayOutputStream
+import java.io.PrintStream
 
 /**
  * [LoginRepository] 的单元测试。
@@ -369,6 +372,81 @@ class LoginRepositoryUnitTest {
             assertThat(result.accessToken).isEqualTo("access-token-123")
             assertThat(result.refreshToken).isEqualTo("refresh-token-456")
         }
+
+    @Test
+    fun `checkAppQrLoginState never writes credentials to the log`() {
+        runTest {
+            val accessToken = "secret-access-token"
+            val refreshToken = "secret-refresh-token"
+            val sessData = "secret-sess-data"
+            val biliJct = "secret-bili-jct"
+            val appQrLoginData =
+                AppQRLoginData(
+                    isNew = false,
+                    mid = 12345L,
+                    accessToken = accessToken,
+                    refreshToken = refreshToken,
+                    expiresIn = 7776000,
+                    tokenInfo =
+                        AppQRLoginData.TokenInfo(
+                            mid = 12345L,
+                            expiresIn = 7776000,
+                            accessToken = accessToken,
+                            refreshToken = refreshToken,
+                        ),
+                    cookieInfo =
+                        AppQRLoginData.CookieInfo(
+                            cookies =
+                                listOf(
+                                    cookie("DedeUserID", "12345"),
+                                    cookie("DedeUserID__ckMd5", "ckmd5abc"),
+                                    cookie("sid", "sid123"),
+                                    cookie("bili_jct", biliJct),
+                                    cookie("SESSDATA", sessData),
+                                ),
+                            domains = listOf(".bilibili.com"),
+                        ),
+                )
+            coEvery { BiliPassportHttpApi.loginWithAppQR(any(), any(), any()) } returns
+                BiliResponse(code = 0, message = "0", data = appQrLoginData)
+
+            val logged = captureBiliApiLog { repository.checkAppQrLoginState("test-auth-code") }
+
+            // 登录成功的响应里带着全部凭证，日志里一条都不能出现
+            assertThat(logged).contains("App QR login poll: code=0")
+            assertThat(logged).doesNotContain(accessToken)
+            assertThat(logged).doesNotContain(refreshToken)
+            assertThat(logged).doesNotContain(sessData)
+            assertThat(logged).doesNotContain(biliJct)
+        }
+    }
+
+    private fun cookie(
+        name: String,
+        value: String,
+    ) = AppQRLoginData.CookieInfo.Cookie(
+        name = name,
+        value = value,
+        httpOnly = 1,
+        expires = 0,
+        secure = 1,
+    )
+
+    /** 执行 [block]，返回这段时间里 bili-api 写到日志出口与标准输出的全部文本。 */
+    private suspend fun captureBiliApiLog(block: suspend () -> Unit): String {
+        val written = StringBuilder()
+        val originalOut = System.out
+        val stdout = ByteArrayOutputStream()
+        System.setOut(PrintStream(stdout))
+        BiliLogger.installSink { _, _, message -> written.appendLine(message) }
+        try {
+            block()
+        } finally {
+            BiliLogger.resetSink()
+            System.setOut(originalOut)
+        }
+        return written.toString() + stdout.toString("UTF-8")
+    }
 
     // ------------------------------------------------------------------
     // checkWebQrLoginState - error cases

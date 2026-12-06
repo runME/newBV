@@ -21,6 +21,8 @@ import dev.frost819.newbv.biliapi.grpc.utils.handleGrpcException
 import dev.frost819.newbv.biliapi.http.BiliHttpApi
 import dev.frost819.newbv.biliapi.http.entity.danmaku.DanmakuData
 import dev.frost819.newbv.biliapi.http.entity.danmaku.toDanmakuDataList
+import dev.frost819.newbv.biliapi.util.BiliLogger
+import dev.frost819.newbv.biliapi.util.onFailureExceptCancellation
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -31,6 +33,8 @@ class VideoPlayRepository(
     private val authRepository: AuthRepository,
     private val channelRepository: ChannelRepository,
 ) {
+    private val logger = BiliLogger
+
     private val playerStub
         get() =
             runCatching {
@@ -96,16 +100,12 @@ class VideoPlayRepository(
                                                         }
                                                 },
                                             ) ?: throw IllegalStateException("Player stub is not initialized")
-                                        }.onFailure {
-                                            // dont throw
-                                            runCatching { handleGrpcException(it) }
-                                                .onFailure {
-                                                    println(
-                                                        "get play data failed: " +
-                                                            "[aid=$aid, cid=$cid, codec=$codecType, api=$preferApiType]",
-                                                    )
-                                                    it.printStackTrace()
-                                                }
+                                        }.onFailureExceptCancellation { error ->
+                                            // 单个编码失败不抛出：记下分类后的原因，交由上层按整体结果降级
+                                            logger.warn(classifiedGrpcError(error)) {
+                                                "get play data failed: " +
+                                                    "[aid=$aid, cid=$cid, codec=$codecType, api=$preferApiType]"
+                                            }
                                         }.getOrNull()
                                     playUniteReply
                                 }
@@ -122,6 +122,17 @@ class VideoPlayRepository(
             }
         }
 
+    /**
+     * 把 gRPC 异常换成分类后的异常，日志里能直接看出是鉴权、风控还是网络问题。
+     *
+     * [handleGrpcException] 只做分类并且必定抛出，这里只是借它完成分类。
+     *
+     * @param error 原始 gRPC 异常。
+     * @return 分类后的 [dev.frost819.newbv.biliapi.grpc.utils.BiliGrpcException]，分类失败时返回原异常。
+     */
+    private fun classifiedGrpcError(error: Throwable): Throwable =
+        runCatching { handleGrpcException(error) }.exceptionOrNull() ?: error
+
     suspend fun getPgcPlayData(
         aid: Long?,
         cid: Long?,
@@ -129,10 +140,10 @@ class VideoPlayRepository(
         preferCodec: CodeType = CodeType.NoCode,
         preferApiType: ApiType,
     ): PlayData {
-        println(
+        logger.debug {
             "get pgc play data: " +
-                "[aid=$aid, cid=$cid, epid=$epid, preferCodec=$preferCodec, preferApiType=$preferApiType]",
-        )
+                "[aid=$aid, cid=$cid, epid=$epid, preferCodec=$preferCodec, preferApiType=$preferApiType]"
+        }
         return when (preferApiType) {
             ApiType.Web -> {
                 val playUrlData =
@@ -178,16 +189,12 @@ class VideoPlayRepository(
                                         runCatching {
                                             pgcPlayUrlStub?.playView(req)
                                                 ?: throw IllegalStateException("Pgc play url stub is not initialized")
-                                        }.onFailure {
-                                            // dont throw
-                                            runCatching { handleGrpcException(it) }
-                                                .onFailure {
-                                                    println(
-                                                        "get pgc play data failed: " +
-                                                            "[aid=$aid, cid=$cid, epid=$epid, codec=$codecType]",
-                                                    )
-                                                    it.printStackTrace()
-                                                }
+                                        }.onFailureExceptCancellation { error ->
+                                            // 单个编码失败不抛出：记下分类后的原因，交由上层按整体结果降级
+                                            logger.warn(classifiedGrpcError(error)) {
+                                                "get pgc play data failed: " +
+                                                    "[aid=$aid, cid=$cid, epid=$epid, codec=$codecType]"
+                                            }
                                         }.getOrNull()
                                     playReply
                                 }
@@ -280,7 +287,7 @@ class VideoPlayRepository(
                         accessKey = authRepository.accessToken,
                     )
             }
-        println("send heartbeat result: $result")
+        logger.debug { "send heartbeat result: $result" }
     }
 
     /**

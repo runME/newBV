@@ -98,7 +98,7 @@ class LoggerTest {
     }
 
     @Test
-    fun `message lambda is lazy and not evaluated when write fails`() {
+    fun `message lambda is evaluated only when the log is written`() {
         val logger = Loggers.get("TestTag")
         var evaluated = false
 
@@ -119,5 +119,63 @@ class LoggerTest {
 
         logger.info { "safe" }
         logger.error(RuntimeException("err")) { "safe error" }
+    }
+
+    @Test
+    fun `long message is split into chunks under the logcat limit`() {
+        val logger = Loggers.get("TestTag")
+        val message = "x".repeat(9_000)
+        val chunks = mutableListOf<String>()
+        every { Log.println(any(), any(), capture(chunks)) } returns 0
+
+        logger.info { message }
+
+        assertThat(chunks.size).isAtLeast(3)
+        assertThat(chunks.all { it.toByteArray(Charsets.UTF_8).size <= MAX_CHUNK_BYTES }).isTrue()
+        assertThat(chunks.joinToString("")).isEqualTo(message)
+        assertThat(chunks.none { it.isEmpty() }).isTrue()
+    }
+
+    @Test
+    fun `long message is split at line breaks so the stack trace tail survives`() {
+        val logger = Loggers.get("TestTag")
+        val message = List(200) { "at com.example.Frame.method(Frame.kt:1)" }.joinToString("\n")
+        val chunks = mutableListOf<String>()
+        every { Log.println(any(), any(), capture(chunks)) } returns 0
+
+        logger.error(IllegalStateException("boom")) { "failed\n$message" }
+
+        assertThat(chunks.size).isAtLeast(2)
+        // 除最后一段外都在换行处断开，堆栈的每一行都保持完整
+        assertThat(chunks.dropLast(1).all { it.endsWith("\n") }).isTrue()
+        assertThat(chunks.joinToString("")).isEqualTo("failed\n$message\nstack-trace")
+    }
+
+    @Test
+    fun `multibyte message chunks stay under the logcat byte limit`() {
+        val logger = Loggers.get("TestTag")
+        // 每个汉字 3 字节：按字符数切片会超出 Logcat 的字节上限
+        val message = "中".repeat(4_000)
+        val chunks = mutableListOf<String>()
+        every { Log.println(any(), any(), capture(chunks)) } returns 0
+
+        logger.warn { message }
+
+        assertThat(chunks.size).isAtLeast(4)
+        assertThat(chunks.all { it.toByteArray(Charsets.UTF_8).size <= MAX_CHUNK_BYTES }).isTrue()
+        assertThat(chunks.joinToString("")).isEqualTo(message)
+    }
+
+    @Test
+    fun `empty message prints nothing`() {
+        val logger = Loggers.get("TestTag")
+
+        logger.info { "" }
+
+        verify(exactly = 0) { Log.println(any(), any(), any()) }
+    }
+
+    companion object {
+        private const val MAX_CHUNK_BYTES = 3_800
     }
 }

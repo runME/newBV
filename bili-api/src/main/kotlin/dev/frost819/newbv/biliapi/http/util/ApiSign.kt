@@ -1,6 +1,7 @@
 package dev.frost819.newbv.biliapi.http.util
 
 import dev.frost819.newbv.biliapi.http.BiliHttpApi
+import dev.frost819.newbv.biliapi.util.BiliLogger
 import io.ktor.client.HttpClient
 import io.ktor.client.plugins.HttpSend
 import io.ktor.client.plugins.plugin
@@ -117,7 +118,6 @@ fun HttpRequestBuilder.encAppPost() {
     val sign = (sortedQueryString + APP_SEC).md5()
     parameters += Parameters.build { append("sign", sign) }
     setBody(FormDataContent(parameters))
-    println("sign: $sign")
 }
 
 fun HttpRequestBuilder.encAppGet() {
@@ -131,7 +131,6 @@ fun HttpRequestBuilder.encAppGet() {
 
     val sign = (sortedQueryString + APP_SEC).md5()
     parameter("sign", sign)
-    println("sign: $sign")
 }
 
 suspend fun HttpRequestBuilder.encWbi() {
@@ -177,6 +176,7 @@ fun HttpClient.encApiSign() =
                     }.toString()
             }
 
+            // 逐请求的签名明细只在 Debug 级别输出：URL 里带着搜索词、视频号，Release 包不落 logcat
             when (request.method) {
                 HttpMethod.Get -> {
                     val isWbiRequest =
@@ -185,12 +185,11 @@ fun HttpClient.encApiSign() =
                             request.url.encodedPath.contains("/pgc/player/web/v2/playurl") ||
                             request.url.encodedPath.contains("/xlive/web-room/v1/index/getDanmuInfo")
                     if (isWbiRequest) {
-                        println("Enc wbi for get request: ${getUrlWithoutAccessToken(request.url)}")
                         request.encWbi()
+                        BiliLogger.debug { "Enc wbi for get request: ${getUrlWithoutAccessToken(request.url)}" }
                     } else if (request.isAppRequest) {
-                        println("Enc app sign for get request: ${getUrlWithoutAccessToken(request.url)}")
                         request.encAppGet()
-                        println(getUrlWithoutAccessToken(request.url))
+                        BiliLogger.debug { "Enc app sign for get request: ${getUrlWithoutAccessToken(request.url)}" }
                     }
                 }
 
@@ -200,8 +199,8 @@ fun HttpClient.encApiSign() =
                     val isParametersContainKeywords = parameters.contains("access_key")
                     val isPathContainKeywords = request.url.encodedPath.contains("passport")
                     if (isParametersContainKeywords || isPathContainKeywords) {
-                        println("Enc app sign for post request: ${getUrlWithoutAccessToken(request.url)}")
                         request.encAppPost()
+                        BiliLogger.debug { "Enc app sign for post request: ${getUrlWithoutAccessToken(request.url)}" }
                     }
                 }
             }

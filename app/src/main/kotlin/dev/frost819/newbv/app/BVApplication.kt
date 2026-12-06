@@ -1,6 +1,7 @@
 package dev.frost819.newbv.app
 
 import android.app.Application
+import android.util.Log
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import coil3.ImageLoader
@@ -9,6 +10,7 @@ import coil3.disk.DiskCache
 import coil3.network.okhttp.OkHttpNetworkFetcherFactory
 import coil3.request.crossfade
 import dagger.hilt.android.HiltAndroidApp
+import dev.frost819.newbv.BuildConfig
 import dev.frost819.newbv.app.data.danmaku.DanmakuFilterRepository
 import dev.frost819.newbv.app.network.HttpServer
 import dev.frost819.newbv.app.util.CacheManager
@@ -17,6 +19,8 @@ import dev.frost819.newbv.biliapi.http.util.BiliNetworkConfig
 import dev.frost819.newbv.biliapi.http.util.BiliOkHttpClient
 import dev.frost819.newbv.biliapi.repositories.AuthRepository
 import dev.frost819.newbv.biliapi.repositories.ChannelRepository
+import dev.frost819.newbv.biliapi.util.BiliLogLevel
+import dev.frost819.newbv.biliapi.util.BiliLogger
 import dev.frost819.newbv.core.log.CrashHandler
 import dev.frost819.newbv.core.log.CrashUploader
 import dev.frost819.newbv.core.log.Loggers
@@ -42,7 +46,7 @@ import javax.inject.Provider
  */
 @HiltAndroidApp
 class BVApplication : Application() {
-    private val logger = Loggers.get("BVApplication")
+    private val logger = Loggers.get(TAG)
 
     @Inject
     lateinit var dataStore: DataStore<Preferences>
@@ -76,6 +80,9 @@ class BVApplication : Application() {
 
     override fun onCreate() {
         super.onCreate()
+
+        // 最先接好日志出口，后面所有初始化里的 bili-api 日志都能进 Logcat
+        installBiliApiLogSink()
 
         Prefs.init(dataStore)
 
@@ -180,5 +187,31 @@ class BVApplication : Application() {
         CoroutineScope(Dispatchers.IO + SupervisorJob()).launch {
             playerHttpClientProvider.get()
         }
+    }
+
+    /**
+     * 把 bili-api（纯 JVM 模块，默认写标准输出）的日志接到 Logcat。
+     *
+     * Release 包只保留 Info 及以上：Debug 级别是逐请求的签名 URL 这类明细，带着搜索词、视频号，
+     * 而 logcat 会被崩溃日志与手动日志采集，并可能上传到用户配置的服务器。
+     */
+    private fun installBiliApiLogSink() {
+        BiliLogger.installSink { level, tag, message ->
+            Loggers.println(level.toLogPriority(), tag, message)
+        }
+        BiliLogger.minLevel = if (BuildConfig.DEBUG) BiliLogLevel.Debug else BiliLogLevel.Info
+    }
+
+    /** bili-api 日志级别对应的 Logcat 优先级。 */
+    private fun BiliLogLevel.toLogPriority(): Int =
+        when (this) {
+            BiliLogLevel.Debug -> Log.DEBUG
+            BiliLogLevel.Info -> Log.INFO
+            BiliLogLevel.Warn -> Log.WARN
+            BiliLogLevel.Error -> Log.ERROR
+        }
+
+    companion object {
+        private const val TAG = "BVApplication"
     }
 }

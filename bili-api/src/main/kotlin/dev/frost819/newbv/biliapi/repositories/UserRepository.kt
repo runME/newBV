@@ -15,6 +15,8 @@ import dev.frost819.newbv.biliapi.http.BiliHttpApi
 import dev.frost819.newbv.biliapi.http.entity.user.FollowAction
 import dev.frost819.newbv.biliapi.http.entity.user.FollowActionSource
 import dev.frost819.newbv.biliapi.http.entity.user.RelationType
+import dev.frost819.newbv.biliapi.util.BiliLogger
+import dev.frost819.newbv.biliapi.util.onFailureExceptCancellation
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -25,6 +27,8 @@ class UserRepository(
     private val authRepository: AuthRepository,
     private val channelRepository: ChannelRepository,
 ) {
+    private val logger = BiliLogger
+
     private val dynamicStub
         get() =
             runCatching {
@@ -76,8 +80,8 @@ class UserRepository(
                 RelationType.FollowedQuietly,
                 RelationType.BothFollowed,
             ).contains(response.relation.attribute)
-        }.onFailure {
-            it.printStackTrace()
+        }.onFailureExceptCancellation {
+            logger.warn(it) { "Failed to check following state" }
         }.getOrNull()
     }
 
@@ -98,8 +102,8 @@ class UserRepository(
                         )
                 }.getResponseData()
             response.following
-        }.onFailure {
-            it.printStackTrace()
+        }.onFailureExceptCancellation {
+            logger.warn(it) { "Failed to get following count" }
         }.getOrNull() ?: 0
     }
 

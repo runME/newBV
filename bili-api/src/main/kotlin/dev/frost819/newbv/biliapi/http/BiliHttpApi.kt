@@ -78,6 +78,7 @@ import dev.frost819.newbv.biliapi.http.util.BiliAppConf
 import dev.frost819.newbv.biliapi.http.util.encApiSign
 import dev.frost819.newbv.biliapi.http.util.injectCookies
 import dev.frost819.newbv.biliapi.http.util.useSharedBiliClient
+import dev.frost819.newbv.biliapi.util.BiliLogger
 import io.ktor.client.HttpClient
 import io.ktor.client.call.body
 import io.ktor.client.engine.okhttp.OkHttp
@@ -150,6 +151,8 @@ internal fun extractPgcInitialStateJson(html: String): String {
 
 @Suppress("SpellCheckingInspection")
 object BiliHttpApi {
+    private val logger = BiliLogger
+
     /** 单次 HTTP 请求的整体超时（毫秒），防止慢速滴流响应永久挂起。 */
     private const val REQUEST_TIMEOUT_MS = 20_000L
 
@@ -1916,7 +1919,7 @@ object BiliHttpApi {
             runCatching {
                 json.decodeFromString<PgcWebInitialStateData>(dataJson)
             }.onFailure {
-                println("parse initial state data failed: ${it.stackTraceToString()}")
+                logger.warn(it) { "parse initial state data failed" }
             }.getOrNull() ?: throw IllegalStateException("parse initial state data failed")
         return initialData
     }
@@ -2013,7 +2016,7 @@ object BiliHttpApi {
      */
     suspend fun updateWbi() {
         if (!isWbiUpdateNeeded()) {
-            println("Skip update wbi keys")
+            logger.debug { "Skip update wbi keys" }
             return
         }
 
@@ -2021,18 +2024,20 @@ object BiliHttpApi {
         // 避免冷启动时连续发两次 nav 请求（issue #285）
         wbiUpdateMutex.withLock {
             if (!isWbiUpdateNeeded()) {
-                println("Skip update wbi keys")
+                logger.debug { "Skip update wbi keys" }
                 return
             }
 
             runCatching {
-                val wbiData = getWebInterfaceNav().data!!.wbiImg
+                // 拿不到 keys 时不刷新时间戳，下一个请求会重试，而不是带着空 keys 等到过期
+                val wbiData =
+                    requireNotNull(getWebInterfaceNav().data?.wbiImg) { "nav response has no wbi img" }
                 wbiImgKey = wbiData.getImgKey()
                 wbiSubKey = wbiData.getSubKey()
-                println("Update wbi keys: $wbiImgKey, $wbiSubKey")
                 wbiLastRefreshDate = System.currentTimeMillis()
+                logger.debug { "Update wbi keys: img=${wbiImgKey != null}, sub=${wbiSubKey != null}" }
             }.onFailure {
-                println("Update wbi data failed: ${it.stackTraceToString()}")
+                logger.warn(it) { "Update wbi data failed" }
             }
         }
     }

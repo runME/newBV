@@ -20,8 +20,8 @@ data class DynamicVideoData(
                 historyOffset = data.offset,
                 updateBaseline = data.updateBaseline,
             ).also {
-                logger.info { "updateBaseline: ${data.updateBaseline}" }
-                logger.info { "offset: ${data.offset}" }
+                logger.debug { "updateBaseline: ${data.updateBaseline}" }
+                logger.debug { "offset: ${data.offset}" }
             }
 
         fun fromDynamicData(data: bilibili.app.dynamic.v2.DynVideoReply) =
@@ -171,7 +171,7 @@ private fun convertStringPlayCountToNumberPlayCount(play: String): Int {
                 .toFloat()
         return (if (play.contains("万")) number * 10000 else number).toInt()
     }.onFailure {
-        println("convert play count [$play] failed: ${it.stackTraceToString()}")
+        BiliLogger.warn(it) { "convert play count [$play] failed" }
     }
     return -1
 }
