@@ -35,6 +35,8 @@ import androidx.tv.material3.Text
 import dev.frost819.newbv.BuildConfig
 import dev.frost819.newbv.app.network.GithubApi
 import dev.frost819.newbv.app.network.entity.GithubRelease
+import dev.frost819.newbv.app.network.releaseApk
+import dev.frost819.newbv.app.network.releaseApkVersionCode
 import dev.frost819.newbv.app.ui.component.dialog.InitialFocusRequest
 import dev.frost819.newbv.app.util.CacheManager
 import dev.frost819.newbv.core.focus.touchClickable
@@ -45,16 +47,6 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.launch
 import java.io.File
-
-/** Release 中用于更新的正式版 APK 附件；文件名形如 `newBV_232_1.2.2.r232.dd6a8f5e_release.apk`。 */
-private fun GithubRelease.releaseApk(): GithubRelease.Asset? =
-    assets.firstOrNull { it.name.startsWith("newBV") && it.name.contains("release") }
-
-/** Release 对应的 versionCode（取自 APK 文件名第二段，如 `newBV_232_…` → 232）。 */
-private fun GithubRelease.releaseApkVersionCode(): Int {
-    val assetName = releaseApk()?.name ?: error("Release 中没有正式版 APK")
-    return assetName.split("_").getOrNull(1)?.toIntOrNull() ?: error("无法从 $assetName 解析版本号")
-}
 
 /**
  * 更新检查弹窗。
@@ -107,8 +99,9 @@ fun UpdateDialog(
             runCatching {
                 val release = latestReleaseProvider()
                 latestRelease = release
-                // 版本号写在 APK 文件名里：newBV_<versionCode>_<versionName>_release.apk
-                val remoteVersionCode = release.releaseApkVersionCode()
+                val remoteVersionCode =
+                    release.releaseApkVersionCode()
+                        ?: error("Release 里没有可识别的正式版 APK：${release.assets.map { it.name }}")
                 if (remoteVersionCode <= BuildConfig.VERSION_CODE) {
                     updateStatus = UpdateStatus.NoAvailableUpdate
                     return@launch

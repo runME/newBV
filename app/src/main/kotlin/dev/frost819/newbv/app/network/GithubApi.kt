@@ -162,11 +162,9 @@ object GithubApi {
         file: File,
         onProgress: (downloaded: Long, total: Long) -> Unit = { _, _ -> },
     ) {
+        // 与版本检查取同一个附件，保证下载的就是检查时比较过的那个包
         val downloadUrl =
-            release.assets
-                .firstOrNull {
-                    it.name.contains("release") || it.name.contains("alpha")
-                }?.browserDownloadUrl
+            release.releaseApk()?.browserDownloadUrl
                 ?: throw IllegalStateException("Didn't find download url")
 
         var lastError: Throwable? = null
