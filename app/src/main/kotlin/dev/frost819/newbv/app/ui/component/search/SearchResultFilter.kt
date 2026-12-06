@@ -18,6 +18,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.tv.material3.Button
+import androidx.tv.material3.ExperimentalTvMaterial3Api
 import androidx.tv.material3.FilterChip
 import androidx.tv.material3.FilterChipDefaults
 import androidx.tv.material3.MaterialTheme
@@ -56,7 +57,6 @@ private val durationLabels =
  * @param onConfirm 确认筛选回调
  * @param onDismiss 关闭弹窗回调
  */
-@OptIn(ExperimentalLayoutApi::class, androidx.tv.material3.ExperimentalTvMaterial3Api::class)
 @Composable
 fun SearchResultFilter(
     selectedOrder: SearchFilterOrderType,
@@ -73,6 +73,7 @@ fun SearchResultFilter(
     ) {
         Surface(
             modifier = Modifier.width(480.dp),
+            shape = MaterialTheme.shapes.large,
         ) {
             Column(
                 modifier = Modifier.padding(24.dp),
@@ -83,75 +84,19 @@ fun SearchResultFilter(
                     style = MaterialTheme.typography.titleLarge,
                 )
 
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(
-                        text = "排序方式",
-                        style = MaterialTheme.typography.titleSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    FlowRow(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        orderLabels.forEach { (order, label) ->
-                            FilterChip(
-                                selected = currentOrder == order,
-                                onClick = { currentOrder = order },
-                                modifier = Modifier.touchClickable(onClick = { currentOrder = order }),
-                                colors =
-                                    FilterChipDefaults.colors(
-                                        selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
-                                    ),
-                            ) {
-                                Text(
-                                    text = label,
-                                    color =
-                                        if (currentOrder == order) {
-                                            MaterialTheme.colorScheme.onPrimaryContainer
-                                        } else {
-                                            MaterialTheme.colorScheme.onSurface
-                                        },
-                                )
-                            }
-                        }
-                    }
-                }
+                FilterChipGroup(
+                    title = "排序方式",
+                    options = orderLabels,
+                    selected = currentOrder,
+                    onSelect = { currentOrder = it },
+                )
 
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(
-                        text = "时长",
-                        style = MaterialTheme.typography.titleSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    FlowRow(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        durationLabels.forEach { (duration, label) ->
-                            FilterChip(
-                                selected = currentDuration == duration,
-                                onClick = { currentDuration = duration },
-                                modifier = Modifier.touchClickable(onClick = { currentDuration = duration }),
-                                colors =
-                                    FilterChipDefaults.colors(
-                                        selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
-                                    ),
-                            ) {
-                                Text(
-                                    text = label,
-                                    color =
-                                        if (currentDuration == duration) {
-                                            MaterialTheme.colorScheme.onPrimaryContainer
-                                        } else {
-                                            MaterialTheme.colorScheme.onSurface
-                                        },
-                                )
-                            }
-                        }
-                    }
-                }
+                FilterChipGroup(
+                    title = "时长",
+                    options = durationLabels,
+                    selected = currentDuration,
+                    onSelect = { currentDuration = it },
+                )
 
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -172,6 +117,55 @@ fun SearchResultFilter(
                     ) {
                         Text("确定")
                     }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * 筛选弹窗里的一组选项：标题 + 可换行的 Chip 列表。
+ *
+ * @param title 组标题
+ * @param options 选项及其显示文字，按出现顺序排列
+ * @param selected 当前选中的选项
+ * @param onSelect 点击某个选项时的回调
+ */
+@OptIn(ExperimentalLayoutApi::class, ExperimentalTvMaterial3Api::class)
+@Composable
+private fun <T> FilterChipGroup(
+    title: String,
+    options: Map<T, String>,
+    selected: T,
+    onSelect: (T) -> Unit,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(
+            text = title,
+            style = MaterialTheme.typography.titleSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        FlowRow(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            options.forEach { (option, label) ->
+                FilterChip(
+                    selected = selected == option,
+                    onClick = { onSelect(option) },
+                    modifier = Modifier.touchClickable(onClick = { onSelect(option) }),
+                    colors =
+                        FilterChipDefaults.colors(
+                            selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                            selectedContentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                            // Chip 聚焦时容器反色成 inverseSurface，但已选项的文字色默认仍取选中态的浅色，
+                            // 会变成白底白字，这里显式改成与反色容器配套的内容色
+                            focusedSelectedContentColor = MaterialTheme.colorScheme.inverseOnSurface,
+                        ),
+                ) {
+                    // 不硬编码文字颜色，由 Chip 按焦点/选中状态下发
+                    Text(text = label)
                 }
             }
         }
