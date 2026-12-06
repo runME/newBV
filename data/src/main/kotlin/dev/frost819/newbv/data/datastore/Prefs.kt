@@ -8,13 +8,12 @@ import androidx.datastore.preferences.core.edit
 import dev.frost819.newbv.biliapi.entity.IpFamilyPreference
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
@@ -30,7 +29,8 @@ import kotlin.reflect.KProperty
  * 提供三级读写机制，兼顾性能与持久化：
  * 1. 内存缓存：[flow]（[MutableStateFlow]），读操作直接命中内存，同步无锁。
  * 2. 写：立即更新内存（UI 瞬间响应），再异步写 DataStore（不阻塞 UI）。
- * 3. 初始化：[Prefs.init] 阻塞读取 DataStore 首帧数据填充内存，之后长连接 collect 同步。
+ * 3. 初始化：[Prefs.init] 阻塞读取 DataStore 首帧数据填充内存，之后不再监听磁盘
+ *    （所有写入都经过 [PrefDelegate.setValue]，内存永远比磁盘先更新；见 AGENTS.md 11.7.1）。
  *
  * 支持两种委托工厂：
  * - 基本类型（String/Int/Boolean/Float/Long）：直接存储。
@@ -99,7 +99,7 @@ class PrefDelegate<T, P>(
  * 设计要点：
  * - [dataStore] 由 Hilt 注入（见 di 模块的 DataStoreModule）。
  * - 读操作同步无锁（命中内存），写操作异步持久化。
- * - [init] 阻塞读取首帧 DataStore 数据，再启动 collect 保持内存与磁盘同步。
+ * - [init] 阻塞读取首帧 DataStore 数据填充内存；之后不再监听磁盘，所有写入都先更新内存。
  * - [init] 自动检查并生成 buvid / buvid3（若缺失）。
  *
  * 已删除（相对原版 BV）的偏好项：
@@ -436,23 +436,23 @@ object Prefs {
 
     // ===== Flow 属性（用于 Compose collectAsState 实时观察） =====
 
-    /** 主题模式 Flow（实时响应设置变更）。 */
-    val themeModeFlow: StateFlow<ThemeMode>
-        get() =
-            (delegateMap[PrefKeys.themeMode] as? PrefDelegate<ThemeMode, Int>)
-                ?.flow
-                ?.map { ThemeMode.fromOrdinal(it as? Int ?: 0) }
-                ?.stateIn(scope, SharingStarted.Eagerly, ThemeMode.FollowSystem)
-                ?: MutableStateFlow(ThemeMode.FollowSystem)
+    /**
+     * 主题模式 Flow（实时响应设置变更）。
+     *
+     * 直接映射自 [themeMode] 的内存缓存，读取即是当前值，也不需要为每次访问新建收集链。
+     */
+    val themeModeFlow: StateFlow<ThemeMode> =
+        MappedStateFlow(delegateMap.getValue(PrefKeys.themeMode).flow) { raw ->
+            ThemeMode.fromOrdinal(raw as? Int ?: 0)
+        }
 
-    /** Density Flow（实时响应设置变更）。 */
-    val densityFlow: StateFlow<Float>
-        get() =
-            (delegateMap[PrefKeys.density] as? PrefDelegate<Float, Float>)
-                ?.flow
-                ?.map { it as? Float ?: 2f }
-                ?.stateIn(scope, SharingStarted.Eagerly, 2f)
-                ?: MutableStateFlow(2f)
+    /**
+     * Density Flow（实时响应设置变更）。
+     *
+     * 直接映射自 [density] 的内存缓存，读取即是当前值，也不需要为每次访问新建收集链。
+     */
+    val densityFlow: StateFlow<Float> =
+        MappedStateFlow(delegateMap.getValue(PrefKeys.density).flow) { raw -> raw as? Float ?: 2f }
 
     // ===== 初始化 =====
 
@@ -511,6 +511,19 @@ object Prefs {
         check(initialized) { "Prefs 未初始化，无法 clear" }
         dataStore.edit { it.clear() }
         delegateMap.forEach { (_, delegate) -> delegate.resetToDefault() }
+    }
+
+    /**
+     * 等待所有还没写完的持久化写入结束。
+     *
+     * 仅供测试清理使用：删除测试用的 DataStore 文件前先调用，避免写入途中文件被删，
+     * 后台写入失败后以未捕获异常的形式报到后面的测试里。
+     */
+    internal suspend fun awaitPendingWrites() {
+        scope.coroutineContext[Job]
+            ?.children
+            ?.toList()
+            ?.joinAll()
     }
 
     /** 获取指定偏好键对应的 [MutableStateFlow]（用于 Compose 观察偏好变化）。 */

@@ -6,12 +6,15 @@ import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
+import app.cash.turbine.test
 import com.google.common.truth.Truth.assertThat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.runTest
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
@@ -48,6 +51,8 @@ class PrefDelegateTest {
 
     @AfterEach
     fun tearDown() {
+        // 先等后台写入结束，再删 DataStore 文件，否则写入失败会以未捕获异常报到后面的测试里
+        runBlocking { Prefs.awaitPendingWrites() }
         Prefs.resetForTesting()
         tempDir.deleteRecursively()
     }
@@ -135,15 +140,41 @@ class PrefDelegateTest {
     }
 
     @Test
-    fun `themeModeFlow reflects changes`() =
+    fun `themeModeFlow reflects changes synchronously`() {
+        val flow = Prefs.themeModeFlow
+        assertThat(flow.value).isEqualTo(ThemeMode.FollowSystem)
+
+        Prefs.themeMode = ThemeMode.Dark
+
+        // 不经过协程，写入后立刻能读到新值
+        assertThat(flow.value).isEqualTo(ThemeMode.Dark)
+        assertThat(Prefs.themeModeFlow).isSameInstanceAs(flow)
+    }
+
+    @Test
+    fun `themeModeFlow reflects the value loaded from disk at init`() =
         runBlocking {
-            val flow = Prefs.themeModeFlow
-            assertThat(flow.value).isEqualTo(ThemeMode.FollowSystem)
+            Prefs.themeMode = ThemeMode.Light
+            // 等持久化落盘后重新初始化，模拟冷启动
+            Prefs.dataStore.data.first { it[PrefKeys.themeMode] == ThemeMode.Light.ordinal }
+            Prefs.resetForTesting()
+            Prefs.init(dataStore)
 
-            Prefs.themeMode = ThemeMode.Dark
-            delay(200)
+            assertThat(Prefs.themeModeFlow.value).isEqualTo(ThemeMode.Light)
+        }
 
-            assertThat(flow.value).isEqualTo(ThemeMode.Dark)
+    @Test
+    fun `themeModeFlow emits the current value first and then every change`() =
+        runTest {
+            Prefs.themeModeFlow.test {
+                assertThat(awaitItem()).isEqualTo(ThemeMode.FollowSystem)
+
+                Prefs.themeMode = ThemeMode.Dark
+                assertThat(awaitItem()).isEqualTo(ThemeMode.Dark)
+
+                Prefs.themeMode = ThemeMode.Light
+                assertThat(awaitItem()).isEqualTo(ThemeMode.Light)
+            }
         }
 
     @Test
@@ -153,16 +184,15 @@ class PrefDelegateTest {
     }
 
     @Test
-    fun `densityFlow reflects changes`() =
-        runBlocking {
-            val flow = Prefs.densityFlow
-            assertThat(flow.value).isEqualTo(2f)
+    fun `densityFlow reflects changes synchronously`() {
+        val flow = Prefs.densityFlow
+        assertThat(flow.value).isEqualTo(2f)
 
-            Prefs.density = 3.5f
-            delay(200)
+        Prefs.density = 3.5f
 
-            assertThat(flow.value).isEqualTo(3.5f)
-        }
+        assertThat(flow.value).isEqualTo(3.5f)
+        assertThat(Prefs.densityFlow).isSameInstanceAs(flow)
+    }
 
     // ===== Prefs 错误处理 =====
 
