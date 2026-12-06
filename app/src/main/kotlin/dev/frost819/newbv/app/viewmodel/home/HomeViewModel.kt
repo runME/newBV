@@ -11,6 +11,7 @@ import dev.frost819.newbv.biliapi.entity.user.DynamicVideo
 import dev.frost819.newbv.biliapi.repositories.RecommendVideoRepository
 import dev.frost819.newbv.biliapi.repositories.UserRepository
 import dev.frost819.newbv.core.log.Loggers
+import dev.frost819.newbv.core.util.onFailureExceptCancellation
 import dev.frost819.newbv.data.datastore.Prefs
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
@@ -206,10 +207,7 @@ class HomeViewModel
                             )
                         }
                     }
-                }.onFailure { error ->
-                    if (error is CancellationException && error !is TimeoutCancellationException) {
-                        throw error
-                    }
+                }.onFailureExceptCancellation { error ->
                     logger.error(error) { "Failed to load popular videos" }
                     _uiState.update { it.copy(popularError = true) }
                 }
@@ -263,10 +261,7 @@ class HomeViewModel
                             )
                         }
                     }
-                }.onFailure { error ->
-                    if (error is CancellationException && error !is TimeoutCancellationException) {
-                        throw error
-                    }
+                }.onFailureExceptCancellation { error ->
                     logger.error(error) { "Failed to load dynamic videos" }
                     _uiState.update { it.copy(dynamicError = true) }
                 }

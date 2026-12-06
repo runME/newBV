@@ -9,8 +9,7 @@ import dev.frost819.newbv.biliapi.entity.pgc.PgcItem
 import dev.frost819.newbv.biliapi.entity.pgc.PgcType
 import dev.frost819.newbv.biliapi.repositories.PgcRepository
 import dev.frost819.newbv.core.log.Loggers
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.TimeoutCancellationException
+import dev.frost819.newbv.core.util.onFailureExceptCancellation
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -101,10 +100,7 @@ class PgcViewModel
                             it.copy(carouselItems = carouselData.items)
                         }
                     }
-                }.onFailure { error ->
-                    if (error is CancellationException && error !is TimeoutCancellationException) {
-                        throw error
-                    }
+                }.onFailureExceptCancellation { error ->
                     logger.error(error) { "Failed to load PGC carousel: $currentType" }
                 }
 
@@ -139,10 +135,7 @@ class PgcViewModel
                             )
                         }
                     }
-                }.onFailure { error ->
-                    if (error is CancellationException && error !is TimeoutCancellationException) {
-                        throw error
-                    }
+                }.onFailureExceptCancellation { error ->
                     logger.error(error) { "Failed to load PGC feed: $currentType" }
                     _uiState.update { it.copy(error = true) }
                 }

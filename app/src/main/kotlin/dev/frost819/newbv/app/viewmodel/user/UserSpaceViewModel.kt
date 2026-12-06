@@ -8,9 +8,8 @@ import dev.frost819.newbv.biliapi.entity.user.SpaceVideoOrder
 import dev.frost819.newbv.biliapi.entity.user.SpaceVideoPage
 import dev.frost819.newbv.biliapi.repositories.UserRepository
 import dev.frost819.newbv.core.log.Loggers
+import dev.frost819.newbv.core.util.onFailureExceptCancellation
 import dev.frost819.newbv.data.datastore.Prefs
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -149,10 +148,7 @@ class UserSpaceViewModel
                             ),
                         )
                     }
-                }.onFailure { error ->
-                    if (error is CancellationException && error !is TimeoutCancellationException) {
-                        throw error
-                    }
+                }.onFailureExceptCancellation { error ->
                     logger.error(error) { "Failed to toggle follow" }
                     _uiState.update { it.copy(followLoading = false) }
                     _uiEffect.emit(
@@ -179,10 +175,7 @@ class UserSpaceViewModel
                 if (!_uiState.value.followLoading) {
                     _uiState.update { it.copy(isFollowing = following ?: false) }
                 }
-            }.onFailure { error ->
-                if (error is CancellationException && error !is TimeoutCancellationException) {
-                    throw error
-                }
+            }.onFailureExceptCancellation { error ->
                 logger.error(error) { "Failed to fetch following status" }
             }
         }
@@ -223,10 +216,7 @@ class UserSpaceViewModel
                         )
                     }
                     videoPage = data.page
-                }.onFailure { error ->
-                    if (error is CancellationException && error !is TimeoutCancellationException) {
-                        throw error
-                    }
+                }.onFailureExceptCancellation { error ->
                     logger.error(error) { "Failed to load space videos" }
                     _uiState.update { it.copy(loading = false, error = true) }
                 }

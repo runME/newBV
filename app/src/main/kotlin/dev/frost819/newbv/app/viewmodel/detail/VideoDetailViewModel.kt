@@ -16,9 +16,8 @@ import dev.frost819.newbv.biliapi.repositories.OneClickTripleActionRepository
 import dev.frost819.newbv.biliapi.repositories.UserRepository
 import dev.frost819.newbv.biliapi.repositories.VideoDetailRepository
 import dev.frost819.newbv.core.log.Loggers
+import dev.frost819.newbv.core.util.onFailureExceptCancellation
 import dev.frost819.newbv.data.datastore.Prefs
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -211,10 +210,7 @@ class VideoDetailViewModel
                             fetchFollowingStatus(detail.author.mid)
                         }
                     }
-                }.onFailure { error ->
-                    if (error is CancellationException && error !is TimeoutCancellationException) {
-                        throw error
-                    }
+                }.onFailureExceptCancellation { error ->
                     logger.error(error) { "Failed to load video detail: $aid" }
                     _uiState.update {
                         it.copy(
@@ -246,7 +242,7 @@ class VideoDetailViewModel
                         videoFavoriteFolderIds = folderIds,
                     )
                 }
-            }.onFailure { error ->
+            }.onFailureExceptCancellation { error ->
                 logger.error(error) { "Failed to fetch favorite folders" }
             }
         }
@@ -259,7 +255,7 @@ class VideoDetailViewModel
                 userRepository.checkIsFollowing(mid = upMid)
             }.onSuccess { isFollowing ->
                 _uiState.update { it.copy(isFollowing = isFollowing ?: false) }
-            }.onFailure { error ->
+            }.onFailureExceptCancellation { error ->
                 logger.error(error) { "Failed to fetch following status" }
             }
         }
@@ -280,7 +276,7 @@ class VideoDetailViewModel
                     }
                 }.onSuccess {
                     _uiState.update { it.copy(isFollowing = !isFollowing) }
-                }.onFailure { error ->
+                }.onFailureExceptCancellation { error ->
                     logger.error(error) { "Failed to toggle follow" }
                     _uiEffect.emit(
                         VideoDetailUiEffect.ShowToast(
@@ -309,7 +305,7 @@ class VideoDetailViewModel
                 }.onSuccess {
                     _uiState.update { it.copy(isLiked = like) }
                     videoInfoRepository.updateVideoActionState(aid = currentDetail.aid, liked = like)
-                }.onFailure { error ->
+                }.onFailureExceptCancellation { error ->
                     logger.error(error) { "Failed to toggle like" }
                     _uiEffect.emit(
                         VideoDetailUiEffect.ShowToast("点赞失败: ${error.message ?: "未知错误"}"),
@@ -338,7 +334,7 @@ class VideoDetailViewModel
                 }.onSuccess {
                     _uiState.update { it.copy(isCoined = true) }
                     videoInfoRepository.updateVideoActionState(aid = currentDetail.aid, coined = true)
-                }.onFailure { error ->
+                }.onFailureExceptCancellation { error ->
                     logger.error(error) { "Failed to send coin" }
                     _uiEffect.emit(
                         VideoDetailUiEffect.ShowToast("投币失败: ${error.message ?: "未知错误"}"),
@@ -370,7 +366,7 @@ class VideoDetailViewModel
                             videoFavoriteFolderIds = folderIds.toSet(),
                         )
                     }
-                }.onFailure { error ->
+                }.onFailureExceptCancellation { error ->
                     logger.error(error) { "Failed to update favorite" }
                     _uiEffect.emit(
                         VideoDetailUiEffect.ShowToast("收藏失败: ${error.message ?: "未知错误"}"),
@@ -448,7 +444,7 @@ class VideoDetailViewModel
                         )
                         _uiEffect.emit(VideoDetailUiEffect.ShowToast("一键三连"))
                     }
-                }.onFailure { error ->
+                }.onFailureExceptCancellation { error ->
                     logger.error(error) { "Failed to one-click triple action" }
                     _uiEffect.emit(
                         VideoDetailUiEffect.ShowToast("一键三连失败: ${error.message ?: "未知错误"}"),

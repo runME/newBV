@@ -7,11 +7,10 @@ import dev.frost819.newbv.app.ui.state.search.SearchInputUiState
 import dev.frost819.newbv.biliapi.entity.ApiType
 import dev.frost819.newbv.biliapi.repositories.SearchRepository
 import dev.frost819.newbv.core.log.Loggers
+import dev.frost819.newbv.core.util.onFailureExceptCancellation
 import dev.frost819.newbv.data.datastore.Prefs
 import dev.frost819.newbv.data.repository.SearchHistoryRepository
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
@@ -123,10 +122,7 @@ class SearchInputViewModel
                         it.copy(hotwords = hotwords, isLoadingHotwords = false, hotwordsError = false)
                     }
                     logger.info { "Loaded hotwords: ${hotwords.size}" }
-                }.onFailure { e ->
-                    if (e is CancellationException && e !is TimeoutCancellationException) {
-                        throw e
-                    }
+                }.onFailureExceptCancellation { e ->
                     logger.warn { "Failed to load hotwords: $e" }
                     _uiState.update { it.copy(isLoadingHotwords = false, hotwordsError = true) }
                 }
@@ -146,10 +142,7 @@ class SearchInputViewModel
                     }
                 }.onSuccess { suggests ->
                     _uiState.update { it.copy(suggests = suggests, isLoadingSuggests = false) }
-                }.onFailure { e ->
-                    if (e is CancellationException && e !is TimeoutCancellationException) {
-                        throw e
-                    }
+                }.onFailureExceptCancellation { e ->
                     logger.warn { "Failed to load suggests: $e" }
                     _uiState.update { it.copy(suggests = emptyList(), isLoadingSuggests = false) }
                 }
@@ -162,7 +155,7 @@ class SearchInputViewModel
                     searchHistoryRepository.getHistories(20)
                 }.onSuccess { histories ->
                     _uiState.update { it.copy(histories = histories) }
-                }.onFailure { e ->
+                }.onFailureExceptCancellation { e ->
                     logger.warn { "Failed to load histories: $e" }
                 }
             }

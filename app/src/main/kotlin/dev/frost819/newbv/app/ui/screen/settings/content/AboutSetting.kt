@@ -24,6 +24,7 @@ import dev.frost819.newbv.app.ui.component.settings.UpdateDialog
 import dev.frost819.newbv.app.ui.screen.settings.SettingsMenuNavItem
 import dev.frost819.newbv.core.focus.touchClickable
 import dev.frost819.newbv.core.log.Loggers
+import dev.frost819.newbv.core.util.onFailureExceptCancellation
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 
@@ -44,7 +45,7 @@ fun AboutSetting(modifier: Modifier = Modifier) {
             runCatching {
                 latestVersionName = GithubApi.getLatestBuild().versionLabel
                 logger.info { "Find latest version $latestVersionName" }
-            }.onFailure {
+            }.onFailureExceptCancellation {
                 logger.error(it) { "Failed to get latest version" }
                 latestVersionName = "Error"
             }

@@ -18,10 +18,9 @@ import dev.frost819.newbv.biliapi.repositories.HistoryRepository
 import dev.frost819.newbv.biliapi.repositories.SeasonRepository
 import dev.frost819.newbv.biliapi.repositories.ToViewRepository
 import dev.frost819.newbv.core.log.Loggers
+import dev.frost819.newbv.core.util.onFailureExceptCancellation
 import dev.frost819.newbv.data.datastore.Prefs
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -165,10 +164,7 @@ class PersonalViewModel
                         toViewItems.clear()
                         toViewItems.addAll(data.data)
                     }
-                }.onFailure { error ->
-                    if (error is CancellationException && error !is TimeoutCancellationException) {
-                        throw error
-                    }
+                }.onFailureExceptCancellation { error ->
                     logger.error(error) { "Failed to load toview" }
                     _uiState.update { it.copy(toViewError = true) }
                 }
@@ -195,10 +191,7 @@ class PersonalViewModel
                     )
                     toViewItems.removeAll { it.oid == aid }
                     _effect.emit(PersonalUiEffect.ShowToast("已移除稍后再看"))
-                }.onFailure { error ->
-                    if (error is CancellationException && error !is TimeoutCancellationException) {
-                        throw error
-                    }
+                }.onFailureExceptCancellation { error ->
                     logger.error(error) { "Failed to delete toview $aid" }
                     _effect.emit(PersonalUiEffect.ShowToast("移除失败: ${error.message ?: "未知错误"}"))
                 }
@@ -246,10 +239,7 @@ class PersonalViewModel
                             )
                         }
                     }
-                }.onFailure { error ->
-                    if (error is CancellationException && error !is TimeoutCancellationException) {
-                        throw error
-                    }
+                }.onFailureExceptCancellation { error ->
                     logger.error(error) { "Failed to load history" }
                     _uiState.update { it.copy(historyError = true) }
                 }
@@ -296,10 +286,7 @@ class PersonalViewModel
                                     preferApiType = prefApiType(),
                                 )
                             }
-                        }.onFailure { error ->
-                            if (error is CancellationException && error !is TimeoutCancellationException) {
-                                throw error
-                            }
+                        }.onFailureExceptCancellation { error ->
                             logger.warn(error) { "Failed to sync history" }
                         }.getOrNull() ?: return@launch
 
@@ -357,10 +344,7 @@ class PersonalViewModel
                                     preferApiType = prefApiType(),
                                 )
                             }
-                        }.onFailure { error ->
-                            if (error is CancellationException && error !is TimeoutCancellationException) {
-                                throw error
-                            }
+                        }.onFailureExceptCancellation { error ->
                             logger.error(error) { "Failed to load favorite folders" }
                             _uiState.update { it.copy(favoriteError = true) }
                         }.getOrNull()
@@ -440,10 +424,7 @@ class PersonalViewModel
                                 )
                             }
                         }
-                    }.onFailure { error ->
-                        if (error is CancellationException && error !is TimeoutCancellationException) {
-                            throw error
-                        }
+                    }.onFailureExceptCancellation { error ->
                         logger.error(error) { "Failed to load favorite items for folder $folderId" }
                         _uiState.update { it.copy(favoriteError = true) }
                     }
@@ -507,10 +488,7 @@ class PersonalViewModel
                             )
                         }
                     }
-                }.onFailure { error ->
-                    if (error is CancellationException && error !is TimeoutCancellationException) {
-                        throw error
-                    }
+                }.onFailureExceptCancellation { error ->
                     logger.error(error) { "Failed to load following seasons" }
                     _uiState.update { it.copy(followingError = true) }
                 }

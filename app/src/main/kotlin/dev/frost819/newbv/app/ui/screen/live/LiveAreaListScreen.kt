@@ -39,8 +39,7 @@ import dev.frost819.newbv.app.ui.navigation.LivePlayerRoute
 import dev.frost819.newbv.biliapi.http.entity.live.LiveRoomItem
 import dev.frost819.newbv.biliapi.repositories.LiveRepository
 import dev.frost819.newbv.core.log.Loggers
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.TimeoutCancellationException
+import dev.frost819.newbv.core.util.onFailureExceptCancellation
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -110,10 +109,7 @@ class LiveAreaListViewModel
                         )
                     }
                     currentPage = page + 1
-                }.onFailure { error ->
-                    if (error is CancellationException && error !is TimeoutCancellationException) {
-                        throw error
-                    }
+                }.onFailureExceptCancellation { error ->
                     logger.warn(error) { "Failed to load area live list" }
                     _uiState.update { it.copy(isLoading = false, isError = true) }
                 }

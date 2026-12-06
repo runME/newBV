@@ -9,8 +9,7 @@ import dev.frost819.newbv.biliapi.http.entity.live.FollowLiveRoom
 import dev.frost819.newbv.biliapi.http.entity.live.LiveAreaParent
 import dev.frost819.newbv.biliapi.http.entity.live.LiveRoomItem
 import dev.frost819.newbv.biliapi.repositories.LiveRepository
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.TimeoutCancellationException
+import dev.frost819.newbv.core.util.onFailureExceptCancellation
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -70,10 +69,7 @@ class LiveHomeViewModel
                             followError = false,
                         )
                     }
-                }.onFailure { error ->
-                    if (error is CancellationException && error !is TimeoutCancellationException) {
-                        throw error
-                    }
+                }.onFailureExceptCancellation { error ->
                     _uiState.update {
                         it.copy(
                             followLoading = false,
@@ -105,10 +101,7 @@ class LiveHomeViewModel
                             areaError = false,
                         )
                     }
-                }.onFailure { error ->
-                    if (error is CancellationException && error !is TimeoutCancellationException) {
-                        throw error
-                    }
+                }.onFailureExceptCancellation { error ->
                     _uiState.update {
                         it.copy(
                             areaLoading = false,
@@ -147,10 +140,7 @@ class LiveHomeViewModel
                             recommendError = false,
                         )
                     }
-                }.onFailure { error ->
-                    if (error is CancellationException && error !is TimeoutCancellationException) {
-                        throw error
-                    }
+                }.onFailureExceptCancellation { error ->
                     _uiState.update {
                         it.copy(
                             recommendLoading = false,
@@ -202,10 +192,7 @@ class LiveHomeViewModel
                             recommendError = false,
                         )
                     }
-                }.onFailure { error ->
-                    if (error is CancellationException && error !is TimeoutCancellationException) {
-                        throw error
-                    }
+                }.onFailureExceptCancellation { error ->
                     _uiState.update {
                         it.copy(
                             recommendLoading = false,

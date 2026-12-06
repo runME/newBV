@@ -12,9 +12,8 @@ import dev.frost819.newbv.biliapi.entity.video.season.SeasonDetail
 import dev.frost819.newbv.biliapi.repositories.UserRepository
 import dev.frost819.newbv.biliapi.repositories.VideoDetailRepository
 import dev.frost819.newbv.core.log.Loggers
+import dev.frost819.newbv.core.util.onFailureExceptCancellation
 import dev.frost819.newbv.data.datastore.Prefs
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -149,10 +148,7 @@ class SeasonDetailViewModel
                             )
                         }
                     }
-                }.onFailure { error ->
-                    if (error is CancellationException && error !is TimeoutCancellationException) {
-                        throw error
-                    }
+                }.onFailureExceptCancellation { error ->
                     logger.error(error) { "Failed to load season detail: seasonId=$seasonId, epid=$epid" }
                     _uiState.update {
                         it.copy(
@@ -191,7 +187,7 @@ class SeasonDetailViewModel
                     if (toast.isNotEmpty()) {
                         _uiEffect.emit(SeasonDetailUiEffect.ShowToast(toast))
                     }
-                }.onFailure { error ->
+                }.onFailureExceptCancellation { error ->
                     logger.error(error) { "Failed to toggle season follow" }
                     _uiEffect.emit(
                         SeasonDetailUiEffect.ShowToast(
@@ -266,10 +262,7 @@ class SeasonDetailViewModel
                             )
                         }
                     }
-                }.onFailure { error ->
-                    if (error is CancellationException && error !is TimeoutCancellationException) {
-                        throw error
-                    }
+                }.onFailureExceptCancellation { error ->
                     logger.error(error) { "Failed to switch season: $targetSeasonId" }
                     _uiState.update {
                         it.copy(

@@ -14,6 +14,7 @@ import io.mockk.coVerify
 import io.mockk.just
 import io.mockk.mockk
 import io.mockk.slot
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
@@ -92,6 +93,25 @@ class LoginViewModelTest {
 
             assertThat(viewModel.uiState.value.state).isEqualTo(QrLoginState.Error)
             assertThat(viewModel.uiState.value.errorMessage).contains("Network error")
+        }
+
+    @Test
+    fun `cancellation during a status request is not treated as a login failure`() =
+        runTest(testDispatcher) {
+            coEvery { loginRepository.requestAppQrLogin() } returns fakeQrData
+            // 轮询协程在查询途中被取消时，挂起调用以 CancellationException 结束
+            coEvery { loginRepository.checkAppQrLoginState(any()) } throws
+                CancellationException("polling cancelled")
+
+            viewModel.requestAppQrCode()
+            // 执行第一轮状态查询（advanceTimeBy 不含边界时刻，需要再 runCurrent）
+            advanceTimeBy(1000)
+            testScheduler.runCurrent()
+            coVerify(exactly = 1) { loginRepository.checkAppQrLoginState("abc") }
+
+            // 取消不是「检查登录状态失败」，界面不能被置成错误
+            assertThat(viewModel.uiState.value.state).isEqualTo(QrLoginState.WaitingForScan)
+            assertThat(viewModel.uiState.value.errorMessage).isEmpty()
         }
 
     @Test

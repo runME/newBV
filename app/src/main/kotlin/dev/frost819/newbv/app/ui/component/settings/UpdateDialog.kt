@@ -41,10 +41,9 @@ import dev.frost819.newbv.app.ui.component.dialog.InitialFocusRequest
 import dev.frost819.newbv.app.util.CacheManager
 import dev.frost819.newbv.core.focus.touchClickable
 import dev.frost819.newbv.core.log.Loggers
-import kotlinx.coroutines.CancellationException
+import dev.frost819.newbv.core.util.onFailureExceptCancellation
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.launch
 import java.io.File
 
@@ -107,11 +106,7 @@ fun UpdateDialog(
                     return@launch
                 }
                 release
-            }.onFailure { error ->
-                // 关闭弹窗会取消协程，这不是检查失败
-                if (error is CancellationException && error !is TimeoutCancellationException) {
-                    throw error
-                }
+            }.onFailureExceptCancellation { error ->
                 logger.error(error) { "Failed to get latest version" }
                 updateStatus = UpdateStatus.CheckError
             }.onSuccess { release ->
@@ -200,11 +195,7 @@ fun UpdateDialog(
                     // 缓存写入后检查阈值，保留刚下载的 APK 待安装
                     CacheManager(context).checkCache(preserve = tempFile)
                     if (show) installUpdate(tempFile)
-                }.onFailure { error ->
-                    // 关闭弹窗会取消下载，这不是下载失败
-                    if (error is CancellationException && error !is TimeoutCancellationException) {
-                        throw error
-                    }
+                }.onFailureExceptCancellation { error ->
                     logger.error(error) { "Failed to download update" }
                     updateStatus = UpdateStatus.DownloadError
                 }

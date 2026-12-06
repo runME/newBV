@@ -10,6 +10,7 @@ import dev.frost819.newbv.biliapi.entity.video.Subtitle
 import dev.frost819.newbv.biliapi.repositories.VideoPlayRepository
 import dev.frost819.newbv.bilisubtitle.SubtitleParser
 import dev.frost819.newbv.core.log.Loggers
+import dev.frost819.newbv.core.util.onFailureExceptCancellation
 import dev.frost819.newbv.data.datastore.Prefs
 import io.ktor.client.HttpClient
 import io.ktor.client.request.get
@@ -76,7 +77,7 @@ class SubtitleViewModel
                 }.onSuccess { list ->
                     _subtitleList.update { list }
                     logger.info { "Update subtitle size: ${list.size}" }
-                }.onFailure { e ->
+                }.onFailureExceptCancellation { e ->
                     logger.warn { "Update subtitle failed: $e" }
                 }
             }
@@ -113,7 +114,7 @@ class SubtitleViewModel
                     val data = SubtitleParser.fromBccString(responseText)
                     _subtitleId.update { id }
                     _subtitleData.update { data }
-                }.onFailure { e ->
+                }.onFailureExceptCancellation { e ->
                     logger.warn { "Load subtitle failed: $e" }
                 }
             }

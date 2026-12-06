@@ -7,9 +7,8 @@ import dev.frost819.newbv.biliapi.entity.ApiType
 import dev.frost819.newbv.biliapi.entity.comment.Comment
 import dev.frost819.newbv.biliapi.repositories.CommentRepository
 import dev.frost819.newbv.core.log.Loggers
-import kotlinx.coroutines.CancellationException
+import dev.frost819.newbv.core.util.isRegularCancellation
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -292,7 +291,7 @@ class CommentViewModel
                             )
                         }
                     } catch (error: Throwable) {
-                        rethrowCancellation(error)
+                        if (error.isRegularCancellation()) throw error
                         logger.error(error) { "Failed to load more comments: aid=$aid, sort=${sort.name}" }
                         if (isCommentListCurrent(sort, aid, generation)) {
                             updateCommentList(sort) { it.copy(loadingMore = false, loadMoreError = true) }
@@ -385,7 +384,7 @@ class CommentViewModel
                         )
                     }
                 } catch (error: Throwable) {
-                    rethrowCancellation(error)
+                    if (error.isRegularCancellation()) throw error
                     logger.error(error) { "Failed to toggle comment like: rpid=$rpid" }
                     _uiEffect.emit(CommentUiEffect.ShowToast("评论点赞失败: ${error.message ?: "未知错误"}"))
                 } finally {
@@ -430,7 +429,7 @@ class CommentViewModel
                             )
                         }
                     } catch (error: Throwable) {
-                        rethrowCancellation(error)
+                        if (error.isRegularCancellation()) throw error
                         logger.error(error) { "Failed to load comments: aid=$aid, sort=${sort.name}" }
                         if (isCommentListCurrent(sort, aid, generation)) {
                             updateCommentList(sort) { it.copy(initialLoading = false, initialError = true) }
@@ -492,7 +491,7 @@ class CommentViewModel
                             )
                         }
                     } catch (error: Throwable) {
-                        rethrowCancellation(error)
+                        if (error.isRegularCancellation()) throw error
                         logger.error(error) { "Failed to load replies: aid=$aid, rootRpid=$rootRpid, page=$page" }
                         if (isReplyListCurrent(key, sort, aid, generation)) {
                             updateReplyList(rootRpid, sort) {
@@ -574,10 +573,6 @@ class CommentViewModel
             replyJobs.values.forEach { it.cancel() }
             replyJobs.clear()
             replyGenerations.clear()
-        }
-
-        private fun rethrowCancellation(error: Throwable) {
-            if (error is CancellationException && error !is TimeoutCancellationException) throw error
         }
     }
 

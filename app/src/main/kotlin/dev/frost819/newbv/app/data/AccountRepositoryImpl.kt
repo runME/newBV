@@ -5,6 +5,8 @@ import dev.frost819.newbv.biliapi.http.BiliHttpApi
 import dev.frost819.newbv.biliapi.http.entity.user.MyInfoData
 import dev.frost819.newbv.biliapi.repositories.AuthRepository
 import dev.frost819.newbv.biliapi.repositories.ChannelRepository
+import dev.frost819.newbv.core.log.Loggers
+import dev.frost819.newbv.core.util.onFailureExceptCancellation
 import dev.frost819.newbv.data.datastore.Prefs
 import dev.frost819.newbv.data.db.dao.UserDao
 import dev.frost819.newbv.data.db.entity.UserEntity
@@ -39,6 +41,8 @@ class AccountRepositoryImpl
         private val channelRepository: ChannelRepository,
         private val danmakuFilterRepository: DanmakuFilterRepository,
     ) : AccountRepository {
+        private val logger = Loggers.get("AccountRepository")
+
         /** UI 状态：当前登录用户信息。 */
         private val _uiState = MutableStateFlow(AccountUiState())
         val uiState: StateFlow<AccountUiState> = _uiState.asStateFlow()
@@ -222,6 +226,8 @@ class AccountRepositoryImpl
                         nextExp = response.levelExp.nextExp,
                     )
                 }
+            }.onFailureExceptCancellation { e ->
+                logger.warn(e) { "Failed to refresh user info" }
             }
         }
 

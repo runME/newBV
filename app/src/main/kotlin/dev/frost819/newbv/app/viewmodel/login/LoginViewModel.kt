@@ -8,6 +8,7 @@ import dev.frost819.newbv.biliapi.entity.login.QrLoginState
 import dev.frost819.newbv.biliapi.entity.login.WebCookies
 import dev.frost819.newbv.biliapi.repositories.LoginRepository
 import dev.frost819.newbv.core.log.Loggers
+import dev.frost819.newbv.core.util.onFailureExceptCancellation
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -77,7 +78,7 @@ class LoginViewModel
                         )
                     }
                     startPolling(qrData.key, isAppQr = true)
-                }.onFailure { error ->
+                }.onFailureExceptCancellation { error ->
                     logger.error(error) { "Failed to request app QR code" }
                     _uiState.update {
                         it.copy(
@@ -107,7 +108,7 @@ class LoginViewModel
                         )
                     }
                     startPolling(qrData.key, isAppQr = false)
-                }.onFailure { error ->
+                }.onFailureExceptCancellation { error ->
                     logger.error(error) { "Failed to request web QR code" }
                     _uiState.update {
                         it.copy(
@@ -174,7 +175,7 @@ class LoginViewModel
                                     logger.warn { "Unknown QR login state: ${result.state}" }
                                 }
                             }
-                        }.onFailure { error ->
+                        }.onFailureExceptCancellation { error ->
                             logger.error(error) { "Failed to check QR login state" }
                             _uiState.update {
                                 it.copy(

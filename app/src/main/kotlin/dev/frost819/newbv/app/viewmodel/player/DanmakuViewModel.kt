@@ -20,6 +20,7 @@ import dev.frost819.newbv.biliapi.entity.danmaku.DanmakuMeta
 import dev.frost819.newbv.biliapi.http.entity.danmaku.DanmakuData
 import dev.frost819.newbv.biliapi.repositories.VideoPlayRepository
 import dev.frost819.newbv.core.log.Loggers
+import dev.frost819.newbv.core.util.onFailureExceptCancellation
 import dev.frost819.newbv.danmaku.config.DanmakuState
 import dev.frost819.newbv.data.datastore.Prefs
 import kotlinx.coroutines.CancellationException
@@ -257,11 +258,9 @@ class DanmakuViewModel
                         withTimeout(SEGMENT_FETCH_TIMEOUT_MS) {
                             videoPlayRepository.getDanmakuMeta(aid = aid, cid = cid)
                         }
-                    }.getOrElse { e ->
-                        if (e is CancellationException && e !is TimeoutCancellationException) throw e
+                    }.onFailureExceptCancellation { e ->
                         logger.warn { "Load danmaku meta failed, fallback to default segment size: $e" }
-                        DanmakuMeta.DEFAULT
-                    }
+                    }.getOrDefault(DanmakuMeta.DEFAULT)
                 if (generation != loadGeneration) return@launch
 
                 if (meta.segmentSizeMs > 0) segmentSizeMs = meta.segmentSizeMs

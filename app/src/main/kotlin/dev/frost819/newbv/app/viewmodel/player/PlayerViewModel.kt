@@ -39,6 +39,7 @@ import dev.frost819.newbv.biliapi.repositories.LikeRepository
 import dev.frost819.newbv.biliapi.repositories.OneClickTripleActionRepository
 import dev.frost819.newbv.biliapi.repositories.VideoPlayRepository
 import dev.frost819.newbv.core.log.Loggers
+import dev.frost819.newbv.core.util.onFailureExceptCancellation
 import dev.frost819.newbv.data.datastore.Audio
 import dev.frost819.newbv.data.datastore.Prefs
 import dev.frost819.newbv.data.datastore.Resolution
@@ -55,7 +56,6 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -417,8 +417,7 @@ class PlayerViewModel
                 }
             }.onSuccess { text ->
                 if (text != null) _uiState.update { it.copy(onlineWatching = text) }
-            }.onFailure { error ->
-                if (error is CancellationException && error !is TimeoutCancellationException) throw error
+            }.onFailureExceptCancellation { error ->
                 logger.error(error) { "Failed to fetch online watching count" }
             }
         }
@@ -517,8 +516,7 @@ class PlayerViewModel
                     }
                 }.onSuccess {
                     videoInfoRepository.updateVideoActionState(aid = aid, liked = !current)
-                }.onFailure { error ->
-                    if (error is CancellationException && error !is TimeoutCancellationException) throw error
+                }.onFailureExceptCancellation { error ->
                     logger.error(error) { "Failed to toggle video like: aid=$aid" }
                     _uiEffect.emit(PlayerUiEffect.ShowToast("点赞失败: ${error.message ?: "未知错误"}"))
                 }
@@ -535,8 +533,7 @@ class PlayerViewModel
                     }
                 }.onSuccess {
                     videoInfoRepository.updateVideoActionState(aid = aid, coined = true)
-                }.onFailure { error ->
-                    if (error is CancellationException && error !is TimeoutCancellationException) throw error
+                }.onFailureExceptCancellation { error ->
                     logger.error(error) { "Failed to send video coin: aid=$aid" }
                     _uiEffect.emit(PlayerUiEffect.ShowToast("投币失败: ${error.message ?: "未知错误"}"))
                 }
@@ -579,8 +576,7 @@ class PlayerViewModel
                     }
                 }.onSuccess {
                     videoInfoRepository.updateVideoActionState(aid = aid, favorited = !current)
-                }.onFailure { error ->
-                    if (error is CancellationException && error !is TimeoutCancellationException) throw error
+                }.onFailureExceptCancellation { error ->
                     logger.error(error) { "Failed to toggle video favorite: aid=$aid" }
                     _uiEffect.emit(PlayerUiEffect.ShowToast("收藏失败: ${error.message ?: "未知错误"}"))
                 }
@@ -610,8 +606,7 @@ class PlayerViewModel
                         )
                     }
                     _uiEffect.emit(PlayerUiEffect.ShowToast("一键三连"))
-                }.onFailure { error ->
-                    if (error is CancellationException && error !is TimeoutCancellationException) throw error
+                }.onFailureExceptCancellation { error ->
                     logger.error(error) { "Failed to send one-click triple action: aid=$aid" }
                     _uiEffect.emit(PlayerUiEffect.ShowToast("一键三连失败: ${error.message ?: "未知错误"}"))
                 }
@@ -1343,7 +1338,7 @@ class PlayerViewModel
                         preferApiType = getApiType(),
                     )
                 _uiState.update { it.copy(videoShot = shot) }
-            }.onFailure { logger.warn { "Load video shot failed: $it" } }
+            }.onFailureExceptCancellation { logger.warn { "Load video shot failed: $it" } }
         }
 
         private suspend fun updateVideoPages() {
@@ -1382,6 +1377,8 @@ class PlayerViewModel
                             } else {
                                 uploadHistory(state, reportTime)
                             }
+                        } catch (e: CancellationException) {
+                            throw e
                         } catch (e: Exception) {
                             logger.warn { "Failed to upload history: $e" }
                         }
