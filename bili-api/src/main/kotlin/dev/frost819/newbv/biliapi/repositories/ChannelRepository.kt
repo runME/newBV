@@ -11,7 +11,12 @@ import io.grpc.ManagedChannel
  * 的 authorization metadata。
  */
 class ChannelRepository {
-    /** 当前账号的 App gRPC channel。 */
+    /**
+     * 当前账号的 App gRPC channel。
+     *
+     * 在主线程重建（登录、换号、退出登录），在请求线程读取，所以用 `@Volatile` 保证可见。
+     */
+    @Volatile
     var defaultChannel: ManagedChannel? = null
         private set
 

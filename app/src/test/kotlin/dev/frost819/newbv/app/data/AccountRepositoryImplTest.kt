@@ -279,6 +279,44 @@ class AccountRepositoryImplTest {
         }
 
     @Test
+    fun `logout clears the credentials the HTTP layer sends with Web requests`() =
+        runTest {
+            val authData =
+                AuthData(
+                    uid = 100L,
+                    uidCkMd5 = "ckmd5",
+                    sid = "sid-123",
+                    biliJct = "jct-token",
+                    sessData = "sess-data",
+                    tokenExpiredDate = System.currentTimeMillis() + 86400000,
+                    accessToken = "access-token",
+                    refreshToken = "refresh-token",
+                )
+            val user =
+                UserEntity(
+                    uid = 100L,
+                    username = "testuser",
+                    avatar = "http://example.com/avatar.png",
+                    auth = authData.toJson(),
+                )
+            coEvery { userDao.findUserByUid(100L) } returns user
+            repository.setCurrentUser(user)
+            // 先确认凭证确实到了 HTTP 层，否则下面的断言说明不了问题
+            assertThat(BiliHttpApi.sessData).isEqualTo("sess-data")
+            assertThat(BiliHttpApi.accessToken).isEqualTo("access-token")
+            BiliHttpApi.buvid3 = "device-buvid"
+
+            repository.logout()
+
+            assertThat(BiliHttpApi.sessData).isEmpty()
+            assertThat(BiliHttpApi.biliJct).isEmpty()
+            assertThat(BiliHttpApi.mid).isNull()
+            assertThat(BiliHttpApi.accessToken).isEmpty()
+            // 设备标识不属于账号，退出登录后保留
+            assertThat(BiliHttpApi.buvid3).isEqualTo("device-buvid")
+        }
+
+    @Test
     fun `logout deletes user from DB if exists`() =
         runTest {
             val user = UserEntity(uid = 100L, username = "test", avatar = "", auth = "{}")

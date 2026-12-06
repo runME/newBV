@@ -159,23 +159,26 @@ object BiliHttpApi {
     /** 单次 socket 读写超时（毫秒）。 */
     private const val SOCKET_TIMEOUT_MS = 20_000L
 
-    private var endPoint: String = "api.bilibili.com"
-    private var clientInstance: HttpClient? = null
+    private const val END_POINT = "api.bilibili.com"
+
+    /**
+     * HttpClient 只创建一次。
+     *
+     * 预热线程与首个请求可能同时走到这里，靠 lazy 的同步保证只建一个实例：
+     * 两个线程各建一个的话，输家的连接池和线程会一直留着，直到进程结束。
+     */
+    private val clientDelegate = lazy { createClient() }
     private val client: HttpClient
-        get() = clientInstance ?: createClient().also { clientInstance = it }
+        get() = clientDelegate.value
 
     /**
      * 在后台协程预创建 Ktor HttpClient，与 UI 初始化并行执行。
-     * 创建完成后赋值给 [clientInstance]，使首次网络请求时 [client] 直接可用，避免串行等待。
+     *
+     * 创建完成后 [client] 直接可用，首个网络请求不用再等 client 构建。
      */
     fun warmUpClient() {
-        if (clientInstance == null) {
-            CoroutineScope(Dispatchers.IO).launch {
-                if (clientInstance == null) {
-                    clientInstance = createClient()
-                }
-            }
-        }
+        if (clientDelegate.isInitialized()) return
+        CoroutineScope(Dispatchers.IO).launch { client }
     }
 
     private val json =
@@ -197,6 +200,11 @@ object BiliHttpApi {
     /** WBI key 更新的单飞锁：init 与首个请求并发时只发一次 nav 请求。 */
     private val wbiUpdateMutex = Mutex()
 
+    // 下面的字段在主线程（启动、登录、退出登录）写入，在 OkHttp 的请求线程里读取
+    // （签名与 Cookie 注入拦截器）。不加 @Volatile 时，请求线程可能一直读到旧账号的凭证。
+
+    /** 设备标识 buvid3。 */
+    @Volatile
     var buvid3: String = ""
 
     /**
@@ -205,13 +213,38 @@ object BiliHttpApi {
      * 由 [fetchBuvid3FromSpi] 设置，由 [injectCookies] 注入到所有 Web 请求中。
      * 只包含设备标识类 cookie（不含 SESSDATA/bili_jct 等登录凭证）。
      */
+    @Volatile
     var deviceCookies: String = ""
 
+    /** 登录凭证 SESSDATA Cookie。 */
+    @Volatile
     var sessData: String = ""
+
+    /** 登录凭证 bili_jct（CSRF token）。 */
+    @Volatile
     var biliJct: String = ""
+
+    /** 当前登录用户的 mid。 */
+    @Volatile
     var mid: Long? = null
+
+    /** 当前登录用户的 access_token（App 接口用）。 */
+    @Volatile
     var accessToken: String = ""
 
+    /**
+     * 设置设备标识与登录凭证。
+     *
+     * 只在应用启动时调用一次；之后的登录、换号、退出登录由 [clearAccountCredentials]
+     * 和各字段的 setter 维护。
+     *
+     * @param buvid3 设备标识。
+     * @param deviceCookies 设备 cookie 字符串。
+     * @param sessData SESSDATA Cookie。
+     * @param biliJct bili_jct（CSRF token）。
+     * @param mid 当前登录用户的 mid。
+     * @param accessToken 当前登录用户的 access_token。
+     */
     fun init(
         buvid3: String,
         deviceCookies: String = "",
@@ -231,6 +264,19 @@ object BiliHttpApi {
             updateWbi()
         }
         warmUpClient()
+    }
+
+    /**
+     * 清空登录凭证，设备标识（buvid3、deviceCookies）保持不变。
+     *
+     * 退出登录时必须调用：Cookie 注入拦截器直接读这里的 [sessData] 和 [mid]，
+     * 只清掉 AuthRepository 里的凭证，Web 请求仍会带着旧账号的 SESSDATA 发出去。
+     */
+    fun clearAccountCredentials() {
+        sessData = ""
+        biliJct = ""
+        mid = null
+        accessToken = ""
     }
 
     /**
@@ -298,7 +344,7 @@ object BiliHttpApi {
             }
             defaultRequest {
                 url {
-                    host = endPoint
+                    host = END_POINT
                     protocol = URLProtocol.HTTPS
                 }
             }

@@ -267,6 +267,8 @@ class AccountRepositoryImpl
                 biliJct = null
                 accessToken = null
             }
+            // Web 请求的 Cookie 直接取自 BiliHttpApi，不清的话退出登录后仍带着旧账号的 SESSDATA
+            BiliHttpApi.clearAccountCredentials()
             danmakuFilterRepository.onAccountChanged(null)
             channelRepository.close()
             _uiState.value = AccountUiState()
