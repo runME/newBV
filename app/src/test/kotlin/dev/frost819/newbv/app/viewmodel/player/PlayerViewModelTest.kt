@@ -45,6 +45,7 @@ import io.mockk.mockk
 import io.mockk.mockkObject
 import io.mockk.unmockkObject
 import io.mockk.verify
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
@@ -185,6 +186,31 @@ class PlayerViewModelTest {
         val state = field.get(viewModel) as MutableStateFlow<PlayerUiState>
         state.value = transform(state.value)
     }
+
+    @Test
+    fun `sendVideoCoin pressed twice before the first request finishes sends one request`() =
+        runTest(testDispatcher) {
+            updateUiState { it.copy(aid = 100L) }
+            val slowResponse = CompletableDeferred<Unit>()
+            coEvery {
+                coinRepository.sendVideoCoin(aid = 100L, preferApiType = any())
+            } coAnswers {
+                slowResponse.await()
+            }
+
+            // 遥控器连按两下投币，第一下的请求还没回来：不能再扣一枚硬币
+            viewModel.sendVideoCoin()
+            testScheduler.runCurrent()
+            viewModel.sendVideoCoin()
+            testScheduler.runCurrent()
+
+            coVerify(exactly = 1) {
+                coinRepository.sendVideoCoin(aid = 100L, preferApiType = any())
+            }
+
+            slowResponse.complete(Unit)
+            testScheduler.runCurrent()
+        }
 
     // ── init tests ───────────────────────────────────────────
 

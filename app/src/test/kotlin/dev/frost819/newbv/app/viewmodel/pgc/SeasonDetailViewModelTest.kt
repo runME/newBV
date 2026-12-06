@@ -21,11 +21,13 @@ import io.mockk.just
 import io.mockk.mockk
 import io.mockk.slot
 import io.mockk.verify
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import org.junit.jupiter.api.AfterEach
@@ -185,6 +187,31 @@ class SeasonDetailViewModelTest {
             advanceUntilIdle()
 
             coVerify { userRepository.addSeasonFollow(seasonId = 100, any()) }
+            assertThat(viewModel.uiState.value.isFollowing).isTrue()
+        }
+
+    @Test
+    fun `toggleFollow pressed twice ends up following and sends one request`() =
+        runTest(testDispatcher) {
+            val detail = fakeSeasonDetail(follow = false)
+            coEvery { videoDetailRepository.getPgcVideoDetail(any(), any(), any()) } returns detail
+            val slowResponse = CompletableDeferred<String>()
+            coEvery { userRepository.addSeasonFollow(any(), any()) } coAnswers { slowResponse.await() }
+
+            viewModel = createViewModel(seasonId = 100L)
+            advanceUntilIdle()
+
+            // 连按两下：不拦的话会发两次追番、状态翻转两次，界面显示未追但服务端已追
+            viewModel.toggleFollow()
+            testScheduler.runCurrent()
+            viewModel.toggleFollow()
+            testScheduler.runCurrent()
+
+            coVerify(exactly = 1) { userRepository.addSeasonFollow(any(), any()) }
+
+            slowResponse.complete("追番成功")
+            advanceUntilIdle()
+
             assertThat(viewModel.uiState.value.isFollowing).isTrue()
         }
 

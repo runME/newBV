@@ -6,6 +6,8 @@ import androidx.lifecycle.viewModelScope
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dev.frost819.newbv.app.data.VideoInfoRepository
 import dev.frost819.newbv.app.entity.player.VideoListItem
+import dev.frost819.newbv.app.viewmodel.common.SingleFlightGuard
+import dev.frost819.newbv.app.viewmodel.common.launchSingleFlight
 import dev.frost819.newbv.biliapi.entity.ApiType
 import dev.frost819.newbv.biliapi.entity.video.season.Episode
 import dev.frost819.newbv.biliapi.entity.video.season.SeasonDetail
@@ -88,6 +90,9 @@ class SeasonDetailViewModel
     ) : ViewModel() {
         private val logger = Loggers.get("SeasonDetailViewModel")
 
+        /** 写操作的单飞守卫：同一个操作还在进行时忽略新的点击（连按、长按重复触发）。 */
+        private val actionGuard = SingleFlightGuard()
+
         private val seasonId: Int = savedStateHandle.get<Long>("seasonId")?.toInt() ?: 0
         private val epid: Int? = savedStateHandle.get<Long>("epid")?.toInt()?.takeIf { it != 0 }
 
@@ -126,6 +131,8 @@ class SeasonDetailViewModel
          * 超时或失败时标记 error，不崩溃。
          */
         fun loadSeasonDetail() {
+            // 正在加载时不重复请求（连续点重试）
+            if (_uiState.value.loading) return
             viewModelScope.launch {
                 _uiState.update {
                     it.copy(loading = true, error = false, errorTip = "")
@@ -169,7 +176,7 @@ class SeasonDetailViewModel
             val currentDetail = _uiState.value.seasonDetail ?: return
             val isFollowing = _uiState.value.isFollowing
             val preferApiType = prefApiType()
-            viewModelScope.launch {
+            viewModelScope.launchSingleFlight(actionGuard, Action.Follow) {
                 runCatching {
                     if (isFollowing) {
                         userRepository.delSeasonFollow(
@@ -196,6 +203,11 @@ class SeasonDetailViewModel
                     )
                 }
             }
+        }
+
+        /** 受单飞保护的操作。 */
+        private enum class Action {
+            Follow,
         }
 
         /**

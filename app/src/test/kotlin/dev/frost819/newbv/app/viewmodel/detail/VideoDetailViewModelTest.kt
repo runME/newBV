@@ -26,11 +26,13 @@ import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.mockkObject
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import org.junit.jupiter.api.AfterEach
@@ -239,6 +241,81 @@ class VideoDetailViewModelTest {
                 assertThat(effect).isInstanceOf(VideoDetailUiEffect.ShowToast::class.java)
                 assertThat((effect as VideoDetailUiEffect.ShowToast).message).contains("投币失败")
             }
+        }
+
+    @Test
+    fun `sendCoin pressed twice before the first request finishes sends one request`() =
+        runTest(testDispatcher) {
+            val detail =
+                fakeVideoDetail().copy(
+                    userActions = UserActions(coin = false),
+                )
+            coEvery { videoDetailRepository.getVideoDetail(any(), any(), any()) } returns detail
+            val slowResponse = CompletableDeferred<Unit>()
+            coEvery { coinRepository.sendVideoCoin(any(), any(), any(), any()) } coAnswers {
+                slowResponse.await()
+            }
+
+            viewModel = createViewModel(aid = 1L)
+            advanceUntilIdle()
+
+            // 遥控器连按两下投币，第一下的请求还没回来：不能再扣一枚硬币
+            viewModel.sendCoin()
+            testScheduler.runCurrent()
+            viewModel.sendCoin()
+            testScheduler.runCurrent()
+
+            coVerify(exactly = 1) { coinRepository.sendVideoCoin(any(), any(), any(), any()) }
+
+            slowResponse.complete(Unit)
+            advanceUntilIdle()
+
+            assertThat(viewModel.uiState.value.isCoined).isTrue()
+        }
+
+    @Test
+    fun `sendCoin can be pressed again after a failed request`() =
+        runTest(testDispatcher) {
+            val detail = fakeVideoDetail()
+            coEvery { videoDetailRepository.getVideoDetail(any(), any(), any()) } returns detail
+            coEvery { coinRepository.sendVideoCoin(any(), any(), any(), any()) } throws Exception("no coins")
+
+            viewModel = createViewModel(aid = 1L)
+            advanceUntilIdle()
+
+            viewModel.sendCoin()
+            advanceUntilIdle()
+            viewModel.sendCoin()
+            advanceUntilIdle()
+
+            // 失败后守卫要归还，否则一次网络错误之后投币按钮就永久点不动了
+            coVerify(exactly = 2) { coinRepository.sendVideoCoin(any(), any(), any(), any()) }
+        }
+
+    @Test
+    fun `toggleFollow pressed twice ends up following and sends one request`() =
+        runTest(testDispatcher) {
+            val detail = fakeVideoDetail()
+            coEvery { videoDetailRepository.getVideoDetail(any(), any(), any()) } returns detail
+            val slowResponse = CompletableDeferred<Boolean>()
+            coEvery { userRepository.followUser(any(), any()) } coAnswers { slowResponse.await() }
+
+            viewModel = createViewModel()
+            advanceUntilIdle()
+            assertThat(viewModel.uiState.value.isFollowing).isFalse()
+
+            // 连按两下：第二次读到的还是「未关注」，不拦的话会发两次关注、状态翻转两次
+            viewModel.toggleFollow()
+            testScheduler.runCurrent()
+            viewModel.toggleFollow()
+            testScheduler.runCurrent()
+
+            coVerify(exactly = 1) { userRepository.followUser(any(), any()) }
+
+            slowResponse.complete(true)
+            advanceUntilIdle()
+
+            assertThat(viewModel.uiState.value.isFollowing).isTrue()
         }
 
     @Test

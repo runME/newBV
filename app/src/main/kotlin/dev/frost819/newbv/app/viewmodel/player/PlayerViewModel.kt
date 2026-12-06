@@ -27,6 +27,8 @@ import dev.frost819.newbv.app.util.orderQualities
 import dev.frost819.newbv.app.util.pickDecodableProfile
 import dev.frost819.newbv.app.util.toPlaybackLoadErrorMessage
 import dev.frost819.newbv.app.util.trackMatchesCodec
+import dev.frost819.newbv.app.viewmodel.common.SingleFlightGuard
+import dev.frost819.newbv.app.viewmodel.common.launchSingleFlight
 import dev.frost819.newbv.biliapi.entity.ApiType
 import dev.frost819.newbv.biliapi.entity.DashVideo
 import dev.frost819.newbv.biliapi.entity.PlayData
@@ -123,6 +125,14 @@ class PlayerViewModel
         private val cdnSelector: CdnSelector,
     ) : ViewModel() {
         private val logger = Loggers.get("PlayerViewModel")
+
+        /** 写操作的单飞守卫：同一个操作还在进行时忽略新的点击（连按、长按重复触发）。 */
+        private val actionGuard = SingleFlightGuard()
+
+        /** 受单飞保护的操作。 */
+        private enum class Action {
+            SendCoin,
+        }
 
         /** 视频播放器实例，供 Compose `AndroidView` 绑定。 */
         var videoPlayer: AbstractVideoPlayer? by mutableStateOf(null)
@@ -526,7 +536,8 @@ class PlayerViewModel
         /** 为当前视频投一枚硬币，并同步详情页。 */
         fun sendVideoCoin() {
             val aid = _uiState.value.aid.takeIf { it > 0L } ?: return
-            viewModelScope.launch {
+            // 连按两下会多扣一枚硬币：请求返回前忽略再次点击
+            viewModelScope.launchSingleFlight(actionGuard, Action.SendCoin) {
                 runCatching {
                     withTimeout(PLAYER_ACTION_TIMEOUT_MS) {
                         coinRepository.sendVideoCoin(aid = aid, preferApiType = getApiType())

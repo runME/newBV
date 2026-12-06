@@ -6,6 +6,8 @@ import androidx.lifecycle.viewModelScope
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dev.frost819.newbv.app.data.VideoInfoRepository
 import dev.frost819.newbv.app.entity.player.VideoListItem
+import dev.frost819.newbv.app.viewmodel.common.SingleFlightGuard
+import dev.frost819.newbv.app.viewmodel.common.launchSingleFlight
 import dev.frost819.newbv.biliapi.entity.ApiType
 import dev.frost819.newbv.biliapi.entity.FavoriteFolderMetadata
 import dev.frost819.newbv.biliapi.entity.video.VideoDetail
@@ -105,6 +107,17 @@ class VideoDetailViewModel
         savedStateHandle: SavedStateHandle,
     ) : ViewModel() {
         private val logger = Loggers.get("VideoDetailViewModel")
+
+        /** 写操作的单飞守卫：同一个操作还在进行时忽略新的点击（连按、长按重复触发）。 */
+        private val actionGuard = SingleFlightGuard()
+
+        /** 受单飞保护的操作。 */
+        private enum class Action {
+            Follow,
+            Coin,
+            Favorite,
+            TripleAction,
+        }
 
         private val routeAid: Long = savedStateHandle.get<Long>("aid") ?: 0L
         val aid: Long = routeAid
@@ -267,7 +280,7 @@ class VideoDetailViewModel
             val currentDetail = _uiState.value.detail ?: return
             val isFollowing = _uiState.value.isFollowing
             val preferApiType = prefApiType()
-            viewModelScope.launch {
+            viewModelScope.launchSingleFlight(actionGuard, Action.Follow) {
                 runCatching {
                     if (isFollowing) {
                         userRepository.unfollowUser(mid = currentDetail.author.mid, preferApiType = preferApiType)
@@ -324,7 +337,8 @@ class VideoDetailViewModel
                     return
                 }
             logger.info { "Sending coin: aid=${currentDetail.aid}, bvid=${currentDetail.bvid}" }
-            viewModelScope.launch {
+            // 连按两下会多扣一枚硬币：请求返回前忽略再次点击
+            viewModelScope.launchSingleFlight(actionGuard, Action.Coin) {
                 runCatching {
                     coinRepository.sendVideoCoin(
                         aid = currentDetail.aid,
@@ -351,7 +365,7 @@ class VideoDetailViewModel
         fun updateFavorite(folderIds: List<Long>) {
             val currentDetail = _uiState.value.detail ?: return
             val currentFolders = _uiState.value.favoriteFolders
-            viewModelScope.launch {
+            viewModelScope.launchSingleFlight(actionGuard, Action.Favorite) {
                 runCatching {
                     favoriteRepository.updateVideoToFavoriteFolder(
                         aid = currentDetail.aid,
@@ -412,7 +426,7 @@ class VideoDetailViewModel
          */
         fun oneClickTripleAction() {
             val currentDetail = _uiState.value.detail ?: return
-            viewModelScope.launch {
+            viewModelScope.launchSingleFlight(actionGuard, Action.TripleAction) {
                 runCatching {
                     oneClickTripleActionRepository.sendVideoOneClickTripleAction(
                         aid = currentDetail.aid,
