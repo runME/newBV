@@ -182,6 +182,7 @@ enum class PlaySpeed(
     val speed: Float,
 ) {
     X0_5(0, 0.5f),
+    X0_75(5, 0.75f),
     X1(1, 1f),
     X1_25(2, 1.25f),
     X1_5(3, 1.5f),

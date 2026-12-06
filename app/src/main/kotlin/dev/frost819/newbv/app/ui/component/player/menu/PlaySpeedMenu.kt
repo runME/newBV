@@ -27,7 +27,7 @@ import dev.frost819.newbv.app.viewmodel.player.MenuFocusState
 /**
  * 倍速设置面板。
  *
- * 单列列表，5 个预设倍速选项。
+ * 单列列表，按倍速从高到低排列的 6 个预设倍速选项。
  * 按方向右键返回导航列表。
  *
  * @param modifier 修饰符
@@ -100,6 +100,7 @@ enum class PlaySpeedItem(
     X1_5(3, "1.5x", 1.5f),
     X1_25(2, "1.25x", 1.25f),
     X1(1, "1.0x", 1f),
+    X0_75(5, "0.75x", 0.75f),
     X0_5(0, "0.5x", 0.5f),
     ;
 

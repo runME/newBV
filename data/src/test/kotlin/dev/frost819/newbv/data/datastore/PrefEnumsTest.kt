@@ -232,8 +232,18 @@ class PrefEnumsTest {
     }
 
     @Test
+    fun `PlaySpeed fromCode returns X0_75 for 5`() {
+        assertThat(PlaySpeed.fromCode(5)).isEqualTo(PlaySpeed.X0_75)
+    }
+
+    @Test
     fun `PlaySpeed fromSpeed returns X0_5 for 0_5`() {
         assertThat(PlaySpeed.fromSpeed(0.5f)).isEqualTo(PlaySpeed.X0_5)
+    }
+
+    @Test
+    fun `PlaySpeed fromSpeed returns X0_75 for 0_75`() {
+        assertThat(PlaySpeed.fromSpeed(0.75f)).isEqualTo(PlaySpeed.X0_75)
     }
 
     @Test
