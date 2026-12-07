@@ -15,7 +15,7 @@ import org.junit.runner.RunWith
  * 该实现依赖系统 `MediaCodecList` / `MediaCodecVideoRenderer.supportsFormat`，
  * 只能在真实设备/模拟器上验证。仅断言与设备无关的稳定行为：
  * - 普通低分辨率 AVC 一定可解码；
- * - 荒谬的超大分辨率一定不可解码；
+ * - 超出上报能力的档位也乐观放行（只有找不到对应解码器才判不可解码）；
  * - 查询稳定、不抛异常。
  */
 @RunWith(AndroidJUnit4::class)
@@ -45,10 +45,12 @@ class MediaCodecVideoCapabilityProviderTest {
     }
 
     @Test
-    fun absurdResolutionIsNotDecodable() {
+    fun oversizedResolutionIsStillTried() {
+        // 能力上报并不可靠：明明能解 1080P 却上报「超出能力」的设备真实存在（issue #335），
+        // 所以超出上报能力的档位一律乐观放行，交给播放器的解码失败回退兜底
         val profile = avcProfile(20000, 20000, 60f, "avc1.640034")
 
-        assertThat(provider.isDecodable(profile)).isFalse()
+        assertThat(provider.isDecodable(profile)).isTrue()
     }
 
     @Test
