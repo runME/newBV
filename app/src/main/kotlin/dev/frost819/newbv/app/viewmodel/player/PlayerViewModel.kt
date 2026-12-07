@@ -476,7 +476,8 @@ class PlayerViewModel
             }.onSuccess { text ->
                 if (text != null) _uiState.update { it.copy(onlineWatching = text) }
             }.onFailureExceptCancellation { error ->
-                logger.error(error) { "Failed to fetch online watching count" }
+                // 只是个展示项，拿不到不影响播放；它每分钟轮询一次，带堆栈的 error 会把日志刷满
+                logger.warn { "Failed to fetch online watching count: $error" }
             }
         }
 
