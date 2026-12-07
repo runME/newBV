@@ -30,6 +30,7 @@ import androidx.navigation.NavController
 import dev.frost819.newbv.app.ui.component.FocusSaver
 import dev.frost819.newbv.app.ui.component.HomeTabItem
 import dev.frost819.newbv.app.ui.component.TopNav
+import dev.frost819.newbv.app.util.initialHomeTab
 import dev.frost819.newbv.app.viewmodel.home.HomeViewModel
 import dev.frost819.newbv.data.datastore.HomeTopNavItem
 import dev.frost819.newbv.data.datastore.Prefs
@@ -52,7 +53,11 @@ fun HomeContent(
     focusSaver: FocusSaver,
     viewModel: HomeViewModel = hiltViewModel(),
 ) {
-    val firstTab = remember { Prefs.firstHomeTopNavItem }
+    val uiState by viewModel.uiState.collectAsState()
+
+    // 顶部 Tab 是「焦点即选中」，初始焦点落在排在第一个的分类上，
+    // 所以要让未登录的用户落在推荐，就得让推荐排在第一个（见 initialHomeTab）
+    val firstTab = remember(uiState.isLogin) { initialHomeTab(Prefs.firstHomeTopNavItem, uiState.isLogin) }
     var selectedTab by rememberSaveable { mutableStateOf(firstTab) }
     var focusOnContent by remember { mutableStateOf(false) }
 
@@ -60,10 +65,9 @@ fun HomeContent(
     BackHandler(enabled = focusOnContent) {
         runCatching { navFocusRequester.requestFocus() }
     }
-    val uiState by viewModel.uiState.collectAsState()
 
     val reorderedItems =
-        remember {
+        remember(firstTab) {
             val allItems = HomeTopNavItem.entries
             val startIndex = allItems.indexOf(firstTab)
             if (startIndex == -1) {
