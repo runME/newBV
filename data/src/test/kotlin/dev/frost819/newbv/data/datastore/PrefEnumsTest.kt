@@ -343,4 +343,19 @@ class PrefEnumsTest {
     fun `ThemeMode fromOrdinal returns Light for 2`() {
         assertThat(ThemeMode.fromOrdinal(2)).isEqualTo(ThemeMode.Light)
     }
+
+    // ===== VideoEnhanceMode =====
+
+    @Test
+    fun `VideoEnhanceMode fromOrdinal returns each mode for its ordinal`() {
+        assertThat(VideoEnhanceMode.fromOrdinal(0)).isEqualTo(VideoEnhanceMode.Off)
+        assertThat(VideoEnhanceMode.fromOrdinal(1)).isEqualTo(VideoEnhanceMode.Auto)
+        assertThat(VideoEnhanceMode.fromOrdinal(2)).isEqualTo(VideoEnhanceMode.On)
+    }
+
+    @Test
+    fun `VideoEnhanceMode fromOrdinal returns Off for out of range`() {
+        assertThat(VideoEnhanceMode.fromOrdinal(3)).isEqualTo(VideoEnhanceMode.Off)
+        assertThat(VideoEnhanceMode.fromOrdinal(-1)).isEqualTo(VideoEnhanceMode.Off)
+    }
 }

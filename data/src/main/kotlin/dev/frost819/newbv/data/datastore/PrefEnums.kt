@@ -64,6 +64,29 @@ enum class Resolution(
 }
 
 /**
+ * 端侧画质增强模式。
+ *
+ * 控制播放器是否用 GPU 接管视频帧，做放大与锐化后再交给屏幕。
+ * 通过 ordinal 持久化，反序列化时越界回退到 [Off]。
+ */
+enum class VideoEnhanceMode {
+    /** 关闭：视频帧直通显示通路，电视/盒子自己的缩放与画质处理照常生效。 */
+    Off,
+
+    /** 自动：只对「会被放大」的 SDR 视频启用；已经点对点的视频保持直通。 */
+    Auto,
+
+    /** 始终开启：只要技术上可行（SDR、不超过 1080P）就启用，包括不放大、只锐化。 */
+    On,
+    ;
+
+    companion object {
+        /** 从序号安全解析，越界返回 [Off]。 */
+        fun fromOrdinal(ordinal: Int): VideoEnhanceMode = entries.getOrElse(ordinal) { Off }
+    }
+}
+
+/**
  * 视频编码。
  *
  * 通过 ordinal 持久化，反序列化时越界回退到 [AVC]。

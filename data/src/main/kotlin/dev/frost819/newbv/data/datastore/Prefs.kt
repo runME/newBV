@@ -283,6 +283,27 @@ object Prefs {
     /** 启用视频软解。 */
     var enableSoftwareVideoDecoder by pref(PrefKeys.enableSoftwareVideoDecoder, false)
 
+    /**
+     * 有可播放的智能修复流时优先播放它（需大会员）。
+     *
+     * 智能修复流在分辨率列表里始终可选；这里只决定是否自动选用。自动选用还要求
+     * 修复流不超过「默认分辨率」——用户限画质多半是在限码率，不能替他越过。
+     */
+    var preferRemaster by pref(PrefKeys.preferRemaster, false)
+
+    /**
+     * 端侧画质增强模式（默认关闭）。
+     *
+     * 默认关闭是有意的：开启后视频从硬件视频通路改走 GPU 合成，部分电视/盒子的
+     * 运动补偿、自家超分会因此失效，这是无法在代码里判断的取舍，交给用户决定。
+     */
+    var videoEnhanceMode by pref(
+        PrefKeys.videoEnhanceMode,
+        VideoEnhanceMode.Off,
+        save = { it.ordinal },
+        restore = { VideoEnhanceMode.fromOrdinal(it) },
+    )
+
     /** 播放结束动作。 */
     var actionAfterPlay by pref(
         PrefKeys.actionAfterPlay,

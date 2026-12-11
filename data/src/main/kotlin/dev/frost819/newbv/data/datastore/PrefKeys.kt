@@ -44,6 +44,8 @@ internal object PrefKeys {
     // ===== 播放器 - 视频 =====
     val defaultQuality = intPreferencesKey("dq")
     val defaultVideoCodec = intPreferencesKey("dvc")
+    val preferRemaster = booleanPreferencesKey("prefer_remaster")
+    val videoEnhanceMode = intPreferencesKey("video_enhance_mode")
     val enableSoftwareVideoDecoder = booleanPreferencesKey("enable_software_video_decoder")
     val actionAfterPlay = intPreferencesKey("action_after_play")
     val playerCustomShortcuts = stringPreferencesKey("player_custom_shortcuts")
