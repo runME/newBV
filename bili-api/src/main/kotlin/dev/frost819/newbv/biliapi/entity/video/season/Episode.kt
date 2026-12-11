@@ -29,6 +29,21 @@ data class Episode(
     val duration: Int,
     val dimension: Dimension?,
 ) {
+    /**
+     * 选集列表里显示的标题。
+     *
+     * 番剧分集有完整标题时，[title] 只是集数序号（`"1"`、`"01"`），单看它分不清是哪一集，
+     * 所以把两者拼起来（`"1 神峰奇遇"`）。没有完整标题的（电影、PV）以及投稿视频的分 P，
+     * [title] 与 [longTitle] 相同或后者为空，原样返回 [title]。
+     */
+    val displayTitle: String
+        get() =
+            when {
+                longTitle.isBlank() || title.contains(longTitle) -> title
+                title.isBlank() -> longTitle
+                else -> "$title $longTitle"
+            }
+
     companion object {
         fun fromEpisode(episode: bilibili.app.view.v1.Episode) =
             Episode(

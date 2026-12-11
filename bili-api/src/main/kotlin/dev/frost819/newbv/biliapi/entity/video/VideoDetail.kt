@@ -1,5 +1,6 @@
 package dev.frost819.newbv.biliapi.entity.video
 
+import bilibili.app.view.v1.ActivitySeason
 import bilibili.app.view.v1.ReqUser
 import bilibili.app.view.v1.ViewReply
 import bilibili.app.view.v1.ugcSeasonOrNull
@@ -29,109 +30,82 @@ data class VideoDetail(
     val history: History,
     val playerIcon: PlayerIcon? = null,
     val isUpowerExclusive: Boolean = false,
+    /**
+     * `redirect_url` 是否指向番剧播放页，即这个稿件本身是某部番剧的一集。
+     *
+     * 与 [redirectToEp] 的区别：课程（`cheese/play/ep…`）同样带分集 ID，但不算番剧。
+     */
+    val redirectsToBangumi: Boolean = false,
 ) {
     companion object {
+        /**
+         * 把 App 接口的视频详情响应转成 [VideoDetail]。
+         *
+         * 稿件本身是番剧的一集时，响应里带 `activity_season`，稿件信息以它为准；其余情况取顶层的字段。
+         * 相关视频和标签两种情况下都在顶层。
+         */
         fun fromViewReply(viewReply: ViewReply): VideoDetail {
-            if (!viewReply.hasActivitySeason()) {
-                return VideoDetail(
-                    bvid = viewReply.bvid,
-                    aid = viewReply.arc.aid,
-                    cid = viewReply.arc.firstCid,
-                    cover = viewReply.arc.pic,
-                    title = viewReply.arc.title,
-                    publishDate = Date(viewReply.arc.pubdate * 1000L),
-                    description = viewReply.arc.desc,
-                    stat = Stat.fromStat(viewReply.arc.stat),
-                    author = Author.fromAuthor(viewReply.arc.author),
-                    pages = viewReply.pagesList.map { VideoPage.fromViewPage(it) },
-                    ugcSeason = viewReply.ugcSeasonOrNull?.let { UgcSeason.fromUgcSeason(it) },
-                    relatedVideos = viewReply.relatesList.map { RelatedVideo.fromRelate(it) },
-                    redirectToEp = viewReply.arc.redirectUrl.contains("ep"),
-                    epid =
-                        runCatching {
-                            viewReply.arc.redirectUrl
-                                .split("ep", "?")[1]
-                                .toInt()
-                        }.getOrNull(),
-                    argueTip = viewReply.argueMsg.takeIf { it.isNotEmpty() },
-                    tags = viewReply.tagList.map { Tag.fromTag(it) },
-                    userActions = UserActions.fromReqUser(viewReply.reqUser),
-                    history = History.fromHistory(viewReply.history),
-                    playerIcon = viewReply.playerIcon?.let { PlayerIcon.fromPlayerIcon(it) },
-                )
-            } else {
-                return VideoDetail(
-                    bvid = viewReply.activitySeason.bvid,
-                    aid = viewReply.activitySeason.arc.aid,
-                    cid = viewReply.activitySeason.arc.firstCid,
-                    cover = viewReply.activitySeason.arc.pic,
-                    title = viewReply.activitySeason.arc.title,
-                    publishDate = Date(viewReply.activitySeason.arc.pubdate * 1000L),
-                    description = viewReply.activitySeason.arc.desc,
-                    stat = Stat.fromStat(viewReply.activitySeason.arc.stat),
-                    author = Author.fromAuthor(viewReply.activitySeason.arc.author),
-                    pages = viewReply.activitySeason.pagesList.map { VideoPage.fromViewPage(it) },
-                    ugcSeason =
-                        viewReply.activitySeason.ugcSeasonOrNull?.let {
-                            UgcSeason.fromUgcSeason(
-                                it,
-                            )
-                        },
-                    relatedVideos = viewReply.relatesList.map { RelatedVideo.fromRelate(it) },
-                    redirectToEp =
-                        viewReply.activitySeason.arc.redirectUrl
-                            .contains("ep"),
-                    epid =
-                        runCatching {
-                            viewReply.activitySeason.arc.redirectUrl
-                                .split("ep", "?")[1]
-                                .toInt()
-                        }.getOrNull(),
-                    argueTip = viewReply.activitySeason.argueMsg.takeIf { it.isNotEmpty() },
-                    tags = viewReply.tagList.map { Tag.fromTag(it) },
-                    userActions = UserActions.fromReqUser(viewReply.activitySeason.reqUser),
-                    history = History.fromHistory(viewReply.activitySeason.history),
-                    playerIcon =
-                        viewReply.activitySeason.playerIcon?.let {
-                            PlayerIcon.fromPlayerIcon(
-                                it,
-                            )
-                        },
-                )
-            }
+            val season: ActivitySeason? = viewReply.takeIf { it.hasActivitySeason() }?.activitySeason
+            val arc = season?.arc ?: viewReply.arc
+            val redirect = RedirectTarget(arc.redirectUrl)
+            return VideoDetail(
+                bvid = season?.bvid ?: viewReply.bvid,
+                aid = arc.aid,
+                cid = arc.firstCid,
+                cover = arc.pic,
+                title = arc.title,
+                publishDate = Date(arc.pubdate * 1000L),
+                description = arc.desc,
+                stat = Stat.fromStat(arc.stat),
+                author = Author.fromAuthor(arc.author),
+                pages = (season?.pagesList ?: viewReply.pagesList).map { VideoPage.fromViewPage(it) },
+                ugcSeason =
+                    (season?.ugcSeasonOrNull ?: viewReply.ugcSeasonOrNull)?.let {
+                        UgcSeason.fromUgcSeason(it)
+                    },
+                relatedVideos = viewReply.relatesList.map { RelatedVideo.fromRelate(it) },
+                redirectToEp = redirect.hasEpisode,
+                epid = redirect.episodeId,
+                argueTip = (season?.argueMsg ?: viewReply.argueMsg).takeIf { it.isNotEmpty() },
+                tags = viewReply.tagList.map { Tag.fromTag(it) },
+                userActions = UserActions.fromReqUser(season?.reqUser ?: viewReply.reqUser),
+                history = History.fromHistory(season?.history ?: viewReply.history),
+                playerIcon =
+                    (season?.playerIcon ?: viewReply.playerIcon)?.let {
+                        PlayerIcon.fromPlayerIcon(it)
+                    },
+                redirectsToBangumi = redirect.isBangumi,
+            )
         }
 
-        fun fromVideoDetail(videoDetail: dev.frost819.newbv.biliapi.http.entity.video.VideoDetail) =
-            VideoDetail(
-                bvid = videoDetail.view.bvid,
-                aid = videoDetail.view.aid,
-                cid = videoDetail.view.cid,
-                cover = videoDetail.view.pic,
-                title = videoDetail.view.title,
-                publishDate = Date(videoDetail.view.pubdate * 1000L),
-                description = videoDetail.view.desc,
-                stat = Stat.fromVideoStat(videoDetail.view.stat),
-                author = Author.fromVideoOwner(videoDetail.view.owner),
-                pages = videoDetail.view.pages.map { VideoPage.fromVideoPage(it) },
-                ugcSeason = videoDetail.view.ugcSeason?.let { UgcSeason.fromUgcSeason(it) },
-                relatedVideos =
-                    videoDetail.related?.map { RelatedVideo.fromRelate(it) }
-                        ?: emptyList(),
-                redirectToEp = videoDetail.view.redirectUrl?.contains("ep") ?: false,
-                epid =
-                    videoDetail.view.redirectUrl
-                        ?.split("ep", "?")
-                        ?.get(1)
-                        ?.toInt(),
-                argueTip =
-                    videoDetail.view.stat.argueMsg
-                        .takeIf { it.isNotEmpty() },
+        /** 把 Web 接口的视频详情响应转成 [VideoDetail]。 */
+        fun fromVideoDetail(videoDetail: dev.frost819.newbv.biliapi.http.entity.video.VideoDetail): VideoDetail {
+            val view = videoDetail.view
+            val redirect = RedirectTarget(view.redirectUrl)
+            return VideoDetail(
+                bvid = view.bvid,
+                aid = view.aid,
+                cid = view.cid,
+                cover = view.pic,
+                title = view.title,
+                publishDate = Date(view.pubdate * 1000L),
+                description = view.desc,
+                stat = Stat.fromVideoStat(view.stat),
+                author = Author.fromVideoOwner(view.owner),
+                pages = view.pages.map { VideoPage.fromVideoPage(it) },
+                ugcSeason = view.ugcSeason?.let { UgcSeason.fromUgcSeason(it) },
+                relatedVideos = videoDetail.related?.map { RelatedVideo.fromRelate(it) } ?: emptyList(),
+                redirectToEp = redirect.hasEpisode,
+                epid = redirect.episodeId,
+                argueTip = view.stat.argueMsg.takeIf { it.isNotEmpty() },
                 tags = videoDetail.tags.map { Tag.fromTag(it) },
                 userActions = UserActions(),
                 history = History(0, 0),
                 playerIcon = null,
-                isUpowerExclusive = videoDetail.view.isUpowerExclusive ?: false,
+                isUpowerExclusive = view.isUpowerExclusive ?: false,
+                redirectsToBangumi = redirect.isBangumi,
             )
+        }
     }
 
     data class Stat(
@@ -212,6 +186,23 @@ data class VideoDetail(
                 }
         }
     }
+}
+
+/**
+ * 稿件详情里 `redirect_url` 的去向：番剧或课程的分集会重定向到各自的播放页。
+ *
+ * @property hasEpisode 地址里带分集，对应 [VideoDetail.redirectToEp]
+ * @property episodeId 地址里的分集 ID，对应 [VideoDetail.epid]；取不到时为 null
+ * @property isBangumi 地址指向番剧播放页，对应 [VideoDetail.redirectsToBangumi]
+ */
+private class RedirectTarget(
+    url: String?,
+) {
+    val hasEpisode = url?.contains("ep") == true
+    val episodeId = url?.split("ep", "?")?.getOrNull(1)?.toIntOrNull()
+
+    /** 只认 `/bangumi/play/`：课程同样带分集 ID，但番剧详情页打不开它。 */
+    val isBangumi = url?.contains("/bangumi/play/") == true
 }
 
 data class UserActions(

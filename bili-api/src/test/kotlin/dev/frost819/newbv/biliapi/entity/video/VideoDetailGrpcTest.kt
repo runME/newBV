@@ -9,6 +9,7 @@ import bilibili.app.view.v1.playerIcon
 import bilibili.app.view.v1.relate
 import bilibili.app.view.v1.reqUser
 import bilibili.app.view.v1.tag
+import bilibili.app.view.v1.ugcSeason
 import bilibili.app.view.v1.viewPage
 import bilibili.app.view.v1.viewReply
 import com.google.common.truth.Truth.assertThat
@@ -139,6 +140,30 @@ class VideoDetailGrpcTest {
 
         assertThat(detail.redirectToEp).isTrue()
         assertThat(detail.epid).isEqualTo(12345)
+        assertThat(detail.redirectsToBangumi).isTrue()
+    }
+
+    @Test
+    fun `fromViewReply gRPC with course redirectUrl keeps redirectsToBangumi false`() {
+        val grpcReply =
+            viewReply {
+                bvid = "BV1xx"
+                arc =
+                    arc {
+                        aid = 1L
+                        firstCid = 2L
+                        pic = ""
+                        title = ""
+                        pubdate = 0L
+                        desc = ""
+                        redirectUrl = "https://www.bilibili.com/cheese/play/ep123"
+                    }
+            }
+
+        val detail = VideoDetail.fromViewReply(grpcReply)
+
+        assertThat(detail.redirectToEp).isTrue()
+        assertThat(detail.redirectsToBangumi).isFalse()
     }
 
     @Test
@@ -162,6 +187,7 @@ class VideoDetailGrpcTest {
 
         assertThat(detail.redirectToEp).isFalse()
         assertThat(detail.epid).isNull()
+        assertThat(detail.redirectsToBangumi).isFalse()
     }
 
     @Test
@@ -438,5 +464,93 @@ class VideoDetailGrpcTest {
 
         assertThat(detail.redirectToEp).isTrue()
         assertThat(detail.epid).isEqualTo(99999)
+        assertThat(detail.redirectsToBangumi).isTrue()
+    }
+
+    @Test
+    fun `fromViewReply gRPC with activity season takes pages, user actions, ugc season and player icon from it`() {
+        // 这些字段顶层和 activity_season 里都有：稿件是番剧的一集时，必须取 activity_season 里的
+        val grpcReply =
+            viewReply {
+                bvid = "BV1xx"
+                arc =
+                    arc {
+                        aid = 1L
+                        firstCid = 2L
+                        pic = ""
+                        title = ""
+                        pubdate = 0L
+                        desc = ""
+                    }
+                pages +=
+                    viewPage {
+                        page =
+                            bilibili.app.archive.v1.page {
+                                cid = 2L
+                                page = 1
+                                part = "顶层的分P"
+                            }
+                    }
+                reqUser =
+                    reqUser {
+                        like = 1
+                        favorite = 0
+                    }
+                ugcSeason =
+                    ugcSeason {
+                        id = 100L
+                        title = "顶层的合集"
+                    }
+                playerIcon =
+                    playerIcon {
+                        url1 = "http://top-moving.test"
+                        url2 = "http://top-idle.test"
+                    }
+                activitySeason =
+                    activitySeason {
+                        bvid = "BV2xx"
+                        arc =
+                            arc {
+                                aid = 999L
+                                firstCid = 888L
+                                pic = ""
+                                title = ""
+                                pubdate = 0L
+                                desc = ""
+                            }
+                        pages +=
+                            viewPage {
+                                page =
+                                    bilibili.app.archive.v1.page {
+                                        cid = 888L
+                                        page = 1
+                                        part = "活动季的分P"
+                                    }
+                            }
+                        reqUser =
+                            reqUser {
+                                like = 0
+                                favorite = 1
+                            }
+                        ugcSeason =
+                            ugcSeason {
+                                id = 200L
+                                title = "活动季的合集"
+                            }
+                        playerIcon =
+                            playerIcon {
+                                url1 = "http://season-moving.test"
+                                url2 = "http://season-idle.test"
+                            }
+                    }
+            }
+
+        val detail = VideoDetail.fromViewReply(grpcReply)
+
+        assertThat(detail.pages.map { it.cid }).containsExactly(888L)
+        assertThat(detail.userActions.like).isFalse()
+        assertThat(detail.userActions.favorite).isTrue()
+        assertThat(detail.ugcSeason?.title).isEqualTo("活动季的合集")
+        assertThat(detail.playerIcon?.idle).isEqualTo("http://season-idle.test")
     }
 }

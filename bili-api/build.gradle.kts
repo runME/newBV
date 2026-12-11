@@ -34,6 +34,7 @@ dependencies {
     implementation(libs.okhttp)
     implementation(libs.okio)
 
+    testImplementation(libs.grpc.inprocess)
     testImplementation(libs.junit.jupiter)
     testImplementation(libs.kotlin.test)
     testImplementation(libs.mockk)

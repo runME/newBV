@@ -179,6 +179,7 @@ class VideoDetailEntityTest {
 
         assertThat(result.redirectToEp).isFalse()
         assertThat(result.epid).isNull()
+        assertThat(result.redirectsToBangumi).isFalse()
         assertThat(result.isUpowerExclusive).isFalse()
     }
 
@@ -191,6 +192,32 @@ class VideoDetailEntityTest {
 
         assertThat(result.redirectToEp).isTrue()
         assertThat(result.epid).isEqualTo(12345)
+        assertThat(result.redirectsToBangumi).isTrue()
+    }
+
+    @Test
+    fun `fromVideoDetail with course redirectUrl keeps redirectsToBangumi false`() {
+        val httpVideoDetail = fakeHttpVideoDetail(redirectUrl = "https://www.bilibili.com/cheese/play/ep123")
+
+        val result = VideoDetail.fromVideoDetail(httpVideoDetail)
+
+        // 课程同样重定向到带分集 ID 的页面，但番剧详情页打不开它
+        assertThat(result.redirectToEp).isTrue()
+        assertThat(result.epid).isEqualTo(123)
+        assertThat(result.redirectsToBangumi).isFalse()
+    }
+
+    @Test
+    fun `fromVideoDetail with a redirect url that carries no episode id still maps the detail`() {
+        // 不是所有重定向地址都带分集：取不到时应当是没有分集，而不是整个详情加载失败
+        for (redirectUrl in listOf("https://www.bilibili.com/blackboard/activity-abc.html", "https://x/ep")) {
+            val result = VideoDetail.fromVideoDetail(fakeHttpVideoDetail(redirectUrl = redirectUrl))
+
+            assertThat(result.redirectToEp).isEqualTo(redirectUrl.contains("ep"))
+            assertThat(result.epid).isNull()
+            assertThat(result.redirectsToBangumi).isFalse()
+            assertThat(result.aid).isEqualTo(993403941L)
+        }
     }
 
     @Test

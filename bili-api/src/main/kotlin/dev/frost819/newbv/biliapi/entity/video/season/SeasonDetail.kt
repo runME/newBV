@@ -37,6 +37,14 @@ data class SeasonDetail(
     val sections: List<Section> = emptyList(),
     var playerIcon: PlayerIcon? = null,
 ) {
+    /**
+     * 这一季的全部分集，按详情中的顺序：正片在前，附加分集（PV、SP 等）在后。
+     *
+     * 是惰性序列：按分集 ID 或 cid 查找时找到即停，不必先拼出整张列表。
+     */
+    val allEpisodes: Sequence<Episode>
+        get() = episodes.asSequence() + sections.asSequence().flatMap { it.episodes.asSequence() }
+
     companion object {
         fun fromSeasonData(seasonData: WebSeasonData): SeasonDetail =
             SeasonDetail(

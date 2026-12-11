@@ -10,6 +10,7 @@ import bilibili.playershared.videoVod
 import dev.frost819.newbv.biliapi.entity.ApiType
 import dev.frost819.newbv.biliapi.entity.CodeType
 import dev.frost819.newbv.biliapi.entity.PlayData
+import dev.frost819.newbv.biliapi.entity.PlayUrlFlags
 import dev.frost819.newbv.biliapi.entity.danmaku.DanmakuMask
 import dev.frost819.newbv.biliapi.entity.danmaku.DanmakuMaskType
 import dev.frost819.newbv.biliapi.entity.danmaku.DanmakuMeta
@@ -19,15 +20,21 @@ import dev.frost819.newbv.biliapi.entity.video.Subtitle
 import dev.frost819.newbv.biliapi.entity.video.VideoShot
 import dev.frost819.newbv.biliapi.grpc.utils.handleGrpcException
 import dev.frost819.newbv.biliapi.http.BiliHttpApi
+import dev.frost819.newbv.biliapi.http.entity.BiliResponse
 import dev.frost819.newbv.biliapi.http.entity.danmaku.DanmakuData
 import dev.frost819.newbv.biliapi.http.entity.danmaku.toDanmakuDataList
+import dev.frost819.newbv.biliapi.http.entity.video.PlayUrlV2Data
 import dev.frost819.newbv.biliapi.util.BiliLogger
 import dev.frost819.newbv.biliapi.util.onFailureExceptCancellation
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import bilibili.pgc.gateway.player.v2.PlayURLGrpcKt as PgcPlayURLGrpcKt
+
+/** playurl 接口「请求错误」的业务码：带智能修复标志位的请求被服务端拒绝时返回它。 */
+private const val CODE_BAD_REQUEST = -400
 
 class VideoPlayRepository(
     private val authRepository: AuthRepository,
@@ -51,23 +58,34 @@ class VideoPlayRepository(
                 DMGrpcKt.DMCoroutineStub(channelRepository.requireDefaultChannel())
             }.getOrNull()
 
+    /**
+     * 服务端是否拒绝过智能修复标志位。
+     *
+     * 拒绝过一次后在进程内保持为 true，之后不再携带该标志位，见 [fetchWithRemasterFallback]。
+     */
+    @Volatile
+    internal var remasterFlagRejected = false
+        private set
+
     suspend fun getPlayData(
         aid: Long,
         cid: Long,
         preferApiType: ApiType,
+        requestRemaster: Boolean = false,
     ): PlayData =
         when (preferApiType) {
             ApiType.Web -> {
                 val playUrlData =
-                    BiliHttpApi
-                        .getVideoPlayUrl(
+                    fetchWithRemasterFallback(requestRemaster) { fnval ->
+                        BiliHttpApi.getVideoPlayUrl(
                             av = aid,
                             cid = cid,
-                            fnval = 4048,
+                            fnval = fnval,
                             qn = 127,
                             fnver = 0,
                             fourk = 1,
-                        ).getResponseData()
+                        )
+                    }
                 PlayData.fromPlayUrlData(playUrlData)
             }
 
@@ -91,7 +109,7 @@ class VideoPlayRepository(
                                                         videoVod {
                                                             this.aid = aid
                                                             this.cid = cid
-                                                            fnval = 4048
+                                                            fnval = PlayUrlFlags.FNVAL_ALL_DASH
                                                             qn = 127
                                                             fnver = 0
                                                             fourk = true
@@ -133,83 +151,214 @@ class VideoPlayRepository(
     private fun classifiedGrpcError(error: Throwable): Throwable =
         runCatching { handleGrpcException(error) }.exceptionOrNull() ?: error
 
+    /**
+     * 带「智能修复」标志位请求播放地址，服务端不接受时退回普通请求。
+     *
+     * 旧端点 `/x/player/playurl` 对带该标志位的匿名请求直接返回 -400（实测）；对已登录但
+     * 未开通大会员的账号是否同样拒绝未知，所以不能把标志位并进默认请求了事。这里失败一次
+     * 就记住（[remasterFlagRejected]），本进程内不再携带，避免每个视频都多发一次注定失败的请求。
+     *
+     * 匿名一律不带：已知的必然失败没有重试价值。
+     * 风控（-352）、未登录（-101）、网络异常、取消都不重试，按原样抛出：这类失败换成
+     * 普通请求也好不了，重发只会放大风控。
+     *
+     * @param requestRemaster 调用方是否希望拿到智能修复流。
+     * @param request 以给定 `fnval` 发出请求，返回原始响应体（不提取数据）。
+     * @return 响应数据。
+     */
+    private suspend fun <T> fetchWithRemasterFallback(
+        requestRemaster: Boolean,
+        request: suspend (fnval: Int) -> BiliResponse<T>,
+    ): T {
+        val flagged = requestRemaster && !remasterFlagRejected && BiliHttpApi.sessData.isNotEmpty()
+        if (!flagged) return request(PlayUrlFlags.FNVAL_ALL_DASH).getResponseData()
+
+        val response = request(PlayUrlFlags.FNVAL_ALL_DASH_WITH_REMASTER)
+        if (response.code != CODE_BAD_REQUEST) return response.getResponseData()
+
+        remasterFlagRejected = true
+        logger.warn {
+            "playurl rejected the remaster flag (code=$CODE_BAD_REQUEST); " +
+                "falling back and disabling the flag for this process"
+        }
+        return request(PlayUrlFlags.FNVAL_ALL_DASH).getResponseData()
+    }
+
+    /**
+     * 获取番剧播放数据。
+     *
+     * DRM 番剧（响应里的 `is_drm`）在不声明 DRM 能力时，两个接口都只给到 720P 的明文流，
+     * 大会员也一样。两个接口的应对不同：
+     * - Web：请求里声明 DRM 能力，服务端即下发全清晰度的明文流，
+     *   见 [PlayUrlFlags.DRM_TECH_TYPE_WIDEVINE]
+     * - App：`PlayViewReq` 没有对应的字段，改为借用 Web 接口取流，见 [upgradeDrmFromWeb]
+     *
+     * @param requestRemaster 是否请求智能修复流（仅 Web 接口生效）。App gRPC 接口收到该标志位后的
+     *   行为没有验证过，而 gRPC 失败没有业务码可供回退，所以保持 `fnval=4048` 不变。
+     */
     suspend fun getPgcPlayData(
         aid: Long?,
         cid: Long?,
         epid: Int,
         preferCodec: CodeType = CodeType.NoCode,
         preferApiType: ApiType,
+        requestRemaster: Boolean = false,
     ): PlayData {
         logger.debug {
             "get pgc play data: " +
                 "[aid=$aid, cid=$cid, epid=$epid, preferCodec=$preferCodec, preferApiType=$preferApiType]"
         }
         return when (preferApiType) {
-            ApiType.Web -> {
-                val playUrlData =
-                    BiliHttpApi
-                        .getPgcVideoPlayUrlV2(
-                            av = aid,
-                            cid = cid,
-                            epid = epid,
-                            fnval = 4048,
-                            qn = 127,
-                            fnver = 0,
-                            fourk = 1,
-                        ).getResponseData()
+            ApiType.Web -> fetchPgcFromWeb(aid, cid, epid, requestRemaster)
 
-                PlayData.fromPlayUrlV2Data(playUrlData)
-            }
-
-            ApiType.App -> {
+            ApiType.App ->
                 withContext(Dispatchers.IO) {
-                    val codecTypes =
-                        listOf(
-                            CodeType.Code264,
-                            CodeType.Code265,
-                            CodeType.CodeAv1,
-                        )
-                    val replies =
-                        codecTypes
-                            .map { codecType ->
-                                val req =
-                                    playViewReq {
-                                        this.epid = epid.toLong()
-                                        cid?.let { this.cid = it }
-                                        qn = 127
-                                        fnver = 0
-                                        fnval = 4048
-                                        fourk = true
-                                        forceHost = 0
-                                        download = 0
-                                        preferCodecType = codecType.toPgcPlayUrlCodeType()
-                                    }
-                                async {
-                                    val playReply =
-                                        runCatching {
-                                            pgcPlayUrlStub?.playView(req)
-                                                ?: throw IllegalStateException("Pgc play url stub is not initialized")
-                                        }.onFailureExceptCancellation { error ->
-                                            // 单个编码失败不抛出：记下分类后的原因，交由上层按整体结果降级
-                                            logger.warn(classifiedGrpcError(error)) {
-                                                "get pgc play data failed: " +
-                                                    "[aid=$aid, cid=$cid, epid=$epid, codec=$codecType]"
-                                            }
-                                        }.getOrNull()
-                                    playReply
-                                }
-                            }.awaitAll()
-                    val result =
-                        replies
-                            .map {
-                                it?.let { PlayData.fromPgcPlayViewReply(it) }
-                            }.reduce { acc, playData ->
-                                acc?.let { playData?.let { acc + playData } ?: acc } ?: playData
-                            } ?: throw IllegalStateException("All codec types are failed to get play data")
-                    result
+                    fetchPgcFromApp(aid, cid, epid)
                 }
-            }
         }
+    }
+
+    /**
+     * 经 Web 接口取番剧播放数据。
+     *
+     * 请求始终声明 DRM 能力：DRM 番剧不声明只给到 720P，对普通番剧没有影响。
+     * 万一服务端因此下发了加密流——本端解不了密——退回不带声明的请求。
+     */
+    private suspend fun fetchPgcFromWeb(
+        aid: Long?,
+        cid: Long?,
+        epid: Int,
+        requestRemaster: Boolean,
+    ): PlayData {
+        var playUrlData = fetchPgcPlayUrl(aid, cid, epid, requestRemaster, declareDrm = true)
+        if (playUrlData.videoInfo.isDrmProtected) {
+            logger.warn { "pgc playurl returned DRM-protected streams; retrying without the DRM flag" }
+            playUrlData = fetchPgcPlayUrl(aid, cid, epid, requestRemaster, declareDrm = false)
+        }
+        return PlayData.fromPlayUrlV2Data(playUrlData)
+    }
+
+    /**
+     * 请求番剧播放地址（`/pgc/player/web/v2/playurl`）。
+     *
+     * @param declareDrm 是否声明 DRM 能力，见 [PlayUrlFlags.DRM_TECH_TYPE_WIDEVINE]
+     */
+    private suspend fun fetchPgcPlayUrl(
+        aid: Long?,
+        cid: Long?,
+        epid: Int,
+        requestRemaster: Boolean,
+        declareDrm: Boolean,
+    ): PlayUrlV2Data =
+        fetchWithRemasterFallback(requestRemaster) { fnval ->
+            BiliHttpApi.getPgcVideoPlayUrlV2(
+                av = aid,
+                cid = cid,
+                epid = epid,
+                fnval = fnval,
+                qn = 127,
+                fnver = 0,
+                fourk = 1,
+                drmTechType = if (declareDrm) PlayUrlFlags.DRM_TECH_TYPE_WIDEVINE else null,
+            )
+        }
+
+    /**
+     * 经 App gRPC 接口取番剧播放数据：按编码各请求一次后合并。
+     *
+     * DRM 番剧在这里只拿得到 720P，拿到后再借 Web 接口补全清晰度（见 [upgradeDrmFromWeb]）。
+     */
+    private suspend fun fetchPgcFromApp(
+        aid: Long?,
+        cid: Long?,
+        epid: Int,
+    ): PlayData {
+        val codecTypes =
+            listOf(
+                CodeType.Code264,
+                CodeType.Code265,
+                CodeType.CodeAv1,
+            )
+        val replies =
+            coroutineScope {
+                codecTypes
+                    .map { codecType ->
+                        val req =
+                            playViewReq {
+                                this.epid = epid.toLong()
+                                cid?.let { this.cid = it }
+                                qn = 127
+                                fnver = 0
+                                fnval = PlayUrlFlags.FNVAL_ALL_DASH
+                                fourk = true
+                                forceHost = 0
+                                download = 0
+                                preferCodecType = codecType.toPgcPlayUrlCodeType()
+                            }
+                        async {
+                            val playReply =
+                                runCatching {
+                                    pgcPlayUrlStub?.playView(req)
+                                        ?: throw IllegalStateException("Pgc play url stub is not initialized")
+                                }.onFailureExceptCancellation { error ->
+                                    // 单个编码失败不抛出：记下分类后的原因，交由上层按整体结果降级
+                                    logger.warn(classifiedGrpcError(error)) {
+                                        "get pgc play data failed: " +
+                                            "[aid=$aid, cid=$cid, epid=$epid, codec=$codecType]"
+                                    }
+                                }.getOrNull()
+                            playReply
+                        }
+                    }.awaitAll()
+            }
+        val playData =
+            replies
+                .map {
+                    it?.let { PlayData.fromPgcPlayViewReply(it) }
+                }.reduce { acc, playData ->
+                    acc?.let { playData?.let { acc + playData } ?: acc } ?: playData
+                } ?: throw IllegalStateException("All codec types are failed to get play data")
+
+        val isDrm = replies.any { it != null && it.business.isDrm }
+        val drmTechType = replies.firstOrNull { it != null }?.business?.drmTechType
+        logger.debug {
+            "pgc app play data: [isDrm=$isDrm, topQuality=${playData.topQuality}, drmTechType=$drmTechType]"
+        }
+        return if (isDrm) upgradeDrmFromWeb(aid, cid, epid, playData) else playData
+    }
+
+    /**
+     * DRM 番剧借用 Web 接口取全清晰度的流。
+     *
+     * App 接口对 DRM 番剧只给到 720P，而 `PlayViewReq` 没有可用的 DRM 声明字段；Web 接口声明后
+     * 下发的是明文流（见 [PlayUrlFlags.DRM_TECH_TYPE_WIDEVINE]）。只在 Web 的结果确实有更高
+     * 清晰度时采用。取不到（风控、网络等）不影响播放，保留 App 接口的结果。
+     *
+     * 不请求智能修复，原因同 [getPgcPlayData]。
+     */
+    private suspend fun upgradeDrmFromWeb(
+        aid: Long?,
+        cid: Long?,
+        epid: Int,
+        appPlayData: PlayData,
+    ): PlayData {
+        // 未登录时 Web 拿不到比 App 更高的清晰度，不必多一次请求
+        if (BiliHttpApi.sessData.isEmpty()) return appPlayData
+
+        val webPlayData =
+            runCatching { fetchPgcFromWeb(aid, cid, epid, requestRemaster = false) }
+                .onFailureExceptCancellation { error ->
+                    logger.warn(error) {
+                        "failed to fetch DRM pgc play data from the web api; " +
+                            "keeping the app-api result: [aid=$aid, cid=$cid, epid=$epid]"
+                    }
+                }.getOrNull()
+                ?: return appPlayData
+
+        val appTopQuality = appPlayData.topQuality ?: return appPlayData
+        val webTopQuality = webPlayData.topQuality ?: return appPlayData
+        logger.debug { "drm pgc play data: [appTopQuality=$appTopQuality, webTopQuality=$webTopQuality]" }
+        return if (webTopQuality > appTopQuality) webPlayData else appPlayData
     }
 
     suspend fun getSubtitle(
