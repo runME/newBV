@@ -65,8 +65,11 @@ class SeasonDetailViewModelTest {
         Dispatchers.resetMain()
     }
 
-    private fun createViewModel(seasonId: Long = 100L): SeasonDetailViewModel {
-        val savedStateHandle = SavedStateHandle(mapOf("seasonId" to seasonId))
+    private fun createViewModel(
+        seasonId: Long = 100L,
+        epid: Long? = null,
+    ): SeasonDetailViewModel {
+        val savedStateHandle = SavedStateHandle(mapOf("seasonId" to seasonId, "epid" to epid))
         return SeasonDetailViewModel(
             videoDetailRepository = videoDetailRepository,
             userRepository = userRepository,
@@ -141,6 +144,27 @@ class SeasonDetailViewModelTest {
             ),
         sections = emptyList(),
     )
+
+    /** 分集不在正片里、在附加分组里的那一集（epid 1003，cid 20003）。 */
+    private val sectionEpisode =
+        Episode(
+            id = 3,
+            aid = 10003L,
+            bvid = "BV10003",
+            cid = 20003L,
+            epid = 1003,
+            title = "特别篇",
+            longTitle = "SP1",
+            cover = "",
+            duration = 600,
+            dimension = Dimension(1920, 1080),
+        )
+
+    /** [fakeSeasonDetail] 加上一个只含 [sectionEpisode] 的附加分组。 */
+    private fun fakeSeasonDetailWithSection(progress: SeasonDetail.UserStatus.Progress? = null) =
+        fakeSeasonDetail(progress = progress).copy(
+            sections = listOf(Section(id = 1, title = "特别篇", episodes = listOf(sectionEpisode))),
+        )
 
     @Test
     fun `init loads season detail successfully`() =
@@ -279,6 +303,242 @@ class SeasonDetailViewModelTest {
                 val navEffect = effect as SeasonDetailUiEffect.NavigateToPlayer
                 assertThat(navEffect.aid).isEqualTo(10002L)
                 assertThat(navEffect.cid).isEqualTo(20002L)
+                assertThat(navEffect.epid).isEqualTo(1002)
+            }
+        }
+
+    // ------------------------------------------------------------------
+    // 经由分集 ID 进来（历史里的番剧条目、视频详情页转来）
+    // ------------------------------------------------------------------
+
+    @Test
+    fun `onPlay starts from the episode in the route when there is no local playback history`() =
+        runTest(testDispatcher) {
+            // 服务端记录停在第 1 集，而用户是点着第 2 集进来的
+            val detail =
+                fakeSeasonDetail(
+                    progress =
+                        SeasonDetail.UserStatus.Progress(
+                            lastEpId = 1001,
+                            lastEpIndex = "第1话",
+                            lastTime = 300,
+                        ),
+                )
+            coEvery { videoDetailRepository.getPgcVideoDetail(1002, null, any()) } returns detail
+
+            viewModel = createViewModel(seasonId = 0L, epid = 1002L)
+            advanceUntilIdle()
+
+            viewModel.uiEffect.test {
+                viewModel.onPlay()
+                advanceUntilIdle()
+
+                val navEffect = awaitItem() as SeasonDetailUiEffect.NavigateToPlayer
+                assertThat(navEffect.epid).isEqualTo(1002)
+                assertThat(navEffect.aid).isEqualTo(10002L)
+            }
+        }
+
+    @Test
+    fun `season detail drops the server progress time when the route points at another episode`() =
+        runTest(testDispatcher) {
+            val detail =
+                fakeSeasonDetail(
+                    progress =
+                        SeasonDetail.UserStatus.Progress(
+                            lastEpId = 1001,
+                            lastEpIndex = "第1话",
+                            lastTime = 300,
+                        ),
+                )
+            coEvery { videoDetailRepository.getPgcVideoDetail(any(), any(), any()) } returns detail
+
+            viewModel = createViewModel(seasonId = 0L, epid = 1002L)
+            advanceUntilIdle()
+
+            // 第 1 集看到 5 分钟，不能把这段进度套到用户点进来的第 2 集上
+            assertThat(viewModel.uiState.value.historyLastPlayedCid).isEqualTo(20002L)
+            assertThat(viewModel.uiState.value.historyLastPlayedTime).isEqualTo(0)
+        }
+
+    @Test
+    fun `season detail keeps the server progress time when the route points at the same episode`() =
+        runTest(testDispatcher) {
+            val detail =
+                fakeSeasonDetail(
+                    progress =
+                        SeasonDetail.UserStatus.Progress(
+                            lastEpId = 1002,
+                            lastEpIndex = "第2话",
+                            lastTime = 300,
+                        ),
+                )
+            coEvery { videoDetailRepository.getPgcVideoDetail(any(), any(), any()) } returns detail
+
+            viewModel = createViewModel(seasonId = 0L, epid = 1002L)
+            advanceUntilIdle()
+
+            assertThat(viewModel.uiState.value.historyLastPlayedCid).isEqualTo(20002L)
+            assertThat(viewModel.uiState.value.historyLastPlayedTime).isEqualTo(300)
+        }
+
+    @Test
+    fun `season detail finds the episode in the route among the extra sections`() =
+        runTest(testDispatcher) {
+            coEvery { videoDetailRepository.getPgcVideoDetail(any(), any(), any()) } returns
+                fakeSeasonDetailWithSection()
+
+            // PV、特别篇这类分集不在正片列表里，续播位置要在附加分组里找
+            viewModel = createViewModel(seasonId = 0L, epid = 1003L)
+            advanceUntilIdle()
+
+            assertThat(viewModel.uiState.value.historyLastPlayedCid).isEqualTo(20003L)
+        }
+
+    @Test
+    fun `season detail finds the episode of the server progress among the extra sections`() =
+        runTest(testDispatcher) {
+            coEvery { videoDetailRepository.getPgcVideoDetail(any(), any(), any()) } returns
+                fakeSeasonDetailWithSection(
+                    progress =
+                        SeasonDetail.UserStatus.Progress(
+                            lastEpId = 1003,
+                            lastEpIndex = "特别篇",
+                            lastTime = 300,
+                        ),
+                )
+
+            viewModel = createViewModel(seasonId = 100L)
+            advanceUntilIdle()
+
+            assertThat(viewModel.uiState.value.historyLastPlayedCid).isEqualTo(20003L)
+            assertThat(viewModel.uiState.value.historyLastPlayedTime).isEqualTo(300)
+        }
+
+    @Test
+    fun `onPlay resumes an episode in the extra sections`() =
+        runTest(testDispatcher) {
+            coEvery { videoDetailRepository.getPgcVideoDetail(any(), any(), any()) } returns
+                fakeSeasonDetailWithSection()
+
+            viewModel = createViewModel(seasonId = 0L, epid = 1003L)
+            advanceUntilIdle()
+
+            viewModel.uiEffect.test {
+                viewModel.onPlay()
+                advanceUntilIdle()
+
+                val navEffect = awaitItem() as SeasonDetailUiEffect.NavigateToPlayer
+                assertThat(navEffect.epid).isEqualTo(1003)
+                assertThat(navEffect.cid).isEqualTo(20003L)
+            }
+        }
+
+    @Test
+    fun `season detail adopts a shared playback history of an episode in the extra sections`() =
+        runTest(testDispatcher) {
+            coEvery { videoDetailRepository.getPgcVideoDetail(any(), any(), any()) } returns
+                fakeSeasonDetailWithSection()
+
+            viewModel = createViewModel(seasonId = 100L)
+            advanceUntilIdle()
+
+            sharedState.value = VideoSharedState(aid = 10003L, lastPlayedCid = 20003L, lastPlayedTime = 45)
+            advanceUntilIdle()
+
+            assertThat(viewModel.uiState.value.historyLastPlayedCid).isEqualTo(20003L)
+            assertThat(viewModel.uiState.value.historyLastPlayedTime).isEqualTo(45)
+        }
+
+    @Test
+    fun `onPlay resumes the local playback history over the episode in the route`() =
+        runTest(testDispatcher) {
+            val detail = fakeSeasonDetail(progress = null)
+            // 详情压到订阅之后才回来。真机上订阅先建立（那时详情还是空的）、记录之后不再变化，
+            // 只靠订阅收不到它；测试调度器下若让详情立刻返回，订阅时的初始值正好能命中，测不出这一点
+            val response = CompletableDeferred<SeasonDetail>()
+            coEvery { videoDetailRepository.getPgcVideoDetail(any(), any(), any()) } coAnswers {
+                response.await()
+            }
+            // 打开这一页之前，视频详情页已经把这一季第 1 集的稿件历史写了进去
+            sharedState.value = VideoSharedState(aid = 10001L, lastPlayedCid = 20001L, lastPlayedTime = 120)
+
+            viewModel = createViewModel(seasonId = 0L, epid = 1002L)
+            // 详情还挂着时只能 runCurrent：advanceUntilIdle 会把虚拟时间推过超时，请求就被取消了
+            testScheduler.runCurrent()
+            response.complete(detail)
+            advanceUntilIdle()
+
+            assertThat(viewModel.uiState.value.historyLastPlayedCid).isEqualTo(20001L)
+            assertThat(viewModel.uiState.value.historyLastPlayedTime).isEqualTo(120)
+
+            viewModel.uiEffect.test {
+                viewModel.onPlay()
+                advanceUntilIdle()
+
+                val navEffect = awaitItem() as SeasonDetailUiEffect.NavigateToPlayer
+                assertThat(navEffect.epid).isEqualTo(1001)
+            }
+        }
+
+    @Test
+    fun `season detail ignores a shared playback history that is not from this season`() =
+        runTest(testDispatcher) {
+            val detail = fakeSeasonDetail(progress = null)
+            val response = CompletableDeferred<SeasonDetail>()
+            coEvery { videoDetailRepository.getPgcVideoDetail(any(), any(), any()) } coAnswers {
+                response.await()
+            }
+            sharedState.value = VideoSharedState(aid = 555L, lastPlayedCid = 77777L, lastPlayedTime = 120)
+
+            viewModel = createViewModel(seasonId = 100L)
+            testScheduler.runCurrent()
+            response.complete(detail)
+            advanceUntilIdle()
+
+            assertThat(viewModel.uiState.value.historyLastPlayedCid).isEqualTo(0L)
+        }
+
+    @Test
+    fun `onPlay falls back to the first episode when the episode in the route is not in this season`() =
+        runTest(testDispatcher) {
+            val detail = fakeSeasonDetail(progress = null)
+            coEvery { videoDetailRepository.getPgcVideoDetail(any(), any(), any()) } returns detail
+
+            viewModel = createViewModel(seasonId = 0L, epid = 9999L)
+            advanceUntilIdle()
+
+            viewModel.uiEffect.test {
+                viewModel.onPlay()
+                advanceUntilIdle()
+
+                val navEffect = awaitItem() as SeasonDetailUiEffect.NavigateToPlayer
+                assertThat(navEffect.epid).isEqualTo(1001)
+            }
+        }
+
+    @Test
+    fun `onPlay falls back to the server progress when the episode in the route is not in this season`() =
+        runTest(testDispatcher) {
+            val detail =
+                fakeSeasonDetail(
+                    progress =
+                        SeasonDetail.UserStatus.Progress(
+                            lastEpId = 1002,
+                            lastEpIndex = "第2话",
+                            lastTime = 300,
+                        ),
+                )
+            coEvery { videoDetailRepository.getPgcVideoDetail(any(), any(), any()) } returns detail
+
+            viewModel = createViewModel(seasonId = 0L, epid = 9999L)
+            advanceUntilIdle()
+
+            viewModel.uiEffect.test {
+                viewModel.onPlay()
+                advanceUntilIdle()
+
+                val navEffect = awaitItem() as SeasonDetailUiEffect.NavigateToPlayer
                 assertThat(navEffect.epid).isEqualTo(1002)
             }
         }
@@ -570,5 +830,52 @@ class SeasonDetailViewModelTest {
             assertThat(slot.captured[1].cid).isEqualTo(20002L)
             assertThat(slot.captured[1].epid).isEqualTo(1002)
             assertThat(slot.captured[1].seasonId).isEqualTo(100)
+        }
+
+    @Test
+    fun `onPlayEpisode hands the player episode titles that carry the episode names`() =
+        runTest(testDispatcher) {
+            // 番剧接口在有完整标题时把 title 给成纯序号；照搬的话播放器的选集列表里只有 1、2、3
+            val first =
+                Episode(
+                    id = 1,
+                    aid = 10001L,
+                    bvid = "BV10001",
+                    cid = 20001L,
+                    epid = 1001,
+                    title = "1",
+                    longTitle = "神峰奇遇",
+                    cover = "",
+                    duration = 1440,
+                    dimension = null,
+                )
+            val second =
+                first.copy(
+                    id = 2,
+                    aid = 10002L,
+                    bvid = "BV10002",
+                    cid = 20002L,
+                    epid = 1002,
+                    title = "2",
+                    longTitle = "七色葫芦",
+                )
+            coEvery { videoDetailRepository.getPgcVideoDetail(any(), any(), any()) } returns
+                fakeSeasonDetail().copy(episodes = listOf(first, second))
+
+            viewModel = createViewModel(seasonId = 100L)
+            advanceUntilIdle()
+
+            viewModel.uiEffect.test {
+                viewModel.onPlayEpisode(second)
+                advanceUntilIdle()
+
+                val navEffect = awaitItem() as SeasonDetailUiEffect.NavigateToPlayer
+                // 播放器顶部的标题也来自这里
+                assertThat(navEffect.title).isEqualTo("2 七色葫芦")
+            }
+
+            val slot = slot<List<VideoListItem>>()
+            verify { videoInfoRepository.updateVideoList(capture(slot)) }
+            assertThat(slot.captured.map { it.title }).containsExactly("1 神峰奇遇", "2 七色葫芦").inOrder()
         }
 }

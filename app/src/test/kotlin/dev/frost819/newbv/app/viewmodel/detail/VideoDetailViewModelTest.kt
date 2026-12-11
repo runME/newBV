@@ -766,6 +766,107 @@ class VideoDetailViewModelTest {
             assertThat(viewModel.uiState.value.detail).isNotNull()
         }
 
+    // ------------------------------------------------------------------
+    // 番剧的一集：换成番剧详情页
+    // ------------------------------------------------------------------
+
+    @Test
+    fun `loadVideoDetail of a bangumi episode swaps the page for the season page`() =
+        runTest(testDispatcher) {
+            coEvery { videoDetailRepository.getVideoDetail(any(), any(), any()) } returns
+                fakeVideoDetail()
+                    .copy(redirectToEp = true, epid = 2008927, redirectsToBangumi = true)
+
+            viewModel = createViewModel()
+            advanceUntilIdle()
+
+            assertThat(viewModel.uiState.value.seasonEpid).isEqualTo(2008927)
+            assertThat(viewModel.uiState.value.loading).isFalse()
+        }
+
+    @Test
+    fun `loadVideoDetail of a bangumi episode does not fetch what only the video page needs`() =
+        runTest(testDispatcher) {
+            coEvery { Prefs.isLogin } returns true
+            coEvery { videoDetailRepository.getVideoDetail(any(), any(), any()) } returns
+                fakeVideoDetail()
+                    .copy(redirectToEp = true, epid = 2008927, redirectsToBangumi = true)
+
+            viewModel = createViewModel()
+            advanceUntilIdle()
+
+            // 页面马上要换成番剧详情页
+            coVerify(exactly = 0) { favoriteRepository.getAllFavoriteFolderMetadataList(any(), any(), any(), any()) }
+            coVerify(exactly = 0) { userRepository.checkIsFollowing(any()) }
+        }
+
+    @Test
+    fun `loadVideoDetail of a plain upload keeps the video detail page`() =
+        runTest(testDispatcher) {
+            coEvery { videoDetailRepository.getVideoDetail(any(), any(), any()) } returns fakeVideoDetail()
+
+            viewModel = createViewModel()
+            advanceUntilIdle()
+
+            assertThat(viewModel.uiState.value.seasonEpid).isNull()
+            assertThat(viewModel.uiState.value.detail).isNotNull()
+        }
+
+    @Test
+    fun `loadVideoDetail of a course episode keeps the video detail page`() =
+        runTest(testDispatcher) {
+            // 课程同样重定向到带分集 ID 的页面，但番剧详情页打不开它
+            coEvery { videoDetailRepository.getVideoDetail(any(), any(), any()) } returns
+                fakeVideoDetail().copy(redirectToEp = true, epid = 123, redirectsToBangumi = false)
+
+            viewModel = createViewModel()
+            advanceUntilIdle()
+
+            assertThat(viewModel.uiState.value.seasonEpid).isNull()
+            assertThat(viewModel.uiState.value.detail).isNotNull()
+        }
+
+    @Test
+    fun `loadVideoDetail of a bangumi redirect without an episode id keeps the video detail page`() =
+        runTest(testDispatcher) {
+            coEvery { videoDetailRepository.getVideoDetail(any(), any(), any()) } returns
+                fakeVideoDetail().copy(redirectToEp = true, redirectsToBangumi = true)
+
+            viewModel = createViewModel()
+            advanceUntilIdle()
+
+            assertThat(viewModel.uiState.value.seasonEpid).isNull()
+        }
+
+    @Test
+    fun `loadVideoDetail of a bangumi episode that fails leaves the page on the error screen`() =
+        runTest(testDispatcher) {
+            coEvery { videoDetailRepository.getVideoDetail(any(), any(), any()) } throws IOException("network error")
+
+            viewModel = createViewModel()
+            advanceUntilIdle()
+
+            // 跳走之前页面不渲染详情内容；没跳成就得回到错误页，不能一直转圈
+            assertThat(viewModel.uiState.value.seasonEpid).isNull()
+            assertThat(viewModel.uiState.value.error).isTrue()
+        }
+
+    @Test
+    fun `loadVideoDetail retry that reveals a bangumi episode swaps the page for the season page`() =
+        runTest(testDispatcher) {
+            coEvery { videoDetailRepository.getVideoDetail(any(), any(), any()) } throws IOException("network error")
+
+            viewModel = createViewModel()
+            advanceUntilIdle()
+
+            coEvery { videoDetailRepository.getVideoDetail(any(), any(), any()) } returns
+                fakeVideoDetail().copy(redirectToEp = true, epid = 7, redirectsToBangumi = true)
+            viewModel.loadVideoDetail()
+            advanceUntilIdle()
+
+            assertThat(viewModel.uiState.value.seasonEpid).isEqualTo(7)
+        }
+
     @Test
     fun `toggleLike is no-op when detail is null`() =
         runTest(testDispatcher) {

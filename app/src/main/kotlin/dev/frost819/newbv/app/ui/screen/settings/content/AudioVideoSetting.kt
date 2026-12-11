@@ -30,6 +30,7 @@ import dev.frost819.newbv.data.datastore.PlaySpeed
 import dev.frost819.newbv.data.datastore.Prefs
 import dev.frost819.newbv.data.datastore.Resolution
 import dev.frost819.newbv.data.datastore.VideoCodec
+import dev.frost819.newbv.data.datastore.VideoEnhanceMode
 
 /**
  * 音视频设置页。
@@ -57,6 +58,10 @@ fun AudioVideoSetting(modifier: Modifier = Modifier) {
     var enableSoftwareVideoDecoder by remember { mutableStateOf(Prefs.enableSoftwareVideoDecoder) }
     var showPlayerDebugInfo by remember { mutableStateOf(Prefs.showPlayerDebugInfo) }
     var autoSelectCdn by remember { mutableStateOf(Prefs.autoSelectCdn) }
+    var preferRemaster by remember { mutableStateOf(Prefs.preferRemaster) }
+    var videoEnhanceMode by remember { mutableStateOf(Prefs.videoEnhanceMode) }
+
+    var showVideoEnhanceModeDialog by remember { mutableStateOf(false) }
 
     Column(
         modifier =
@@ -110,6 +115,20 @@ fun AudioVideoSetting(modifier: Modifier = Modifier) {
                 enableSoftwareVideoDecoder = it
                 Prefs.enableSoftwareVideoDecoder = it
             },
+        )
+        SettingSwitchListItem(
+            title = "优先播放智能修复",
+            supportText = "服务端修复后的独立清晰度（需大会员）；不超过默认分辨率时自动选用",
+            checked = preferRemaster,
+            onCheckedChange = {
+                preferRemaster = it
+                Prefs.preferRemaster = it
+            },
+        )
+        SettingListItem(
+            title = "画质增强",
+            supportText = "当前：${videoEnhanceMode.displayName}。用 GPU 放大并锐化，可能使电视自带的运动补偿失效",
+            onClick = { showVideoEnhanceModeDialog = true },
         )
         SettingSwitchListItem(
             title = "播放器调试信息",
@@ -191,6 +210,19 @@ fun AudioVideoSetting(modifier: Modifier = Modifier) {
             onSelect = {
                 Prefs.actionAfterPlay = it
                 selectedActionAfterPlay = it
+            },
+            getDisplayName = { it.displayName },
+        )
+    }
+
+    if (showVideoEnhanceModeDialog) {
+        OptionDialog(
+            options = VideoEnhanceMode.entries.toTypedArray(),
+            selectedOption = videoEnhanceMode,
+            onDismiss = { showVideoEnhanceModeDialog = false },
+            onSelect = {
+                Prefs.videoEnhanceMode = it
+                videoEnhanceMode = it
             },
             getDisplayName = { it.displayName },
         )

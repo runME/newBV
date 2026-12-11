@@ -5,7 +5,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dev.frost819.newbv.app.data.VideoInfoRepository
-import dev.frost819.newbv.app.entity.player.VideoListItem
+import dev.frost819.newbv.app.entity.player.toVideoListItems
 import dev.frost819.newbv.app.viewmodel.common.SingleFlightGuard
 import dev.frost819.newbv.app.viewmodel.common.launchSingleFlight
 import dev.frost819.newbv.biliapi.entity.ApiType
@@ -146,14 +146,7 @@ class SeasonDetailViewModel
                                 seasonId = seasonId.takeIf { it != 0 },
                                 preferApiType = prefApiType(),
                             )
-                        _uiState.update {
-                            it.copy(
-                                seasonDetail = detail,
-                                isFollowing = detail.userStatus.follow,
-                                historyLastPlayedCid = serverLastPlayedCid(detail),
-                                historyLastPlayedTime = detail.userStatus.progress?.lastTime ?: 0,
-                            )
-                        }
+                        applyLoadedSeason(detail)
                     }
                 }.onFailureExceptCancellation { error ->
                     logger.error(error) { "Failed to load season detail: seasonId=$seasonId, epid=$epid" }
@@ -213,8 +206,7 @@ class SeasonDetailViewModel
         /**
          * 点击播放按钮。
          *
-         * 优先续播本地记录的最近分集（本会话内刚播放过的），
-         * 其次使用服务端观看记录，最后播放第一集。
+         * 续播 [SeasonDetailUiState.historyLastPlayedCid] 对应的分集，没有记录时播放第一集。
          */
         fun onPlay() {
             val detail = _uiState.value.seasonDetail ?: return
@@ -223,15 +215,6 @@ class SeasonDetailViewModel
             if (lastCid != 0L) {
                 findEpisodeByCid(detail, lastCid)?.let {
                     emitNavigateToPlayer(it)
-                    return
-                }
-            }
-
-            val progress = detail.userStatus.progress
-            if (progress != null) {
-                val lastEp = findEpisodeById(detail, progress.lastEpId)
-                if (lastEp != null) {
-                    emitNavigateToPlayer(lastEp)
                     return
                 }
             }
@@ -265,14 +248,7 @@ class SeasonDetailViewModel
                                 seasonId = targetSeasonId,
                                 preferApiType = prefApiType(),
                             )
-                        _uiState.update {
-                            it.copy(
-                                seasonDetail = detail,
-                                isFollowing = detail.userStatus.follow,
-                                historyLastPlayedCid = serverLastPlayedCid(detail),
-                                historyLastPlayedTime = detail.userStatus.progress?.lastTime ?: 0,
-                            )
-                        }
+                        applyLoadedSeason(detail)
                     }
                 }.onFailureExceptCancellation { error ->
                     logger.error(error) { "Failed to switch season: $targetSeasonId" }
@@ -288,57 +264,69 @@ class SeasonDetailViewModel
             }
         }
 
-        /**
-         * 在正片和附加分集中查找指定 epid 的分集。
-         */
+        /** 在正片和附加分集中查找指定 epid 的分集。 */
         private fun findEpisodeById(
             detail: SeasonDetail,
             epId: Int,
-        ): Episode? {
-            detail.episodes.forEach { if (it.epid == epId) return it }
-            detail.sections.forEach { section ->
-                section.episodes.forEach { if (it.epid == epId) return it }
-            }
-            return null
-        }
+        ): Episode? = detail.allEpisodes.firstOrNull { it.epid == epId }
 
         /** 在正片和附加分集中查找指定 cid 的分集。 */
         private fun findEpisodeByCid(
             detail: SeasonDetail,
             cid: Long,
-        ): Episode? {
-            detail.episodes.firstOrNull { it.cid == cid }?.let { return it }
-            detail.sections.forEach { section ->
-                section.episodes.firstOrNull { it.cid == cid }?.let { return it }
-            }
-            return null
-        }
+        ): Episode? = detail.allEpisodes.firstOrNull { it.cid == cid }
 
         /** 判断 cid 是否属于本季的某个分集。 */
         private fun containsCid(
             detail: SeasonDetail,
             cid: Long,
-        ): Boolean = findEpisodeByCid(detail, cid) != null
+        ): Boolean = detail.allEpisodes.any { it.cid == cid }
 
         /** 服务端观看记录对应的分集 cid；无记录或找不到时为 0。 */
         private fun serverLastPlayedCid(detail: SeasonDetail): Long =
             detail.userStatus.progress?.let { findEpisodeById(detail, it.lastEpId)?.cid } ?: 0L
 
+        /**
+         * 写入加载成功的番剧详情，并定下续播位置（[SeasonDetailUiState.historyLastPlayedCid]）。
+         *
+         * 经由分集 ID 进来时（历史里的番剧条目、视频详情页转来）取用户点的那一集，否则取服务端观看记录——
+         * 用户是点着这一集进来的，服务端记录未必与它一致。
+         * 共享的播放记录（[VideoInfoRepository.videoSharedState]）属于这一季时再覆盖它：那是本会话内
+         * 播放器刚写入的，或者视频详情页跳转前写入的稿件历史。对它的订阅只在记录变化时触发，
+         * 而记录可能早于订阅就写好了，所以这里主动读一次当前值。
+         */
+        private fun applyLoadedSeason(detail: SeasonDetail) {
+            val serverCid = serverLastPlayedCid(detail)
+            val resumeCid =
+                epid?.let { epId -> findEpisodeById(detail, epId)?.cid }
+                    ?: serverCid
+            _uiState.update {
+                it.copy(
+                    seasonDetail = detail,
+                    isFollowing = detail.userStatus.follow,
+                    historyLastPlayedCid = resumeCid,
+                    // 续播的仍是服务端记录的那一集时才用得上它的进度，别的集的进度不能套过来
+                    historyLastPlayedTime =
+                        detail.userStatus.progress
+                            ?.takeIf { resumeCid == serverCid }
+                            ?.lastTime ?: 0,
+                )
+            }
+
+            val shared = videoInfoRepository.videoSharedState.value ?: return
+            if (shared.lastPlayedCid == 0L || !containsCid(detail, shared.lastPlayedCid)) return
+            _uiState.update {
+                it.copy(
+                    historyLastPlayedCid = shared.lastPlayedCid,
+                    historyLastPlayedTime = shared.lastPlayedTime,
+                )
+            }
+        }
+
         private fun emitNavigateToPlayer(episode: Episode) {
             // 与 UGC 详情页一致：跳转播放器前填充播放列表，使播放器内选集列表可用
             _uiState.value.seasonDetail?.let { detail ->
-                val episodeList =
-                    (detail.episodes + detail.sections.flatMap { it.episodes })
-                        .map { ep ->
-                            VideoListItem(
-                                aid = ep.aid,
-                                cid = ep.cid,
-                                epid = ep.epid,
-                                seasonId = detail.seasonId,
-                                title = ep.title,
-                            )
-                        }
-                videoInfoRepository.updateVideoList(episodeList)
+                videoInfoRepository.updateVideoList(detail.toVideoListItems())
             }
 
             viewModelScope.launch {
@@ -346,7 +334,7 @@ class SeasonDetailViewModel
                     SeasonDetailUiEffect.NavigateToPlayer(
                         aid = episode.aid,
                         cid = episode.cid,
-                        title = episode.title,
+                        title = episode.displayTitle,
                         cover = episode.cover,
                         epid = episode.epid,
                     ),

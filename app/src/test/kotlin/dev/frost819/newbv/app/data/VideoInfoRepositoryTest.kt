@@ -10,6 +10,9 @@ import dev.frost819.newbv.biliapi.entity.video.RelatedVideo
 import dev.frost819.newbv.biliapi.entity.video.UserActions
 import dev.frost819.newbv.biliapi.entity.video.VideoDetail
 import dev.frost819.newbv.biliapi.entity.video.VideoPage
+import dev.frost819.newbv.biliapi.entity.video.season.Episode
+import dev.frost819.newbv.biliapi.entity.video.season.SeasonDetail
+import dev.frost819.newbv.biliapi.entity.video.season.Section
 import dev.frost819.newbv.biliapi.repositories.VideoDetailRepository
 import io.mockk.coEvery
 import io.mockk.coVerify
@@ -19,6 +22,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runCurrent
@@ -375,6 +379,25 @@ class VideoInfoRepositoryTest {
         }
 
     @Test
+    fun `updateUgcPages does not hang the pages of a collection upload under its first episode`() =
+        runTest(testDispatcher) {
+            // 老番的合集稿件与第 1 集共用 aid（【合集】葫芦兄弟）：播到它时详情里带着全季的分 P。
+            // 挂到第 1 集下面的话，选集面板里它下面会多出一份与整季分集重复的分 P
+            repository.updateVideoList(
+                listOf(
+                    VideoListItem(aid = 1, cid = 10, title = "1 神峰奇遇", epid = 100, seasonId = 2514),
+                    VideoListItem(aid = 2, cid = 20, title = "2 七色葫芦", epid = 101, seasonId = 2514),
+                ),
+            )
+            repository.updateVideoDetail(fakeVideoDetail(aid = 1, pages = twoPages()))
+
+            repository.updateUgcPages(preferApiType = ApiType.Web)
+            advanceUntilIdle()
+
+            assertThat(repository.videoList.value[0].ugcPages).isNull()
+        }
+
+    @Test
     fun `updateUgcPages does not request the same video twice`() =
         runTest(testDispatcher) {
             repository.updateVideoList(
@@ -486,6 +509,151 @@ class VideoInfoRepositoryTest {
             // 取消后不再发起剩余请求，列表保持原样
             coVerify(exactly = 3) { videoDetailRepository.getUgcPages(any(), any()) }
             assertThat(repository.videoList.value.all { it.ugcPages == null }).isTrue()
+        }
+
+    // ── getPgcEpisodes ───────────────────────────────────────────────
+
+    private fun fakeEpisode(
+        id: Int,
+        aid: Long,
+        cid: Long,
+        title: String = "$id",
+        longTitle: String = "第${id}集",
+    ) = Episode(
+        id = id,
+        aid = aid,
+        bvid = "BV$id",
+        cid = cid,
+        epid = id * 100,
+        title = title,
+        longTitle = longTitle,
+        cover = "",
+        duration = 1440,
+        dimension = null,
+    )
+
+    private fun fakeSeasonDetail(
+        episodes: List<Episode>,
+        sections: List<Section> = emptyList(),
+        seasonId: Int = 2514,
+    ) = SeasonDetail(
+        title = "葫芦兄弟",
+        styles = emptyList(),
+        cover = "",
+        description = "",
+        subType = 4,
+        seasonId = seasonId,
+        userStatus = SeasonDetail.UserStatus(follow = false, pay = false),
+        publish = SeasonDetail.Publish(isPublished = true, publishDate = ""),
+        newEpDesc = "",
+        episodes = episodes,
+        sections = sections,
+    )
+
+    @Test
+    fun `getPgcEpisodes returns main and extra episodes with display titles`() =
+        runTest(testDispatcher) {
+            val pv = fakeEpisode(id = 9, aid = 900L, cid = 9000L, title = "预告", longTitle = "")
+            coEvery { videoDetailRepository.getPgcVideoDetail(any(), any(), any()) } returns
+                fakeSeasonDetail(
+                    episodes = listOf(fakeEpisode(1, 100L, 1000L), fakeEpisode(2, 200L, 2000L)),
+                    sections = listOf(Section(id = 5, title = "PV", episodes = listOf(pv))),
+                )
+
+            val items = repository.getPgcEpisodes(epid = 100, preferApiType = ApiType.Web)
+
+            // 番剧接口的 title 只是序号，选集列表里要带上完整标题
+            assertThat(items)
+                .containsExactly(
+                    VideoListItem(aid = 100L, cid = 1000L, epid = 100, seasonId = 2514, title = "1 第1集"),
+                    VideoListItem(aid = 200L, cid = 2000L, epid = 200, seasonId = 2514, title = "2 第2集"),
+                    VideoListItem(aid = 900L, cid = 9000L, epid = 900, seasonId = 2514, title = "预告"),
+                ).inOrder()
+            coVerify(exactly = 1) {
+                videoDetailRepository.getPgcVideoDetail(
+                    epid = 100,
+                    seasonId = null,
+                    preferApiType = ApiType.Web,
+                )
+            }
+        }
+
+    @Test
+    fun `getPgcEpisodes passes the preferred api type`() =
+        runTest(testDispatcher) {
+            coEvery { videoDetailRepository.getPgcVideoDetail(any(), any(), any()) } returns
+                fakeSeasonDetail(episodes = listOf(fakeEpisode(1, 100L, 1000L)))
+
+            repository.getPgcEpisodes(epid = 100, preferApiType = ApiType.App)
+
+            coVerify(exactly = 1) {
+                videoDetailRepository.getPgcVideoDetail(
+                    epid = 100,
+                    seasonId = null,
+                    preferApiType = ApiType.App,
+                )
+            }
+        }
+
+    @Test
+    fun `getPgcEpisodes returns null when the request fails`() =
+        runTest(testDispatcher) {
+            // 取不到整季分集只意味着没有选集列表，不能影响播放
+            coEvery { videoDetailRepository.getPgcVideoDetail(any(), any(), any()) } throws
+                RuntimeException("risk control")
+
+            assertThat(repository.getPgcEpisodes(epid = 100, preferApiType = ApiType.Web)).isNull()
+        }
+
+    @Test
+    fun `getPgcEpisodes returns null when the season has no episodes`() =
+        runTest(testDispatcher) {
+            // 空列表不能拿去替换播放列表，否则当前这一集也从选集里消失
+            coEvery { videoDetailRepository.getPgcVideoDetail(any(), any(), any()) } returns
+                fakeSeasonDetail(episodes = emptyList())
+
+            assertThat(repository.getPgcEpisodes(epid = 100, preferApiType = ApiType.Web)).isNull()
+        }
+
+    @Test
+    fun `getPgcEpisodes gives up when the request does not return in time`() =
+        runTest(testDispatcher) {
+            coEvery { videoDetailRepository.getPgcVideoDetail(any(), any(), any()) } coAnswers {
+                CompletableDeferred<SeasonDetail>().await()
+            }
+            // 哨兵：区分「还没返回」和「返回了 null」
+            val pending = listOf(VideoListItem(aid = -1, cid = -1, title = "pending"))
+            var result: List<VideoListItem>? = pending
+
+            val job = launch { result = repository.getPgcEpisodes(epid = 100, preferApiType = ApiType.Web) }
+            runCurrent()
+            assertThat(result).isEqualTo(pending)
+
+            advanceTimeBy(10_000L)
+            runCurrent()
+
+            assertThat(result).isNull()
+            job.join()
+        }
+
+    @Test
+    fun `getPgcEpisodes is cancelled together with the caller`() =
+        runTest(testDispatcher) {
+            coEvery { videoDetailRepository.getPgcVideoDetail(any(), any(), any()) } coAnswers {
+                CompletableDeferred<SeasonDetail>().await()
+            }
+
+            var returned = false
+            val job =
+                launch {
+                    repository.getPgcEpisodes(epid = 100, preferApiType = ApiType.Web)
+                    returned = true
+                }
+            runCurrent()
+            job.cancelAndJoin()
+
+            // 取消必须原样抛出：被吞成 null 的话调用方会把它当成「没有分集」继续往下走
+            assertThat(returned).isFalse()
         }
 
     // ── updateHistory ────────────────────────────────────────────────

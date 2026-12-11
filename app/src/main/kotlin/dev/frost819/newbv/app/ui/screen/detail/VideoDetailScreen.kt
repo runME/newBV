@@ -83,6 +83,7 @@ import dev.frost819.newbv.app.ui.navigation.UserSpaceRoute
 import dev.frost819.newbv.app.ui.navigation.VideoDetailRoute
 import dev.frost819.newbv.app.ui.navigation.VideoPlayerRoute
 import dev.frost819.newbv.app.ui.navigation.navigateFromVideoCard
+import dev.frost819.newbv.app.ui.navigation.navigateToSeasonFromVideoDetail
 import dev.frost819.newbv.app.ui.navigation.navigateToVideoPlayer
 import dev.frost819.newbv.app.util.ToastUtils
 import dev.frost819.newbv.app.util.toWanString
@@ -145,14 +146,22 @@ private fun VideoDetailScreen(
                 is VideoDetailUiEffect.ShowToast -> {
                     ToastUtils.show(context, effect.message)
                 }
-                is VideoDetailUiEffect.NavigateToSeason -> {
-                    // TODO(实现 PGC 番剧详情页跳转)
-                }
             }
         }
     }
 
+    // 稿件本身是番剧的一集：换成番剧详情页。用状态而不是一次性事件来驱动，
+    // 页面在后台被重建时事件会丢，那之后就一直停在上面的转圈上
+    val seasonEpid = state.seasonEpid
+    LaunchedEffect(seasonEpid) {
+        if (seasonEpid != null) {
+            navController.navigateToSeasonFromVideoDetail(epid = seasonEpid)
+        }
+    }
+
     when {
+        // 马上要换成番剧详情页：跳走之前不渲染这一集
+        state.seasonEpid != null -> LoadingScreen()
         state.loading && state.detail == null -> LoadingScreen()
         state.error && state.detail == null -> {
             ErrorScreen(

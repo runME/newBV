@@ -244,7 +244,7 @@ private fun SeasonDetailContent(
             entries = dialogEpisodes,
             pageSize = SEASON_EPISODE_DIALOG_PAGE_SIZE,
             keyOf = { it.id },
-            titleOf = { it.title },
+            titleOf = { it.displayTitle },
             durationOf = { it.duration },
             playedOf = { episode ->
                 // 仅记录最近一次观看的分集进度，其余分集无单集进度
@@ -505,7 +505,7 @@ private fun SeasonEpisodeRow(
                                 modifier = Modifier.size(20.dp),
                             )
                             Text(
-                                text = "上次播放到：${lastEpisode.title}",
+                                text = "上次播放到：${lastEpisode.displayTitle}",
                                 style = MaterialTheme.typography.labelSmall,
                             )
                         }
@@ -616,7 +616,7 @@ private fun EpisodeCard(
         }
         Spacer(modifier = Modifier.height(4.dp))
         Text(
-            text = episode.title,
+            text = episode.displayTitle,
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurface,
             maxLines = 2,

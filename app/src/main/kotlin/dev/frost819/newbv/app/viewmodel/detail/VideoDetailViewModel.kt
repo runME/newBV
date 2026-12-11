@@ -50,6 +50,7 @@ private const val LOAD_TIMEOUT_MS = 15_000L
  * @property videoFavoriteFolderIds 视频已加入的收藏夹 ID 集合。
  * @property historyLastPlayedCid 播放器返回后的历史进度 CID。
  * @property historyLastPlayedTime 播放器返回后的历史进度时间（秒）。
+ * @property seasonEpid 这个稿件是番剧的一集时，它所属的分集 ID：页面要换成番剧详情页，期间不渲染详情内容。
  */
 data class VideoDetailUiState(
     val detail: VideoDetail? = null,
@@ -64,6 +65,7 @@ data class VideoDetailUiState(
     val videoFavoriteFolderIds: Set<Long> = emptySet(),
     val historyLastPlayedCid: Long = 0L,
     val historyLastPlayedTime: Int = 0,
+    val seasonEpid: Int? = null,
 )
 
 /**
@@ -73,11 +75,6 @@ sealed interface VideoDetailUiEffect {
     /** 显示 Toast 消息。 */
     data class ShowToast(
         val message: String,
-    ) : VideoDetailUiEffect
-
-    /** 跳转到 PGC 番剧详情页。 */
-    data class NavigateToSeason(
-        val epid: Int,
     ) : VideoDetailUiEffect
 }
 
@@ -191,6 +188,7 @@ class VideoDetailViewModel
          * 加载视频详情数据。
          *
          * 获取视频信息并合并用户操作状态（点赞/投币/收藏）。
+         * 稿件本身是番剧的一集时记下它的分集 ID（[VideoDetailUiState.seasonEpid]），页面据此换成番剧详情页。
          * 超时或失败时标记 error，不崩溃。
          */
         fun loadVideoDetail() {
@@ -199,6 +197,8 @@ class VideoDetailViewModel
                     it.copy(loading = true, error = false, errorTip = "")
                 }
 
+                // 番剧分集的稿件只有它自己一集，同季的其他集要到番剧详情页才有
+                var seasonEpid: Int? = null
                 runCatching {
                     withTimeout(LOAD_TIMEOUT_MS) {
                         val detail =
@@ -219,7 +219,9 @@ class VideoDetailViewModel
                         // 同步到 VideoInfoRepository（相关视频、历史进度）
                         videoInfoRepository.updateVideoDetail(detail)
 
-                        if (Prefs.isLogin) {
+                        seasonEpid = detail.takeIf { it.redirectsToBangumi }?.epid
+                        // 马上要换成番剧详情页，这一页用到的收藏夹和关注状态不用取了
+                        if (seasonEpid == null && Prefs.isLogin) {
                             fetchFavoriteFolders()
                             fetchFollowingStatus(detail.author.mid)
                         }
@@ -234,7 +236,10 @@ class VideoDetailViewModel
                     }
                 }
 
-                _uiState.update { it.copy(loading = false) }
+                if (seasonEpid != null) {
+                    logger.info { "Swapping the video detail page for the season page: aid=$aid, epid=$seasonEpid" }
+                }
+                _uiState.update { it.copy(loading = false, seasonEpid = seasonEpid) }
             }
         }
 

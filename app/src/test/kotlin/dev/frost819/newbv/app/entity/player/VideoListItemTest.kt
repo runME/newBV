@@ -3,12 +3,15 @@ package dev.frost819.newbv.app.entity.player
 import com.google.common.truth.Truth.assertThat
 import dev.frost819.newbv.biliapi.entity.video.Dimension
 import dev.frost819.newbv.biliapi.entity.video.VideoPage
+import dev.frost819.newbv.biliapi.entity.video.season.Episode
+import dev.frost819.newbv.biliapi.entity.video.season.SeasonDetail
+import dev.frost819.newbv.biliapi.entity.video.season.Section
 import org.junit.jupiter.api.Test
 
 /**
  * [VideoListItem] 的单元测试。
  *
- * 验证默认值、相等性、copy 及 ugcPages 字段。
+ * 验证默认值、相等性、copy 及 ugcPages 字段，以及番剧详情转选集列表的 [toVideoListItems]。
  */
 class VideoListItemTest {
     @Test
@@ -104,5 +107,87 @@ class VideoListItemTest {
         assertThat(item.toString()).contains("aid=1")
         assertThat(item.toString()).contains("cid=10")
         assertThat(item.toString()).contains("test")
+    }
+
+    // ── SeasonDetail.toVideoListItems ────────────────────────────────
+
+    private fun seasonEpisode(
+        id: Int,
+        aid: Long,
+        cid: Long,
+        title: String = "$id",
+        longTitle: String = "第${id}集",
+    ) = Episode(
+        id = id,
+        aid = aid,
+        bvid = "BV$id",
+        cid = cid,
+        epid = id * 100,
+        title = title,
+        longTitle = longTitle,
+        cover = "",
+        duration = 1440,
+        dimension = null,
+    )
+
+    private fun seasonDetail(
+        episodes: List<Episode>,
+        sections: List<Section> = emptyList(),
+    ) = SeasonDetail(
+        title = "葫芦兄弟",
+        styles = emptyList(),
+        cover = "",
+        description = "",
+        subType = 4,
+        seasonId = 2514,
+        userStatus = SeasonDetail.UserStatus(follow = false, pay = false),
+        publish = SeasonDetail.Publish(isPublished = true, publishDate = ""),
+        newEpDesc = "",
+        episodes = episodes,
+        sections = sections,
+    )
+
+    @Test
+    fun `toVideoListItems lists main episodes before extra sections`() {
+        val pv = seasonEpisode(id = 9, aid = 900L, cid = 9000L, title = "预告", longTitle = "")
+
+        val items =
+            seasonDetail(
+                episodes = listOf(seasonEpisode(1, 100L, 1000L), seasonEpisode(2, 200L, 2000L)),
+                sections = listOf(Section(id = 5, title = "PV", episodes = listOf(pv))),
+            ).toVideoListItems()
+
+        assertThat(items.map { it.aid }).containsExactly(100L, 200L, 900L).inOrder()
+    }
+
+    @Test
+    fun `toVideoListItems carries the ids needed to play a bangumi episode`() {
+        // 分集 ID 决定取流走番剧接口，season ID 标记这一项来自整季分集列表
+        val items = seasonDetail(episodes = listOf(seasonEpisode(1, 100L, 1000L))).toVideoListItems()
+
+        assertThat(items.single().aid).isEqualTo(100L)
+        assertThat(items.single().cid).isEqualTo(1000L)
+        assertThat(items.single().epid).isEqualTo(100)
+        assertThat(items.single().seasonId).isEqualTo(2514)
+    }
+
+    @Test
+    fun `toVideoListItems uses the display title instead of the bare episode number`() {
+        // 番剧接口的 title 只是序号，直接用的话选集列表里全是 1、2、3
+        val items =
+            seasonDetail(
+                episodes =
+                    listOf(
+                        seasonEpisode(1, 100L, 1000L, title = "1", longTitle = "神峰奇遇"),
+                        seasonEpisode(2, 200L, 2000L, title = "2", longTitle = "七色葫芦"),
+                    ),
+            ).toVideoListItems()
+
+        assertThat(items.map { it.title }).containsExactly("1 神峰奇遇", "2 七色葫芦").inOrder()
+    }
+
+    @Test
+    fun `toVideoListItems is empty for a season without episodes`() {
+        assertThat(seasonDetail(episodes = emptyList()).toVideoListItems()).isEmpty()
     }
 }

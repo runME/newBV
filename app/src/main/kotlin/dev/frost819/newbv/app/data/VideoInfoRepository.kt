@@ -1,6 +1,7 @@
 package dev.frost819.newbv.app.data
 
 import dev.frost819.newbv.app.entity.player.VideoListItem
+import dev.frost819.newbv.app.entity.player.toVideoListItems
 import dev.frost819.newbv.biliapi.entity.ApiType
 import dev.frost819.newbv.biliapi.entity.video.RelatedVideo
 import dev.frost819.newbv.biliapi.entity.video.VideoDetail
@@ -15,12 +16,16 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withTimeout
 import java.util.concurrent.ConcurrentHashMap
 import javax.inject.Inject
 import javax.inject.Singleton
 
 /** 给播放列表补分 P 时的最大并发请求数：并发太高容易触发 B 站风控。 */
 private const val UGC_PAGES_CONCURRENCY = 3
+
+/** 取整季分集的超时：它只决定选集列表能不能补上，不值得让协程一直挂着等。 */
+private const val PGC_EPISODES_TIMEOUT_MS = 10_000L
 
 /**
  * 视频共享状态（播放器与详情页同步）。
@@ -131,18 +136,7 @@ class VideoInfoRepository
                     logger.info { "Discard stale video detail: aid=$aid, latest=$latestDetailRequestAid" }
                     return@runCatching
                 }
-                _videoDetail.update { detail }
-                _relatedVideos.update { detail.relatedVideos }
-                _videoSharedState.update {
-                    VideoSharedState(
-                        aid = detail.aid,
-                        liked = detail.userActions.like,
-                        coined = detail.userActions.coin,
-                        favorited = detail.userActions.favorite,
-                        lastPlayedCid = detail.history.lastPlayedCid,
-                        lastPlayedTime = detail.history.progress,
-                    )
-                }
+                updateVideoDetail(detail)
                 logger.info { "Loaded video detail: aid=$aid, related=${detail.relatedVideos.size}" }
             }.onFailureExceptCancellation { e ->
                 logger.error(e) { "Failed to load video detail: aid=$aid" }
@@ -177,6 +171,33 @@ class VideoInfoRepository
             }.getOrNull()
 
         /**
+         * 取某个分集所在的整季分集，作为播放器的选集列表。
+         *
+         * 经普通视频入口打开的番剧分集（历史里按稿件记录的条目、稍后再看、收藏、搜索）只带着 aid，
+         * 播放列表里只有它自己；调用方在拿到分集 ID 后用这里的结果替换播放列表，
+         * 播放器内才能选同季的其他集。
+         *
+         * @param epid 番剧分集 ID
+         * @param preferApiType 接口类型
+         * @return 正片与附加分集；请求失败、超时或这一季没有分集时为 null，调用方保持原有列表
+         * @throws kotlinx.coroutines.CancellationException 协程被取消时原样抛出
+         */
+        suspend fun getPgcEpisodes(
+            epid: Int,
+            preferApiType: ApiType,
+        ): List<VideoListItem>? =
+            runCatching {
+                withTimeout(PGC_EPISODES_TIMEOUT_MS) {
+                    videoDetailRepository
+                        .getPgcVideoDetail(epid = epid, preferApiType = preferApiType)
+                        .toVideoListItems()
+                }.takeIf { it.isNotEmpty() }
+            }.onFailureExceptCancellation { e ->
+                // 只影响选集列表，不影响播放；超时与风控都可能发生，用 warn 免得刷屏
+                logger.warn(e) { "Failed to load pgc episodes: epid=$epid" }
+            }.getOrNull()
+
+        /**
          * 更新视频列表。
          *
          * @param items 新的视频列表
@@ -190,7 +211,7 @@ class VideoInfoRepository
         /**
          * 给播放列表里的 UGC 视频补上分 P 信息，供自动连播和列表展开使用。
          *
-         * 当前视频直接复用已加载的详情；番剧分集和查过的视频不再请求；其余视频并发请求
+         * 当前视频直接复用已加载的详情；番剧分集和查过的视频不再请求，番剧分集也不挂分 P；其余视频并发请求
          * （限 [UGC_PAGES_CONCURRENCY]）。请求期间列表可能被替换，结果以合并时仍在列表里的视频为准。
          *
          * @param preferApiType 接口类型
@@ -223,7 +244,9 @@ class VideoInfoRepository
             _videoList.update { current ->
                 current.map { item ->
                     val pages = ugcPagesByAid[item.aid]
-                    if (item.ugcPages == null && pages != null && pages.size > 1) {
+                    // 番剧分集不挂分 P：老番的合集稿件与第 1 集共用 aid，播到它时这里能拿到全季的分 P，
+                    // 挂上去会让选集面板里第 1 集下面多出一份与整季分集重复的列表
+                    if (item.epid == null && item.ugcPages == null && pages != null && pages.size > 1) {
                         item.copy(ugcPages = pages)
                     } else {
                         item

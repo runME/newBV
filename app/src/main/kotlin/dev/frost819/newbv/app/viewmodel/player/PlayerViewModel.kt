@@ -12,6 +12,7 @@ import dev.frost819.newbv.app.entity.player.VideoAspectRatio
 import dev.frost819.newbv.app.entity.player.VideoListItem
 import dev.frost819.newbv.app.ui.action.player.MediaProfileSettingAction
 import dev.frost819.newbv.app.ui.component.settings.displayName
+import dev.frost819.newbv.app.ui.component.settings.qualityDisplayName
 import dev.frost819.newbv.app.ui.state.player.MediaProfileState
 import dev.frost819.newbv.app.ui.state.player.PlayerState
 import dev.frost819.newbv.app.ui.state.player.PlayerUiEffect
@@ -26,14 +27,19 @@ import dev.frost819.newbv.app.util.defaultFavoriteFolder
 import dev.frost819.newbv.app.util.findTrack
 import dev.frost819.newbv.app.util.orderQualities
 import dev.frost819.newbv.app.util.pickDecodableProfile
+import dev.frost819.newbv.app.util.resolveVideoEnhanceOptions
+import dev.frost819.newbv.app.util.shouldPreferRemaster
 import dev.frost819.newbv.app.util.toPlaybackLoadErrorMessage
 import dev.frost819.newbv.app.util.trackMatchesCodec
+import dev.frost819.newbv.app.util.videoEnhanceToast
 import dev.frost819.newbv.app.viewmodel.common.SingleFlightGuard
 import dev.frost819.newbv.app.viewmodel.common.launchSingleFlight
 import dev.frost819.newbv.biliapi.entity.ApiType
 import dev.frost819.newbv.biliapi.entity.DashVideo
 import dev.frost819.newbv.biliapi.entity.PlayData
+import dev.frost819.newbv.biliapi.entity.PlayUrlFlags
 import dev.frost819.newbv.biliapi.entity.video.HeartbeatVideoType
+import dev.frost819.newbv.biliapi.entity.video.VideoDetail
 import dev.frost819.newbv.biliapi.entity.video.VideoPage
 import dev.frost819.newbv.biliapi.repositories.AuthRepository
 import dev.frost819.newbv.biliapi.repositories.CoinRepository
@@ -49,9 +55,12 @@ import dev.frost819.newbv.data.datastore.Resolution
 import dev.frost819.newbv.data.datastore.VideoCodec
 import dev.frost819.newbv.player.AbstractVideoPlayer
 import dev.frost819.newbv.player.CdnSelector
+import dev.frost819.newbv.player.VideoEnhanceOptions
+import dev.frost819.newbv.player.VideoEnhanceState
 import dev.frost819.newbv.player.VideoPlayerListener
 import dev.frost819.newbv.player.VideoPlayerOptions
 import dev.frost819.newbv.player.impl.exo.ExoPlayerFactory
+import dev.frost819.newbv.player.impl.exo.MediaRequestHeaders
 import dev.frost819.newbv.player.isNetworkError
 import dev.frost819.newbv.player.toPlaybackErrorMessage
 import kotlinx.coroutines.CancellationException
@@ -173,6 +182,9 @@ class PlayerViewModel
         /** 当前音频轨道按推荐顺序排列的 CDN 候选。 */
         private var audioCdnCandidates: List<String> = emptyList()
 
+        /** 当前视频轨道的画质增强配置；null 表示不做增强。换 CDN 时沿用。 */
+        private var currentVideoEnhance: VideoEnhanceOptions? = null
+
         /** 运行时 CDN 回退已尝试到的候选下标。 */
         private var cdnFallbackIndex = 0
 
@@ -234,6 +246,10 @@ class PlayerViewModel
         private var previewTipCountdownJob: Job? = null
         private var onlineWatchJob: Job? = null
 
+        /** 整季分集的加载任务与它在取的分集 ID，见 [loadPgcEpisodes]；切换视频时取消上一轮。 */
+        private var pgcEpisodesJob: Job? = null
+        private var pgcEpisodesEpid: Int? = null
+
         /**
          * 切换视频事件。
          *
@@ -270,6 +286,14 @@ class PlayerViewModel
                             "codec=${_uiState.value.mediaProfileState.videoCodec}"
                     }
                     viewModelScope.launch { handleAudioUnsupported() }
+                }
+
+                override fun onVideoEnhanceStateChanged(state: VideoEnhanceState) {
+                    logger.info { "onVideoEnhanceStateChanged: $state" }
+                    _uiState.update { it.copy(videoEnhanceState = state) }
+                    // 播放器自己放弃或降级时画面会突然变了样，提示一句；正常开关与「用不上」不打扰
+                    val message = videoEnhanceToast(state) ?: return
+                    viewModelScope.launch { _uiEffect.emit(PlayerUiEffect.ShowToast(message)) }
                 }
 
                 override fun onReady() {
@@ -382,6 +406,13 @@ class PlayerViewModel
             startClockUpdater()
             // 同时观看人数观察者：监听 cid 变化即时拉取，就绪后周期刷新
             startOnlineWatchingObserver()
+
+            // 共享的播放列表是进程级的。列表里没有当前视频，说明它是上一个视频留下的
+            // （直进播放器没有详情页来填充），先只放当前视频，选集面板才不会列出别的视频；
+            // 列表里有当前视频则是详情页刚填好的（UGC 合集、番剧分集），保持不动
+            if (videoInfoRepository.videoList.value.none { it.aid == aid }) {
+                videoInfoRepository.updateVideoList(listOf(VideoListItem(aid = aid, cid = cid, title = title)))
+            }
         }
 
         /**
@@ -408,6 +439,7 @@ class PlayerViewModel
             val matched = videoInfoRepository.videoSharedState.value?.takeIf { it.aid == aid }
             val historyCid = matched?.lastPlayedCid ?: 0L
             val historyTime = matched?.lastPlayedTime ?: 0
+            val redirectedEpid = episodeIdRevealedByDetail(detail)
 
             _uiState.update { state ->
                 val targetCid =
@@ -425,8 +457,58 @@ class PlayerViewModel
                     lastPlayed = if (targetCid == historyCid && historyTime > 0) historyTime else 0,
                     authorMid = detail?.author?.mid ?: state.authorMid,
                     authorName = detail?.author?.name ?: state.authorName,
+                    // 经普通视频入口打开的番剧分集（视频详情页、搜索、历史）路由里没有分集 ID。
+                    // 详情的重定向地址指向番剧页，分集 ID 从那里补上，取流才会走番剧接口
+                    epid = state.epid ?: redirectedEpid,
                 )
             }
+
+            // 分集 ID 此时就位（路由给的，或从详情的重定向地址补的），选集列表可以补整季分集了
+            loadPgcEpisodes()
+        }
+
+        /**
+         * 详情的重定向地址里带着的分集 ID：这个稿件本身是番剧的一集时才有。
+         *
+         * 经普通视频入口打开的番剧分集，路由和列表项里都没有分集 ID，只有详情能认出它的身份——
+         * 取流要靠它改走番剧接口（[fetchPlayData]），选集列表也要等它才能补整季分集（[loadPgcEpisodes]）。
+         *
+         * @param detail 当前视频的详情；不是番剧分集或还没加载时为 null
+         */
+        private fun episodeIdRevealedByDetail(detail: VideoDetail?): Int? = detail?.takeIf { it.redirectToEp }?.epid
+
+        /**
+         * 给番剧分集补整季分集，作为播放器的选集列表。
+         *
+         * 经普通视频入口打开的番剧分集只带着 aid，播放列表里只有它自己，选集面板里看不到
+         * 同季的其他集，自动连播也接不上下一集。按分集 ID 取整季分集替换播放列表后，
+         * 不论从历史、稍后再看、收藏、搜索还是视频详情页进来，选集与连播都和从番剧详情页进入一样。
+         *
+         * 当前视频在列表里带着 season ID，说明列表是番剧详情页填的整季分集，不重复请求。
+         * 取不到就保持原有列表，不影响播放；加载期间切换了视频，迟到的列表直接丢弃。
+         */
+        private fun loadPgcEpisodes() {
+            val state = _uiState.value
+            val epid = state.epid ?: return
+            val alreadyListed =
+                videoInfoRepository.videoList.value.any {
+                    it.aid == state.aid && it.epid != null && it.seasonId != null
+                }
+            if (alreadyListed) return
+            // 同一个分集已经在取了
+            if (pgcEpisodesJob?.isActive == true && pgcEpisodesEpid == epid) return
+
+            pgcEpisodesJob?.cancel()
+            pgcEpisodesEpid = epid
+            pgcEpisodesJob =
+                viewModelScope.launch {
+                    val items =
+                        videoInfoRepository.getPgcEpisodes(epid = epid, preferApiType = getApiType())
+                            ?: return@launch
+                    val current = _uiState.value
+                    if (current.epid != epid || current.aid != state.aid) return@launch
+                    videoInfoRepository.updateVideoList(items)
+                }
         }
 
         /**
@@ -490,8 +572,9 @@ class PlayerViewModel
         /**
          * 初始化视频播放器实例。
          *
-         * 根据 Prefs 中的 API 类型设置 User-Agent 和 Referer，
-         * 创建 ExoPlayer 并绑定事件监听器。
+         * 根据 Prefs 中的 API 类型设置 User-Agent 和 Referer 的初值，
+         * 创建 ExoPlayer 并绑定事件监听器。点播每次起播前会按地址来源重新下发 Referer，
+         * 见 [applyMediaHeaders]。
          */
         fun initVideoPlayer(context: Context) {
             if (videoPlayer != null) return
@@ -796,12 +879,17 @@ class PlayerViewModel
          *
          * 同步旧视频进度，更新 UI 状态，重新加载资源。
          * 通过 [videoSwitchEvent] 通知 UI 层协调弹幕/字幕重载。
+         *
+         * 播放列表项不一定带分集 ID（UGC 合集里的番剧分集就没有）。这类视频先按普通视频取流，
+         * 详情回来后若发现是番剧分集，再按番剧接口重新取一次（见 [fetchPlayData]）。
          */
         fun playNewVideo(newVideo: VideoListItem) {
             // 旧视频的缓冲计时不能带到新视频上：新地址解析出来之前到点的话，会用旧候选去重播
             playbackWanted = false
             enterStartupPhase()
             videoPlayer?.pause()
+            // 新视频未必还是番剧分集，上一个视频没取完的整季分集不再需要
+            pgcEpisodesJob?.cancel()
 
             val state = _uiState.value
             val shouldUpdateDetail = state.aid != newVideo.aid
@@ -818,7 +906,8 @@ class PlayerViewModel
                 it.copy(
                     aid = newVideo.aid,
                     cid = newVideo.cid,
-                    epid = newVideo.epid,
+                    // 同一个视频内换分 P 时分集 ID 不变：分 P 列表项不带它，沿用当前值
+                    epid = newVideo.epid ?: state.epid.takeIf { state.aid == newVideo.aid },
                     seasonId = newVideo.seasonId ?: 0,
                     title = newVideo.title,
                     // 作者信息立即取列表项携带值（相关视频卡片已有），详情加载完成后以详情为准覆盖；
@@ -863,9 +952,14 @@ class PlayerViewModel
                     val sharedState = videoInfoRepository.videoSharedState.value
                     val historyCid = sharedState?.lastPlayedCid ?: 0L
                     val historyTime = sharedState?.lastPlayedTime ?: 0
+                    val redirectedEpid = episodeIdRevealedByDetail(detail)
+                    var episodeIdArrivedLate = false
                     _uiState.update { state ->
                         // 快速连续切换时，过期视频的详情不得覆盖当前视频的状态
                         if (state.aid != newVideo.aid) return@update state
+                        // 取流已经按普通视频发出去了。番剧分集在普通视频接口上拿不到完整清晰度
+                        // （DRM 番剧在 Web 接口上直接报错），稍后要按番剧接口重新取一次
+                        episodeIdArrivedLate = redirectedEpid != null && state.epid == null
                         state.copy(
                             lastPlayed =
                                 if (historyCid == newVideo.cid && historyTime > 0) {
@@ -876,13 +970,22 @@ class PlayerViewModel
                             // 详情中的作者信息最权威，覆盖列表项携带的初值
                             authorMid = detail?.author?.mid ?: state.authorMid,
                             authorName = detail?.author?.name ?: state.authorName,
+                            // 番剧分集的身份只在详情的重定向地址里：UGC 合集的列表项不带分集 ID
+                            epid = state.epid ?: redirectedEpid,
                         )
                     }
+                    if (episodeIdArrivedLate) loadVideoWithResources(userInitiated = false)
+                    // 列表项不带分集 ID 的番剧分集，到这里身份才确定，选集列表此刻才能补整季分集
+                    loadPgcEpisodes()
                 }
             }
             if (shouldUpdateList) {
                 videoInfoRepository.updateVideoList(listOf(newVideo))
             }
+
+            // 列表项自带分集 ID（或同一视频换分 P 时沿用当前的）时，现在就能取整季分集；
+            // 身份要等详情才确定的，由上面的详情协程再触发
+            loadPgcEpisodes()
 
             loadVideoWithResources()
         }
@@ -896,10 +999,14 @@ class PlayerViewModel
          * 加载视频资源并开始播放。
          *
          * 并行加载：播放地址 + 弹幕 + 字幕 + 蒙版 + 缩略图 + 分 P。
+         *
+         * @param userInitiated 这次加载是否代表用户要播放。用户看不到的透明重载（取流途中补上了
+         * 分集 ID，见 [playNewVideo]）传 `false`：沿用当前的播放意图，加载期间用户按过暂停的话，
+         * 重载后仍停在首帧
          */
-        fun loadVideoWithResources() {
+        fun loadVideoWithResources(userInitiated: Boolean = true) {
             // 发起加载即代表用户要播放；加载期间按了暂停（见 pausePlayback）则起播时停在首帧
-            playbackWanted = true
+            if (userInitiated) playbackWanted = true
             cancelBufferingSwitch()
 
             val state = _uiState.value
@@ -954,7 +1061,11 @@ class PlayerViewModel
             val old = _uiState.value.mediaProfileState
             val new =
                 when (action) {
-                    is MediaProfileSettingAction.SetQuality -> old.copy(qualityId = action.qualityId)
+                    is MediaProfileSettingAction.SetQuality ->
+                        old.copy(
+                            qualityId = action.qualityId,
+                            videoCodec = codecForQuality(action.qualityId, old.videoCodec),
+                        )
                     is MediaProfileSettingAction.SetVideoCodec -> old.copy(videoCodec = action.codec)
                     is MediaProfileSettingAction.SetAudio -> old.copy(audio = action.audio)
                 }
@@ -989,6 +1100,26 @@ class PlayerViewModel
         // ── 解码回退 ──────────────────────────────────────────────
 
         /**
+         * 换到 [qualityId] 后应使用的编码。
+         *
+         * 原编码在新档位可用就保留；不可用时取本机可解码的首选编码——否则状态里会记着一个
+         * 实际没在播的编码（典型场景：切到只有 AVC 的智能修复流时，原编码是 HEVC）。
+         */
+        private fun codecForQuality(
+            qualityId: Int,
+            current: VideoCodec,
+        ): VideoCodec {
+            if (current in codecsFor(qualityId)) return current
+            val data = playData ?: return current
+            return pickDecodableProfile(
+                data = data.videosOnly(remaster = isRemaster(qualityId)),
+                requestedQualityId = qualityId,
+                preferredCodec = current,
+                capabilityProvider = videoCapabilityProvider,
+            )?.codec ?: current
+        }
+
+        /**
          * 清除回退状态（切集 / 手动切换媒体格式时调用）。
          *
          * 视频编码回退与音轨回退都按「一次播放意图」计数，换片或换档后应重新获得机会。
@@ -1016,10 +1147,24 @@ class PlayerViewModel
             enterStartupPhase()
             _uiState.update { it.copy(playerState = PlayerState.Ready, isBuffering = true) }
             player.pause()
+            player.setVideoEnhance(urls.videoEnhance)
+            applyMediaHeaders(player)
             player.playUrl(urls.videoUrl, urls.audioUrl)
             player.prepare()
             if (position > 0) player.seekTo(position)
             player.start()
+        }
+
+        /**
+         * 按地址来源下发拉流请求头，须在每次 [AbstractVideoPlayer.playUrl] 之前调用。
+         *
+         * Web 接口签发的地址必须带 Referer，App 接口签发的不能带（见 [MediaRequestHeaders]）。
+         * 以地址实际的签发接口为准，而不是设置里的接口类型：App 接口模式下遇到 DRM 番剧会借用
+         * Web 接口取流。还没拿到播放数据时按设置里的接口类型。
+         */
+        private fun applyMediaHeaders(player: AbstractVideoPlayer) {
+            val signedBy = playData?.urlSignedBy ?: getApiType()
+            player.setHeader(MediaRequestHeaders.of(PlayerConstants.getReferer(signedBy)))
         }
 
         /**
@@ -1040,7 +1185,7 @@ class PlayerViewModel
                 return
             }
 
-            val qualityName = Resolution.fromCode(next.quality).displayName
+            val qualityName = qualityDisplayName(next.quality)
             val codecName = next.codec.displayName
             _uiEffect.emit(PlayerUiEffect.ShowToast("当前编码不受支持，正在回退到 $qualityName · $codecName"))
 
@@ -1129,7 +1274,8 @@ class PlayerViewModel
          */
         private fun nextDecodeCandidate(current: MediaProfileState): PlaybackCandidate? {
             val data = playData ?: return null
-            val qualities = orderQualities(data.dashVideos.map { it.quality }, Prefs.defaultQuality.code)
+            // 解码回退一律回到普通流：修复流解不了时换它的另一个编码意义不大，普通档位更稳
+            val qualities = orderQualities(data.regularVideos.map { it.quality }, Prefs.defaultQuality.code)
             val codecOrder =
                 listOf(
                     Prefs.defaultVideoCodec,
@@ -1226,10 +1372,17 @@ class PlayerViewModel
             val playData = fetchPlayData(aid, cid, epid, apiType)
             this.playData = playData
 
+            // 智能修复流（qn=100）单列：它不是分辨率档位，混进画质表会被当成 1080P~1080P+ 之间的档位
+            val hasRemaster = playData.remasterVideos.isNotEmpty()
             val resolutionMap =
-                playData.dashVideos.associate { video ->
+                playData.regularVideos.associate { video ->
                     video.quality to Resolution.fromCode(video.quality).name
-                }
+                } +
+                    if (hasRemaster) {
+                        mapOf(PlayUrlFlags.REMASTER_QUALITY to PlayUrlFlags.REMASTER_LABEL)
+                    } else {
+                        emptyMap<Int, String>()
+                    }
 
             val availableAudioList =
                 buildList {
@@ -1238,9 +1391,16 @@ class PlayerViewModel
                     playData.flac?.let { add(Audio.fromCode(it.codecId)) }
                 }.distinct()
 
-            val requestedQualityId = calculateTargetQuality(resolutionMap.keys, Prefs.defaultQuality.code)
-            // 能力感知选流：目标画质优先、逐档降级；同档按编码偏好，取第一个本机可解码的组合
-            val candidate = pickProfile(requestedQualityId)
+            val requestedQualityId =
+                calculateTargetQuality(
+                    resolutionMap.keys - PlayUrlFlags.REMASTER_QUALITY,
+                    Prefs.defaultQuality.code,
+                )
+            // 能力感知选流：目标画质优先、逐档降级；同档按编码偏好，取第一个本机可解码的组合。
+            // 智能修复优先：用户开启且修复流不超过「默认分辨率」时，在修复流里选可解码的组合
+            val remasterCandidate = pickRemasterProfile(playData)
+            val regularCandidate = pickProfile(requestedQualityId)
+            val candidate = remasterCandidate ?: regularCandidate
             val targetQualityId = candidate?.quality ?: requestedQualityId
             val availableCodecs = codecsFor(targetQualityId)
             val targetCodec =
@@ -1249,12 +1409,13 @@ class PlayerViewModel
                     ?: availableCodecs.minByOrNull { it.ordinal }
             val targetAudio = calculateTargetAudio(availableAudioList, Prefs.defaultAudio)
 
-            // 因设备解码能力而降档时提示用户实际使用的组合（服务端缺档不提示）
+            // 因设备解码能力而降档时提示用户实际使用的组合（服务端缺档不提示）。
+            // 一律按普通档位计算：修复流的 qn 不是分辨率，拿来比大小没有意义
             decodeFallbackNotice(
                 requestedQualityId = requestedQualityId,
-                selected = candidate,
+                selected = regularCandidate,
                 preferredCodec = Prefs.defaultVideoCodec,
-                targetQualityCodecs = availableCodecs,
+                targetQualityCodecs = codecsFor(regularCandidate?.quality ?: requestedQualityId),
             )?.let { message ->
                 viewModelScope.launch { _uiEffect.emit(PlayerUiEffect.ShowToast(message)) }
             }
@@ -1278,13 +1439,27 @@ class PlayerViewModel
             return PlaybackConfig(qn = targetQualityId, codec = targetCodec, audio = targetAudio)
         }
 
+        /**
+         * 拉取播放数据。
+         *
+         * 有分集 ID（[epid]）就是番剧分集，取流走番剧接口。普通视频接口对 DRM 番剧不提供可用的流：
+         * Web 端点返回 -404「啥都木有」，App 端点只给到 720P（见 [PlayUrlFlags.DRM_TECH_TYPE_WIDEVINE]）。
+         * 非 DRM 番剧在普通视频接口上也能播，所以这个问题只在 DRM 番剧上暴露。
+         *
+         * 是不是番剧看 [epid]，不看 [PlayerUiState.fromSeason]：后者目前恒为 false，
+         * 只决定进度上报的类型（番剧沿用按 aid / cid 上报，进度能正确记录）。
+         *
+         * 始终请求智能修复流：登录后它与普通流在同一次响应里返回，不增加请求；是否真的带上
+         * 标志位、被服务端拒绝后如何回退由 [VideoPlayRepository] 决定。拿到的修复流只影响
+         * 分辨率列表里有没有「智能修复」这一项，不会被自动选中（见 [pickRemasterProfile]）。
+         */
         private suspend fun fetchPlayData(
             aid: Long,
             cid: Long,
             epid: Int,
             apiType: ApiType,
         ): PlayData =
-            if (_uiState.value.fromSeason) {
+            if (epid != 0) {
                 videoPlayRepository.getPgcPlayData(
                     aid = aid,
                     cid = cid,
@@ -1299,9 +1474,15 @@ class PlayerViewModel
                             }
                         },
                     preferApiType = apiType,
+                    requestRemaster = true,
                 )
             } else {
-                videoPlayRepository.getPlayData(aid = aid, cid = cid, preferApiType = apiType)
+                videoPlayRepository.getPlayData(
+                    aid = aid,
+                    cid = cid,
+                    preferApiType = apiType,
+                    requestRemaster = true,
+                )
             }
 
         private fun calculateTargetQuality(
@@ -1338,16 +1519,39 @@ class PlayerViewModel
             codec: VideoCodec,
         ): DashVideo? = playData?.let { findTrack(it, quality, codec) }
 
-        /** 能力感知选流（对当前 [playData] 取）。 */
+        /** 能力感知选流，只在普通流里选（对当前 [playData] 取）。 */
         private fun pickProfile(requestedQualityId: Int): PlaybackCandidate? =
             playData?.let {
                 pickDecodableProfile(
-                    data = it,
+                    data = it.videosOnly(remaster = false),
                     requestedQualityId = requestedQualityId,
                     preferredCodec = Prefs.defaultVideoCodec,
                     capabilityProvider = videoCapabilityProvider,
                 )
             }
+
+        /**
+         * 在智能修复流里选本机可解码的组合，不满足条件时返回 null。
+         *
+         * 返回 null 的情况：视频没有当前账号可播放的修复流；用户没有开启「优先智能修复」；
+         * 修复流分辨率超过用户的默认分辨率（见 [shouldPreferRemaster]）；修复流本机都解不了。
+         */
+        private fun pickRemasterProfile(data: PlayData): PlaybackCandidate? {
+            val remaster = data.videosOnly(remaster = true)
+            val tallest = remaster.dashVideos.maxByOrNull { it.height } ?: return null
+            if (!shouldPreferRemaster(Prefs.preferRemaster, tallest.height, Prefs.defaultQuality.code)) {
+                return null
+            }
+            return pickDecodableProfile(
+                data = remaster,
+                requestedQualityId = PlayUrlFlags.REMASTER_QUALITY,
+                preferredCodec = Prefs.defaultVideoCodec,
+                capabilityProvider = videoCapabilityProvider,
+            )
+        }
+
+        /** 是否处于智能修复档位（qn 固定为 [PlayUrlFlags.REMASTER_QUALITY]）。 */
+        private fun isRemaster(qualityId: Int): Boolean = qualityId == PlayUrlFlags.REMASTER_QUALITY
 
         private suspend fun resolveMediaUrls(
             qn: Int? = null,
@@ -1360,12 +1564,16 @@ class PlayerViewModel
             val targetCodec = codec ?: state.mediaProfileState.videoCodec
             val targetAudio = audio ?: state.mediaProfileState.audio
 
+            // 智能修复流与普通流分属两个池子，兜底也不能串：否则选普通档位失败时会
+            // 落到修复流上（按 qn 排序它排在 1080P 前面），选修复流失败时会落到普通流上
+            val pool = data.videosOnly(remaster = isRemaster(targetQn)).dashVideos
+
             // 优先按目标画质 + 目标编码匹配（Web 用 codecs 串，App 退用 codecId），
-            // 再退到同画质任意流，最后才全局兜底。
+            // 再退到同画质任意流，最后才在池内全局兜底。
             val foundVideo =
-                data.dashVideos.firstOrNull { it.quality == targetQn && trackMatchesCodec(it, targetCodec) }
-                    ?: data.dashVideos.firstOrNull { it.quality == targetQn }
-                    ?: data.dashVideos.firstOrNull()
+                pool.firstOrNull { it.quality == targetQn && trackMatchesCodec(it, targetCodec) }
+                    ?: pool.firstOrNull { it.quality == targetQn }
+                    ?: pool.firstOrNull()
                     ?: return null
 
             val videoUrls = mutableListOf<String?>()
@@ -1401,7 +1609,16 @@ class PlayerViewModel
             val audioUrl = audioCdnCandidates.firstOrNull()
 
             _uiState.update { it.copy(videoHeight = foundVideo.height, videoWidth = foundVideo.width) }
-            return MediaUrls(videoUrl, audioUrl)
+            // 这里可能跑在 IO 线程上（首次加载时），碰不得播放器：ExoPlayer 只允许在主线程访问。
+            // 增强配置随地址一起带回去，由 [replayMedia] / [executePlayback] 在主线程下发
+            currentVideoEnhance =
+                resolveVideoEnhanceOptions(
+                    Prefs.videoEnhanceMode,
+                    foundVideo.width,
+                    foundVideo.height,
+                    foundVideo.codecs,
+                )
+            return MediaUrls(videoUrl, audioUrl, currentVideoEnhance)
         }
 
         /**
@@ -1423,6 +1640,9 @@ class PlayerViewModel
                     return
                 }
             enterStartupPhase()
+            // 效果管线必须在 prepare() 之前建立，所以赶在 playUrl / prepare 之前下发
+            player.setVideoEnhance(mediaUrls.videoEnhance)
+            applyMediaHeaders(player)
             player.playUrl(mediaUrls.videoUrl, mediaUrls.audioUrl)
             player.prepare()
             // 历史接口和 UiState 以秒保存进度，播放器 seek API 使用毫秒
@@ -1658,7 +1878,11 @@ class PlayerViewModel
             viewModelScope.launch {
                 _uiEffect.emit(PlayerUiEffect.ShowToast(message))
             }
-            replayMedia(MediaUrls(videoUrl = videoUrl, audioUrl = audioUrl), position)
+            // 换线不换轨道：沿用当前轨道的画质增强配置
+            replayMedia(
+                MediaUrls(videoUrl = videoUrl, audioUrl = audioUrl, videoEnhance = currentVideoEnhance),
+                position,
+            )
             return true
         }
 
@@ -1753,44 +1977,88 @@ class PlayerViewModel
                 }
         }
 
+        /**
+         * 「下一集」的播放目标：播的是视频的分 P 且后面还有分 P 时是下一个分 P，否则是列表里的后一项。
+         * 当前视频不在列表里、或它已经是最后一项时为 null。
+         */
         private fun findNextPlayTarget(): NextPlayTarget? {
-            val state = _uiState.value
             val videoList = videoInfoRepository.videoList.value
-            val index = videoList.indexOfFirst { it.aid == state.aid }
-            if (index == -1) return null
+            val position =
+                playingPosition(videoList, aid = _uiState.value.aid, cid = _uiState.value.cid)
+                    ?: return null
 
-            val current = videoList.getOrNull(index)
-            if (current?.ugcPages?.isNotEmpty() == true) {
-                val innerIndex = current.ugcPages.indexOfFirst { it.cid == state.cid }
-                if (innerIndex != -1 && innerIndex + 1 < current.ugcPages.size) {
-                    return NextPlayTarget.UgcPage(current, current.ugcPages[innerIndex + 1])
-                }
+            val current = videoList[position.itemIndex]
+            // pageIndex 为 -1 表示播的是视频本身而不是它的某个分 P：下一个是列表里的后一项，不是第一个分 P
+            val nextPageIndex = position.pageIndex + 1
+            if (position.pageIndex >= 0 && nextPageIndex < current.ugcPages.orEmpty().size) {
+                return NextPlayTarget.UgcPage(current, current.ugcPages.orEmpty()[nextPageIndex])
             }
-            if (index + 1 < videoList.size) return NextPlayTarget.VideoItem(videoList[index + 1])
-            return null
+            val next = videoList.getOrNull(position.itemIndex + 1) ?: return null
+            return NextPlayTarget.VideoItem(next)
         }
 
+        /**
+         * 「上一集」的播放目标：播的不是第一个分 P 时是同一个视频的上一个分 P，否则是列表里的前一项
+         * （它带分 P 时落在最后一个分 P 上）。当前视频不在列表里、或它是第一项的第一个分 P 时为 null。
+         */
         private fun findPreviousPlayTarget(): NextPlayTarget? {
-            val state = _uiState.value
             val videoList = videoInfoRepository.videoList.value
-            val index = videoList.indexOfFirst { it.aid == state.aid }
-            if (index == -1) return null
+            val position =
+                playingPosition(videoList, aid = _uiState.value.aid, cid = _uiState.value.cid)
+                    ?: return null
 
-            val current = videoList.getOrNull(index)
-            if (current?.ugcPages?.isNotEmpty() == true) {
-                val innerIndex = current.ugcPages.indexOfFirst { it.cid == state.cid }
-                if (innerIndex > 0) return NextPlayTarget.UgcPage(current, current.ugcPages[innerIndex - 1])
+            val current = videoList[position.itemIndex]
+            if (position.pageIndex > 0) {
+                return NextPlayTarget.UgcPage(current, current.ugcPages.orEmpty()[position.pageIndex - 1])
             }
-            if (index > 0) {
-                val prev = videoList[index - 1]
-                val prevLastPage = prev.ugcPages?.lastOrNull()
-                return if (prevLastPage != null) {
-                    NextPlayTarget.UgcPage(prev, prevLastPage)
-                } else {
-                    NextPlayTarget.VideoItem(prev)
+            if (position.itemIndex == 0) return null
+            val previous = videoList[position.itemIndex - 1]
+            val lastPage = previous.ugcPages?.lastOrNull()
+            return if (lastPage != null) {
+                NextPlayTarget.UgcPage(previous, lastPage)
+            } else {
+                NextPlayTarget.VideoItem(previous)
+            }
+        }
+
+        /**
+         * 当前播放项在播放列表中的位置。
+         *
+         * @property itemIndex 列表项的下标
+         * @property pageIndex 正在播的是这一项的第几个分 P；播的是视频本身时为 -1
+         */
+        private class PlayingPosition(
+            val itemIndex: Int,
+            val pageIndex: Int,
+        )
+
+        /**
+         * 当前播放项在播放列表中的位置；不在列表里时为 null。
+         *
+         * 先按 cid 找，找不到再按 aid 找：老番的合集稿件与第 1 集共用一个 aid
+         * （`【合集】葫芦兄弟` 的 P3 就是第 3 集），只按 aid 找会停在第 1 集上，
+         * 第 3 集播完自动连播会接回第 2 集。cid 是每一集独有的，分 P 则在所属视频的 [VideoListItem.ugcPages] 里。
+         *
+         * @param videoList 播放列表
+         * @param aid 当前视频 AV 号
+         * @param cid 当前分 P 的 CID；尚未就绪（为 0）时不按它找，否则列表里 cid 同为 0 的其他视频会被当成当前视频
+         */
+        private fun playingPosition(
+            videoList: List<VideoListItem>,
+            aid: Long,
+            cid: Long,
+        ): PlayingPosition? {
+            if (cid > 0L) {
+                videoList.forEachIndexed { itemIndex, item ->
+                    // 分 P 优先于视频自身：多 P 视频第 1 个分 P 的 cid 就是视频的 cid，
+                    // 先认分 P，上下集才是在分 P 之间走
+                    val pageIndex = item.ugcPages?.indexOfFirst { it.cid == cid } ?: -1
+                    if (pageIndex != -1) return PlayingPosition(itemIndex, pageIndex)
+                    if (item.cid == cid) return PlayingPosition(itemIndex, -1)
                 }
             }
-            return null
+            val itemIndex = videoList.indexOfFirst { it.aid == aid }
+            return if (itemIndex == -1) null else PlayingPosition(itemIndex, -1)
         }
 
         private fun startNextEpisodeCountdown(target: NextPlayTarget) {
@@ -1859,10 +2127,15 @@ class PlayerViewModel
             val audio: Audio,
         )
 
-        /** 解析出的视频 / 音频播放地址。 */
+        /**
+         * 解析出的视频 / 音频播放地址，以及这条视频轨道对应的画质增强配置。
+         *
+         * @property videoEnhance null 表示这条轨道不做增强
+         */
         internal data class MediaUrls(
             val videoUrl: String,
             val audioUrl: String?,
+            val videoEnhance: VideoEnhanceOptions?,
         )
 
         override fun onCleared() {
@@ -1901,12 +2174,12 @@ internal fun decodeFallbackNotice(
 
     val unsupported =
         buildList {
-            if (qualityDowngraded) add(Resolution.fromCode(requestedQualityId).displayName)
+            if (qualityDowngraded) add(qualityDisplayName(requestedQualityId))
             if (codecDowngraded) add(preferredCodec.displayName)
         }
     val actual =
         buildList {
-            if (qualityDowngraded) add(Resolution.fromCode(selected.quality).displayName)
+            if (qualityDowngraded) add(qualityDisplayName(selected.quality))
             if (codecDowngraded) add(selected.codec.displayName)
         }
     return "当前设备不支持 ${unsupported.joinToString(" · ")}，已切换到 ${actual.joinToString(" · ")}"

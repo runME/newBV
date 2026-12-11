@@ -4,6 +4,7 @@ import androidx.compose.runtime.MutableState
 import androidx.lifecycle.viewModelScope
 import app.cash.turbine.test
 import com.google.common.truth.Truth.assertThat
+import com.google.common.truth.Truth.assertWithMessage
 import dev.frost819.newbv.app.data.VideoInfoRepository
 import dev.frost819.newbv.app.data.VideoSharedState
 import dev.frost819.newbv.app.entity.player.VideoAspectRatio
@@ -13,6 +14,7 @@ import dev.frost819.newbv.app.ui.state.player.MediaProfileState
 import dev.frost819.newbv.app.ui.state.player.PlayerState
 import dev.frost819.newbv.app.ui.state.player.PlayerUiEffect
 import dev.frost819.newbv.app.ui.state.player.PlayerUiState
+import dev.frost819.newbv.app.util.FakeAndroidMainDispatcher
 import dev.frost819.newbv.app.util.PlaybackCandidate
 import dev.frost819.newbv.app.util.PlayerConstants
 import dev.frost819.newbv.app.util.VideoCapabilityProvider
@@ -20,8 +22,10 @@ import dev.frost819.newbv.biliapi.entity.DashAudio
 import dev.frost819.newbv.biliapi.entity.DashVideo
 import dev.frost819.newbv.biliapi.entity.PlayData
 import dev.frost819.newbv.biliapi.entity.user.Author
+import dev.frost819.newbv.biliapi.entity.video.Dimension
 import dev.frost819.newbv.biliapi.entity.video.RelatedVideo
 import dev.frost819.newbv.biliapi.entity.video.VideoDetail
+import dev.frost819.newbv.biliapi.entity.video.VideoPage
 import dev.frost819.newbv.biliapi.repositories.AuthRepository
 import dev.frost819.newbv.biliapi.repositories.CoinRepository
 import dev.frost819.newbv.biliapi.repositories.FavoriteRepository
@@ -34,10 +38,13 @@ import dev.frost819.newbv.data.datastore.PlaySpeed
 import dev.frost819.newbv.data.datastore.Prefs
 import dev.frost819.newbv.data.datastore.Resolution
 import dev.frost819.newbv.data.datastore.VideoCodec
+import dev.frost819.newbv.data.datastore.VideoEnhanceMode
 import dev.frost819.newbv.player.AbstractVideoPlayer
 import dev.frost819.newbv.player.CdnSelector
+import dev.frost819.newbv.player.VideoEnhanceState
 import dev.frost819.newbv.player.VideoPlayerListener
 import dev.frost819.newbv.player.impl.exo.ExoPlayerFactory
+import dev.frost819.newbv.player.impl.exo.MediaRequestHeaders
 import io.mockk.clearMocks
 import io.mockk.coEvery
 import io.mockk.coVerify
@@ -52,20 +59,25 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
+import kotlinx.coroutines.withContext
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
 import java.io.IOException
 import kotlin.coroutines.Continuation
 import kotlin.coroutines.intrinsics.COROUTINE_SUSPENDED
+import kotlin.coroutines.resume
 import kotlin.coroutines.suspendCoroutine
+import dev.frost819.newbv.biliapi.entity.ApiType as BiliApiType
 import dev.frost819.newbv.data.datastore.ApiType as DataApiType
 
 /**
@@ -121,6 +133,7 @@ class PlayerViewModelTest {
         every { Prefs.defaultPlaySpeed } returns PlaySpeed.X1
         every { Prefs.enableSoftwareVideoDecoder } returns false
         every { Prefs.autoSelectCdn } returns false
+        every { Prefs.videoEnhanceMode } returns VideoEnhanceMode.Off
 
         mockPlayer = mockk(relaxed = true)
 
@@ -416,7 +429,7 @@ class PlayerViewModelTest {
     @Test
     fun `playNewVideo clears playData and resets UI state`() =
         runTest(testDispatcher) {
-            coEvery { videoPlayRepository.getPlayData(any(), any(), any()) } coAnswers {
+            coEvery { videoPlayRepository.getPlayData(any(), any(), any(), any()) } coAnswers {
                 delay(Long.MAX_VALUE)
                 error("unreachable")
             }
@@ -436,7 +449,7 @@ class PlayerViewModelTest {
     @Test
     fun `playNewVideo emits videoSwitchEvent`() =
         runTest(testDispatcher) {
-            coEvery { videoPlayRepository.getPlayData(any(), any(), any()) } coAnswers {
+            coEvery { videoPlayRepository.getPlayData(any(), any(), any(), any()) } coAnswers {
                 delay(Long.MAX_VALUE)
                 error("unreachable")
             }
@@ -455,7 +468,7 @@ class PlayerViewModelTest {
     fun `playNewVideo pauses old player`() =
         runTest(testDispatcher) {
             setVideoPlayer(mockPlayer)
-            coEvery { videoPlayRepository.getPlayData(any(), any(), any()) } coAnswers {
+            coEvery { videoPlayRepository.getPlayData(any(), any(), any(), any()) } coAnswers {
                 delay(Long.MAX_VALUE)
                 error("unreachable")
             }
@@ -468,7 +481,7 @@ class PlayerViewModelTest {
     @Test
     fun `playNewVideo applies author from list item immediately`() =
         runTest(testDispatcher) {
-            coEvery { videoPlayRepository.getPlayData(any(), any(), any()) } coAnswers {
+            coEvery { videoPlayRepository.getPlayData(any(), any(), any(), any()) } coAnswers {
                 delay(Long.MAX_VALUE)
                 error("unreachable")
             }
@@ -491,11 +504,11 @@ class PlayerViewModelTest {
     @Test
     fun `playNewVideo overrides author with loaded detail`() =
         runTest(testDispatcher) {
-            coEvery { videoPlayRepository.getPlayData(any(), any(), any()) } coAnswers {
+            coEvery { videoPlayRepository.getPlayData(any(), any(), any(), any()) } coAnswers {
                 delay(Long.MAX_VALUE)
                 error("unreachable")
             }
-            val detail = mockk<VideoDetail>()
+            val detail = fakeVideoDetail(cid = 20L)
             every { detail.aid } returns 10L
             every { detail.author } returns Author(mid = 777L, name = "详情UP", face = "")
             every { videoInfoRepository.videoDetail } returns MutableStateFlow(detail)
@@ -519,7 +532,7 @@ class PlayerViewModelTest {
     @Test
     fun `playNewVideo clears stale author when list item has none`() =
         runTest(testDispatcher) {
-            coEvery { videoPlayRepository.getPlayData(any(), any(), any()) } coAnswers {
+            coEvery { videoPlayRepository.getPlayData(any(), any(), any(), any()) } coAnswers {
                 delay(Long.MAX_VALUE)
                 error("unreachable")
             }
@@ -614,7 +627,7 @@ class PlayerViewModelTest {
     @Test
     fun `playNewVideo clears online watching then refetches for new cid instantly`() =
         runTest(testDispatcher) {
-            coEvery { videoPlayRepository.getPlayData(any(), any(), any()) } coAnswers {
+            coEvery { videoPlayRepository.getPlayData(any(), any(), any(), any()) } coAnswers {
                 delay(Long.MAX_VALUE)
                 error("unreachable")
             }
@@ -838,7 +851,11 @@ class PlayerViewModelTest {
             wantPlayback()
 
             viewModel.executePlayback(
-                PlayerViewModel.MediaUrls("https://cdn.example/v.m4s", "https://cdn.example/a.m4s"),
+                PlayerViewModel.MediaUrls(
+                    "https://cdn.example/v.m4s",
+                    "https://cdn.example/a.m4s",
+                    videoEnhance = null,
+                ),
             )
 
             // prepare 之后、start 之前 seek：播放器直接从续播点开始缓冲，不会先播一下片头
@@ -862,7 +879,7 @@ class PlayerViewModelTest {
             setVideoPlayer(mockPlayer)
             wantPlayback()
 
-            viewModel.executePlayback(PlayerViewModel.MediaUrls("https://cdn.example/v.m4s", null))
+            viewModel.executePlayback(PlayerViewModel.MediaUrls("https://cdn.example/v.m4s", null, videoEnhance = null))
 
             verify(exactly = 0) { mockPlayer.seekTo(any()) }
             verify { mockPlayer.start() }
@@ -875,7 +892,7 @@ class PlayerViewModelTest {
             // 加载期间离开了播放页或切到后台
             viewModel.pausePlayback()
 
-            viewModel.executePlayback(PlayerViewModel.MediaUrls("https://cdn.example/v.m4s", null))
+            viewModel.executePlayback(PlayerViewModel.MediaUrls("https://cdn.example/v.m4s", null, videoEnhance = null))
 
             // 人已经不在播放页，不能等地址解析完就在后台出声
             verify(exactly = 0) { mockPlayer.start() }
@@ -1068,7 +1085,7 @@ class PlayerViewModelTest {
             every { Prefs.actionAfterPlay } returns ActionAfterPlay.PlayRelated
             every { videoInfoRepository.relatedVideos } returns
                 MutableStateFlow(listOf(relatedVideo(aid = 999L, cid = 888L)))
-            coEvery { videoPlayRepository.getPlayData(any(), any(), any()) } coAnswers {
+            coEvery { videoPlayRepository.getPlayData(any(), any(), any(), any()) } coAnswers {
                 delay(Long.MAX_VALUE)
                 error("unreachable")
             }
@@ -1613,7 +1630,7 @@ class PlayerViewModelTest {
             getVideoPlayerListener().onBuffering()
 
             // 旧视频的计时还挂着，此时换了画质 / 换了集
-            viewModel.executePlayback(PlayerViewModel.MediaUrls(cdn1, cdnAudio))
+            viewModel.executePlayback(PlayerViewModel.MediaUrls(cdn1, cdnAudio, videoEnhance = null))
             advanceTimeBy(PlayerConstants.BUFFERING_CDN_SWITCH_DELAY_MS * 2)
 
             // 只允许换源本身这一次 playUrl，不能再用旧候选去重播
@@ -1742,7 +1759,7 @@ class PlayerViewModelTest {
     @Test
     fun `playNewVideo resets media profile from prefs`() =
         runTest(testDispatcher) {
-            coEvery { videoPlayRepository.getPlayData(any(), any(), any()) } coAnswers {
+            coEvery { videoPlayRepository.getPlayData(any(), any(), any(), any()) } coAnswers {
                 delay(Long.MAX_VALUE)
                 error("unreachable")
             }
@@ -2076,7 +2093,7 @@ class PlayerViewModelTest {
     fun `loadPlaybackConfig toasts when device cannot decode requested quality`() =
         runTest(testDispatcher) {
             every { Prefs.defaultQuality } returns Resolution.R4K
-            coEvery { videoPlayRepository.getPlayData(any(), any(), any()) } returns
+            coEvery { videoPlayRepository.getPlayData(any(), any(), any(), any()) } returns
                 PlayData(
                     dashVideos =
                         listOf(
@@ -2107,7 +2124,7 @@ class PlayerViewModelTest {
         runTest(testDispatcher) {
             every { Prefs.defaultQuality } returns Resolution.R4K
             every { Prefs.defaultVideoCodec } returns VideoCodec.HEVC
-            coEvery { videoPlayRepository.getPlayData(any(), any(), any()) } returns
+            coEvery { videoPlayRepository.getPlayData(any(), any(), any(), any()) } returns
                 PlayData(
                     dashVideos = listOf(dashVideo(Resolution.R1080P.code, 7, "avc1.640028")),
                     dashAudios = emptyList(),
@@ -2131,6 +2148,9 @@ class PlayerViewModelTest {
         val detail = mockk<VideoDetail>()
         every { detail.cid } returns cid
         every { detail.author } returns Author(mid = 42L, name = "UP", face = "face")
+        // 普通视频：不重定向到番剧分集
+        every { detail.redirectToEp } returns false
+        every { detail.epid } returns null
         return detail
     }
 
@@ -2233,5 +2253,1398 @@ class PlayerViewModelTest {
             assertThat(state.cid).isEqualTo(111L)
             assertThat(state.lastPlayed).isEqualTo(0)
             viewModel.viewModelScope.cancel()
+        }
+
+    // ── 智能修复流（qn=100）──────────────────────────────────────
+
+    /** 智能修复流：只有 AVC，720P，qn 固定为 100。 */
+    private val remasterTrack =
+        DashVideo(
+            quality = 100,
+            baseUrl = "https://example.com/remaster-7.m4s",
+            bandwidth = 1_500_000,
+            codecId = 7,
+            width = 1280,
+            height = 720,
+            frameRate = "30",
+            backUrl = emptyList(),
+            codecs = "avc1.64001F",
+        )
+
+    /** 一条 720P 修复流 + 一条 720P 普通流。 */
+    private fun remasterPlayData() =
+        PlayData(
+            dashVideos = listOf(remasterTrack, dashVideo(64, 7, "avc1.64001F", 1280, 720)),
+            dashAudios = listOf(dashAudio(30280)),
+        )
+
+    @Test
+    fun `loadPlaybackConfig lists remaster in the quality menu without selecting it`() =
+        runTest(testDispatcher) {
+            every { Prefs.preferRemaster } returns false
+            // 默认分辨率高于所有普通档位：修复流（qn=100）要是混进候选，会被当成「不超过默认值的最高档」选中
+            every { Prefs.defaultQuality } returns Resolution.R1080PPlus
+            coEvery { videoPlayRepository.getPlayData(any(), any(), any(), any()) } returns
+                PlayData(
+                    dashVideos = listOf(remasterTrack, dashVideo(80, 7, "avc1.64001F", 1920, 1080)),
+                    dashAudios = listOf(dashAudio(30280)),
+                )
+
+            viewModel.uiEffect.test {
+                loadPlaybackConfigForTest(aid = 1L, cid = 2L)
+                advanceUntilIdle()
+
+                // 没有降档，就不该提示「当前设备不支持 智能修复」
+                expectNoEvents()
+            }
+
+            val state = viewModel.uiState.value
+            // 修复流作为独立档位列出；用户没开「优先智能修复」时仍按默认分辨率选普通流
+            assertThat(state.availableQuality.keys).containsExactly(100, 80)
+            assertThat(state.availableQuality[100]).isEqualTo("智能修复")
+            assertThat(state.mediaProfileState.qualityId).isEqualTo(80)
+        }
+
+    @Test
+    fun `loadPlaybackConfig prefers the remaster stream when the user opted in`() =
+        runTest(testDispatcher) {
+            every { Prefs.preferRemaster } returns true
+            coEvery { videoPlayRepository.getPlayData(any(), any(), any(), any()) } returns remasterPlayData()
+
+            loadPlaybackConfigForTest(aid = 1L, cid = 2L)
+            advanceUntilIdle()
+
+            assertThat(viewModel.uiState.value.mediaProfileState.qualityId).isEqualTo(100)
+            assertThat(viewModel.uiState.value.availableVideoCodec).containsExactly(VideoCodec.AVC)
+        }
+
+    @Test
+    fun `loadPlaybackConfig keeps the regular stream when remaster exceeds the default quality`() =
+        runTest(testDispatcher) {
+            every { Prefs.preferRemaster } returns true
+            every { Prefs.defaultQuality } returns Resolution.R480P
+            coEvery { videoPlayRepository.getPlayData(any(), any(), any(), any()) } returns remasterPlayData()
+
+            loadPlaybackConfigForTest(aid = 1L, cid = 2L)
+            advanceUntilIdle()
+
+            assertThat(viewModel.uiState.value.mediaProfileState.qualityId).isEqualTo(64)
+        }
+
+    @Test
+    fun `loadPlaybackConfig does not fall back onto remaster when a regular quality is undecodable`() =
+        runTest(testDispatcher) {
+            // 回归：qn 100 落在 1080P 与 1080P+ 之间。默认 4K、1080P60 本机解不了时，
+            // 「不高于目标的最高档」的下一档就是它——修复流不能被当成普通档位顶上去
+            every { Prefs.defaultQuality } returns Resolution.R4K
+            every { Prefs.preferRemaster } returns false
+            every { videoCapabilityProvider.isDecodable(match { it.codec == VideoCodec.HEVC }) } returns false
+            coEvery { videoPlayRepository.getPlayData(any(), any(), any(), any()) } returns
+                PlayData(
+                    dashVideos =
+                        listOf(
+                            remasterTrack,
+                            dashVideo(116, 12, "hev1.1.6.L120.90"),
+                            dashVideo(80, 7, "avc1.640028"),
+                        ),
+                    dashAudios = emptyList(),
+                )
+
+            loadPlaybackConfigForTest(aid = 1L, cid = 2L)
+            advanceUntilIdle()
+
+            assertThat(viewModel.uiState.value.mediaProfileState.qualityId).isEqualTo(80)
+        }
+
+    @Test
+    fun `updateMediaProfile switching to remaster plays its url with a codec it actually has`() =
+        runTest(testDispatcher) {
+            setVideoPlayer(mockPlayer)
+            every { mockPlayer.currentPosition } returns 0L
+            setPlayData(
+                PlayData(
+                    dashVideos = listOf(remasterTrack, dashVideo(80, 12, "hev1.1.6.L150.90")),
+                    dashAudios = listOf(dashAudio(30280)),
+                ),
+            )
+            updateUiState {
+                it.copy(
+                    mediaProfileState =
+                        MediaProfileState(
+                            qualityId = 80,
+                            videoCodec = VideoCodec.HEVC,
+                            audio = Audio.A192K,
+                        ),
+                )
+            }
+
+            viewModel.updateMediaProfile(MediaProfileSettingAction.SetQuality(100))
+            advanceUntilIdle()
+
+            // 修复流只有 AVC：编码跟着换，状态里不能记着一个实际没在播的 HEVC
+            assertThat(viewModel.uiState.value.mediaProfileState.videoCodec).isEqualTo(VideoCodec.AVC)
+            verify { mockPlayer.playUrl(match { it.contains("remaster-7") }, any()) }
+        }
+
+    @Test
+    fun `updateMediaProfile never falls back from a regular quality onto the remaster stream`() =
+        runTest(testDispatcher) {
+            setVideoPlayer(mockPlayer)
+            every { mockPlayer.currentPosition } returns 0L
+            // 只有修复流，而用户选的是普通档位：解析必须失败，而不是按 qn 排序偷偷播修复流
+            setPlayData(PlayData(dashVideos = listOf(remasterTrack), dashAudios = emptyList()))
+            updateUiState {
+                it.copy(
+                    mediaProfileState =
+                        MediaProfileState(
+                            qualityId = 80,
+                            videoCodec = VideoCodec.AVC,
+                            audio = Audio.A192K,
+                        ),
+                )
+            }
+
+            viewModel.updateMediaProfile(MediaProfileSettingAction.SetQuality(64))
+            advanceUntilIdle()
+
+            verify(exactly = 0) { mockPlayer.playUrl(any(), any()) }
+            assertThat(viewModel.uiState.value.playerState).isInstanceOf(PlayerState.Error::class.java)
+        }
+
+    @Test
+    fun `onVideoDecodeUnsupported falls back from remaster to a regular quality`() =
+        runTest(testDispatcher) {
+            setVideoPlayer(mockPlayer)
+            every { mockPlayer.currentPosition } returns 1000L
+            setPlayData(remasterPlayData())
+            updateUiState {
+                it.copy(
+                    mediaProfileState =
+                        MediaProfileState(
+                            qualityId = 100,
+                            videoCodec = VideoCodec.AVC,
+                            audio = Audio.A192K,
+                        ),
+                )
+            }
+
+            getVideoPlayerListener().onVideoDecodeUnsupported()
+            advanceUntilIdle()
+
+            assertThat(viewModel.uiState.value.mediaProfileState.qualityId).isEqualTo(64)
+            verify { mockPlayer.playUrl(match { it.contains("64-7") }, any()) }
+        }
+
+    // ── 端侧画质增强 ────────────────────────────────────────────
+
+    /**
+     * 等真实 IO 线程上的工作切回主线程。
+     *
+     * 测试调度器管不到 `Dispatchers.IO`：`advanceUntilIdle()` 返回时 IO 协程可能还没跑到切回主线程那一步。
+     * 这里隔一小会儿就跑一遍主线程队列，直到 [done] 成立；超过 10 秒放弃，交给后面的断言报错。
+     */
+    private suspend fun TestScope.awaitOnMain(done: () -> Boolean) {
+        val deadline = System.currentTimeMillis() + 10_000
+        while (!done() && System.currentTimeMillis() < deadline) {
+            withContext(Dispatchers.Default) { delay(20) }
+            runCurrent()
+        }
+    }
+
+    /** 让 ViewModel 解析一次 [track] 的播放地址；增强配置就是在这一步下发给播放器的。 */
+    private fun prepareEnhancePlayback(track: DashVideo) {
+        setVideoPlayer(mockPlayer)
+        every { mockPlayer.currentPosition } returns 0L
+        setPlayData(PlayData(dashVideos = listOf(track), dashAudios = listOf(dashAudio(30280))))
+        updateUiState {
+            it.copy(
+                mediaProfileState =
+                    MediaProfileState(
+                        qualityId = 116,
+                        videoCodec = VideoCodec.AVC,
+                        audio = Audio.A192K,
+                    ),
+            )
+        }
+        viewModel.updateMediaProfile(MediaProfileSettingAction.SetQuality(track.quality))
+    }
+
+    @Test
+    fun `enhancement stays off by default`() =
+        runTest(testDispatcher) {
+            every { Prefs.videoEnhanceMode } returns VideoEnhanceMode.Off
+            prepareEnhancePlayback(dashVideo(32, 7, "avc1.64001D", 854, 480))
+            advanceUntilIdle()
+
+            verify { mockPlayer.setVideoEnhance(null) }
+        }
+
+    @Test
+    fun `auto mode enhances a low-resolution video and asks for upscaling only`() =
+        runTest(testDispatcher) {
+            every { Prefs.videoEnhanceMode } returns VideoEnhanceMode.Auto
+            prepareEnhancePlayback(dashVideo(32, 7, "avc1.64001D", 854, 480))
+            advanceUntilIdle()
+
+            verify { mockPlayer.setVideoEnhance(match { it != null && it.requireUpscale }) }
+        }
+
+    @Test
+    fun `always-on mode enhances without requiring upscaling`() =
+        runTest(testDispatcher) {
+            every { Prefs.videoEnhanceMode } returns VideoEnhanceMode.On
+            prepareEnhancePlayback(dashVideo(80, 7, "avc1.640028", 1920, 1080))
+            advanceUntilIdle()
+
+            verify { mockPlayer.setVideoEnhance(match { it != null && !it.requireUpscale }) }
+        }
+
+    @Test
+    fun `enhancement is never requested for 10-bit or Dolby Vision tracks`() =
+        runTest(testDispatcher) {
+            every { Prefs.videoEnhanceMode } returns VideoEnhanceMode.On
+            prepareEnhancePlayback(dashVideo(64, 12, "hev1.2.4.L153.B0", 1280, 720))
+            advanceUntilIdle()
+            prepareEnhancePlayback(dashVideo(126, 0, "dvh1.05.01", 1920, 1080))
+            advanceUntilIdle()
+
+            verify(exactly = 2) { mockPlayer.setVideoEnhance(null) }
+        }
+
+    @Test
+    fun `a GPU pipeline failure is reported to the user`() =
+        runTest(testDispatcher) {
+            viewModel.uiEffect.test {
+                getVideoPlayerListener().onVideoEnhanceStateChanged(VideoEnhanceState.Failed)
+                advanceUntilIdle()
+
+                val effect = awaitItem()
+                assertThat(effect).isInstanceOf(PlayerUiEffect.ShowToast::class.java)
+                assertThat((effect as PlayerUiEffect.ShowToast).message).isEqualTo("画质增强在本机无法运行，已恢复为直接输出")
+            }
+
+            assertThat(viewModel.uiState.value.videoEnhanceState).isEqualTo(VideoEnhanceState.Failed)
+        }
+
+    @Test
+    fun `enhancement turning active is silent`() =
+        runTest(testDispatcher) {
+            viewModel.uiEffect.test {
+                getVideoPlayerListener().onVideoEnhanceStateChanged(VideoEnhanceState.Active)
+                advanceUntilIdle()
+
+                expectNoEvents()
+            }
+
+            assertThat(viewModel.uiState.value.videoEnhanceState).isEqualTo(VideoEnhanceState.Active)
+        }
+
+    @Test
+    fun `enhancement options reach the player on the main thread when a video is first loaded`() =
+        runTest(testDispatcher) {
+            every { Prefs.videoEnhanceMode } returns VideoEnhanceMode.On
+            setVideoPlayer(mockPlayer)
+            every { mockPlayer.currentPosition } returns 0L
+            coEvery { videoPlayRepository.getPlayData(any(), any(), any(), any()) } returns
+                PlayData(
+                    dashVideos = listOf(dashVideo(32, 7, "avc1.64001D", 854, 480)),
+                    dashAudios = listOf(dashAudio(30280)),
+                )
+            updateUiState { it.copy(aid = 1L, cid = 2L) }
+            val callingThreads = mutableListOf<Thread>()
+            every { mockPlayer.setVideoEnhance(any()) } answers {
+                callingThreads += Thread.currentThread()
+            }
+
+            viewModel.loadVideoWithResources()
+            awaitOnMain { callingThreads.isNotEmpty() }
+
+            // 首次加载时地址解析跑在 IO 线程上，ExoPlayer 却只允许在主线程访问。
+            // 测试里主线程的任务由测试调度器在当前线程执行，所以调用必须发生在测试线程上
+            // （比对线程对象而不是线程名：协程调试信息会给同一个线程挂上不同的名字）
+            assertWithMessage("playerState=${viewModel.uiState.value.playerState}")
+                .that(callingThreads)
+                .containsExactly(Thread.currentThread())
+            verifyOrder {
+                mockPlayer.setVideoEnhance(match { it != null })
+                mockPlayer.playUrl(any(), any())
+                mockPlayer.prepare()
+            }
+        }
+
+    @Test
+    fun `switching CDN keeps the enhancement options of the current track`() =
+        runTest(testDispatcher) {
+            every { Prefs.videoEnhanceMode } returns VideoEnhanceMode.On
+            prepareEnhancePlayback(
+                dashVideo(32, 7, "avc1.64001D", 854, 480).copy(backUrl = listOf("https://example.com/32-7-back.m4s")),
+            )
+            advanceUntilIdle()
+            // 换线只在开启自动选源时才做；地址解析时它是关着的，所以候选保持原顺序
+            every { Prefs.autoSelectCdn } returns true
+            clearMocks(mockPlayer, answers = false, recordedCalls = true)
+
+            getVideoPlayerListener().onError(IOException("source error"))
+            advanceUntilIdle()
+
+            verifyOrder {
+                mockPlayer.setVideoEnhance(match { it != null })
+                mockPlayer.playUrl("https://example.com/32-7-back.m4s", any())
+            }
+        }
+
+    // ── 拉流请求头 ──────────────────────────────────────────────
+
+    private val webMediaHeaders =
+        mapOf(MediaRequestHeaders.REFERER_HEADER to PlayerConstants.WEB_REFERER)
+
+    /** 用由 [signedBy] 签发的播放数据起播。 */
+    private fun playWithUrlSignedBy(signedBy: BiliApiType) {
+        setVideoPlayer(mockPlayer)
+        every { mockPlayer.currentPosition } returns 0L
+        setPlayData(
+            PlayData(
+                dashVideos = listOf(dashVideo(80, 7, "avc1.640028", 1920, 1080)),
+                dashAudios = listOf(dashAudio(30280)),
+                urlSignedBy = signedBy,
+            ),
+        )
+        wantPlayback()
+
+        viewModel.executePlayback(
+            PlayerViewModel.MediaUrls("https://cdn.example/v.m4s", null, videoEnhance = null),
+        )
+    }
+
+    @Test
+    fun `web-signed urls are played with the bilibili referer`() =
+        runTest(testDispatcher) {
+            // App 接口模式下遇到 DRM 番剧会借用 Web 接口取流：设置是 App，地址却是 Web 签发的。
+            // Web 签发的地址不带 Referer 会 403
+            every { Prefs.apiType } returns DataApiType.App
+
+            playWithUrlSignedBy(BiliApiType.Web)
+
+            verify { mockPlayer.setHeader(webMediaHeaders) }
+            verifyOrder {
+                mockPlayer.setHeader(webMediaHeaders)
+                mockPlayer.playUrl(any(), any())
+            }
+        }
+
+    @Test
+    fun `app-signed urls are played without a referer`() =
+        runTest(testDispatcher) {
+            // App 签发的地址带了 Referer 反而会 403
+            every { Prefs.apiType } returns DataApiType.Web
+
+            playWithUrlSignedBy(BiliApiType.App)
+
+            verify { mockPlayer.setHeader(emptyMap()) }
+        }
+
+    @Test
+    fun `media headers follow the preferred api before play data arrives`() =
+        runTest(testDispatcher) {
+            setVideoPlayer(mockPlayer)
+            every { mockPlayer.currentPosition } returns 0L
+            wantPlayback()
+            val mediaUrls = PlayerViewModel.MediaUrls("https://cdn.example/v.m4s", null, videoEnhance = null)
+
+            every { Prefs.apiType } returns DataApiType.Web
+            viewModel.executePlayback(mediaUrls)
+            verify { mockPlayer.setHeader(webMediaHeaders) }
+
+            clearMocks(mockPlayer, answers = false, recordedCalls = true)
+            every { Prefs.apiType } returns DataApiType.App
+            viewModel.executePlayback(mediaUrls)
+            verify { mockPlayer.setHeader(emptyMap()) }
+        }
+
+    @Test
+    fun `replaying a stream re-applies the headers of its signer`() =
+        runTest(testDispatcher) {
+            // 切档会重新取流：换档后下发给播放器的请求头必须跟着当前地址的签发接口走
+            every { Prefs.apiType } returns DataApiType.App
+            prepareEnhancePlayback(dashVideo(32, 7, "avc1.64001D", 854, 480))
+            advanceUntilIdle()
+
+            verifyOrder {
+                mockPlayer.setHeader(webMediaHeaders)
+                mockPlayer.playUrl(any(), any())
+            }
+        }
+
+    // ── 取流接口的选择 ──────────────────────────────────────────
+
+    /** 让两个接口返回可区分的流：番剧接口给 1080P+，普通视频接口给 1080P。 */
+    private fun stubApiSpecificStreams() {
+        coEvery { videoPlayRepository.getPgcPlayData(any(), any(), any(), any(), any(), any()) } returns
+            PlayData(
+                dashVideos = listOf(dashVideo(112, 7, "avc1.640028", 1920, 1080)),
+                dashAudios = listOf(dashAudio(30280)),
+            )
+        coEvery { videoPlayRepository.getPlayData(any(), any(), any(), any()) } returns
+            PlayData(
+                dashVideos = listOf(dashVideo(80, 7, "avc1.640028", 1920, 1080)),
+                dashAudios = listOf(dashAudio(30280)),
+            )
+    }
+
+    /** 加载一次 [epid] 对应的视频并等取流返回；番剧接口给 1080P+，普通视频接口给 1080P。 */
+    private suspend fun TestScope.loadVideo(epid: Int?) {
+        setVideoPlayer(mockPlayer)
+        every { mockPlayer.currentPosition } returns 0L
+        stubApiSpecificStreams()
+        updateUiState { it.copy(aid = 1L, cid = 2L, epid = epid) }
+
+        viewModel.loadVideoWithResources()
+        awaitOnMain {
+            viewModel.uiState.value.availableQuality
+                .isNotEmpty()
+        }
+    }
+
+    @Test
+    fun `bangumi episodes get their streams from the pgc api`() =
+        runTest(testDispatcher) {
+            // 普通视频接口对 DRM 番剧不提供流（Web 返回 -404，App 只到 720P），必须走番剧接口
+            loadVideo(epid = 469110)
+
+            coVerify(exactly = 1) {
+                videoPlayRepository.getPgcPlayData(
+                    aid = 1L,
+                    cid = 2L,
+                    epid = 469110,
+                    preferCodec = any(),
+                    preferApiType = BiliApiType.Web,
+                    requestRemaster = true,
+                )
+            }
+            coVerify(exactly = 0) { videoPlayRepository.getPlayData(any(), any(), any(), any()) }
+        }
+
+    @Test
+    fun `ugc videos keep using the video api`() =
+        runTest(testDispatcher) {
+            loadVideo(epid = null)
+
+            coVerify(exactly = 1) {
+                videoPlayRepository.getPlayData(
+                    aid = 1L,
+                    cid = 2L,
+                    preferApiType = BiliApiType.Web,
+                    requestRemaster = true,
+                )
+            }
+            coVerify(exactly = 0) { videoPlayRepository.getPgcPlayData(any(), any(), any(), any(), any(), any()) }
+        }
+
+    // ── 番剧分集的分集 ID ───────────────────────────────────────
+
+    /** 一个重定向到番剧分集 [epid] 的视频详情（aid = 10）。 */
+    private fun detailRedirectingToEpisode(epid: Int?): VideoDetail {
+        val detail = fakeVideoDetail(cid = 111L)
+        every { detail.aid } returns 10L
+        every { detail.redirectToEp } returns true
+        every { detail.epid } returns epid
+        return detail
+    }
+
+    /** 让仓库里现成的视频详情是 [detail]。 */
+    private fun currentDetailIs(detail: VideoDetail?) {
+        every { videoInfoRepository.videoDetail } returns MutableStateFlow(detail)
+    }
+
+    /** 让仓库在 `loadVideoDetail` 返回之后才有 [detail]（播放器内切集时不等详情）。 */
+    private fun detailArrivesWithLoad(detail: VideoDetail) {
+        val detailFlow = MutableStateFlow<VideoDetail?>(null)
+        every { videoInfoRepository.videoDetail } returns detailFlow
+        coEvery { videoInfoRepository.loadVideoDetail(any(), any(), any()) } coAnswers {
+            detailFlow.value = detail
+        }
+    }
+
+    /**
+     * 进会话、加载一次详情并返回播放状态里的分集 ID。
+     *
+     * [initSession] 会启动时钟、在线人数这类周期任务，断言失败时也必须取消 `viewModelScope`，
+     * 否则 `runTest` 收尾时会沿着虚拟时间无限推进。
+     */
+    private suspend fun TestScope.epidAfterLoadingDetail(epidFromRoute: Int? = null): Int? {
+        initSession(aid = 10, cid = 111L)
+        epidFromRoute?.let { routeEpid -> updateUiState { it.copy(epid = routeEpid) } }
+        return try {
+            viewModel.loadVideoDetail(aid = 10)
+            runCurrent()
+            viewModel.uiState.value.epid
+        } finally {
+            viewModel.viewModelScope.cancel()
+        }
+    }
+
+    @Test
+    fun `loadVideoDetail adopts the episode id of a detail redirecting to a bangumi episode`() =
+        runTest(testDispatcher) {
+            // 经视频详情页、搜索、历史打开的番剧分集，路由里没有分集 ID；详情的 redirect_url 里有。
+            // 补上之后取流才会走番剧接口，否则 DRM 番剧在普通视频接口上拿不到流
+            currentDetailIs(detailRedirectingToEpisode(epid = 5127858))
+
+            assertThat(epidAfterLoadingDetail()).isEqualTo(5127858)
+        }
+
+    @Test
+    fun `loadVideoDetail keeps the episode id given by the route`() =
+        runTest(testDispatcher) {
+            currentDetailIs(detailRedirectingToEpisode(epid = 5127858))
+
+            assertThat(epidAfterLoadingDetail(epidFromRoute = 7)).isEqualTo(7)
+        }
+
+    @Test
+    fun `loadVideoDetail leaves the episode id unset for a plain video`() =
+        runTest(testDispatcher) {
+            currentDetailIs(fakeVideoDetail(cid = 111L))
+
+            assertThat(epidAfterLoadingDetail()).isNull()
+        }
+
+    @Test
+    fun `loadVideoDetail ignores the episode id of a detail that does not redirect`() =
+        runTest(testDispatcher) {
+            // 分集 ID 只在详情确实重定向到番剧页时才算数
+            val detail = fakeVideoDetail(cid = 111L)
+            every { detail.epid } returns 5127858
+            currentDetailIs(detail)
+
+            assertThat(epidAfterLoadingDetail()).isNull()
+        }
+
+    @Test
+    fun `playNewVideo refetches from the pgc api once the detail reveals a bangumi episode`() =
+        runTest(testDispatcher) {
+            // UGC 合集的列表项不带分集 ID：切过去时只能先按普通视频取流，详情回来才发现是番剧分集。
+            // 不重新取的话 DRM 番剧在 Web 接口上直接报错，App 接口上只到 720P
+            setVideoPlayer(mockPlayer)
+            stubApiSpecificStreams()
+            detailArrivesWithLoad(detailRedirectingToEpisode(epid = 5127858))
+
+            viewModel.playNewVideo(VideoListItem(aid = 10, cid = 111L, title = "ep"))
+            awaitOnMain {
+                viewModel.uiState.value.availableQuality
+                    .containsKey(112)
+            }
+            runCurrent()
+
+            assertThat(viewModel.uiState.value.epid).isEqualTo(5127858)
+            coVerify(exactly = 1) {
+                videoPlayRepository.getPgcPlayData(
+                    aid = 10L,
+                    cid = 111L,
+                    epid = 5127858,
+                    preferCodec = any(),
+                    preferApiType = BiliApiType.Web,
+                    requestRemaster = true,
+                )
+            }
+        }
+
+    @Test
+    fun `playNewVideo keeps the video api for a plain video`() =
+        runTest(testDispatcher) {
+            setVideoPlayer(mockPlayer)
+            stubApiSpecificStreams()
+            val detail = fakeVideoDetail(cid = 111L)
+            every { detail.aid } returns 10L
+            every { detail.epid } returns 5127858
+            detailArrivesWithLoad(detail)
+
+            viewModel.playNewVideo(VideoListItem(aid = 10, cid = 111L, title = "video"))
+            awaitOnMain {
+                viewModel.uiState.value.availableQuality
+                    .isNotEmpty()
+            }
+            runCurrent()
+
+            assertThat(viewModel.uiState.value.epid).isNull()
+            coVerify(exactly = 1) {
+                videoPlayRepository.getPlayData(
+                    aid = 10L,
+                    cid = 111L,
+                    preferApiType = BiliApiType.Web,
+                    requestRemaster = true,
+                )
+            }
+            coVerify(exactly = 0) { videoPlayRepository.getPgcPlayData(any(), any(), any(), any(), any(), any()) }
+        }
+
+    @Test
+    fun `playNewVideo fetches once when the list item already carries the episode id`() =
+        runTest(testDispatcher) {
+            // 番剧详情页填的播放列表自带分集 ID：取流一开始就走番剧接口，详情回来不必重来
+            setVideoPlayer(mockPlayer)
+            stubApiSpecificStreams()
+            detailArrivesWithLoad(detailRedirectingToEpisode(epid = 5127858))
+
+            viewModel.playNewVideo(VideoListItem(aid = 10, cid = 111L, epid = 5127858, title = "ep"))
+            awaitOnMain {
+                viewModel.uiState.value.availableQuality
+                    .containsKey(112)
+            }
+            runCurrent()
+
+            coVerify(exactly = 1) {
+                videoPlayRepository.getPgcPlayData(
+                    aid = 10L,
+                    cid = 111L,
+                    epid = 5127858,
+                    preferCodec = any(),
+                    preferApiType = BiliApiType.Web,
+                    requestRemaster = true,
+                )
+            }
+            coVerify(exactly = 0) { videoPlayRepository.getPlayData(any(), any(), any(), any()) }
+        }
+
+    @Test
+    fun `playNewVideo keeps the episode id when switching to another page of the same video`() =
+        runTest(testDispatcher) {
+            // 分 P 列表项不带分集 ID；番剧分集的各个分 P 共用同一个分集 ID，丢了就会退回普通视频接口
+            setVideoPlayer(mockPlayer)
+            stubApiSpecificStreams()
+            initSession(aid = 10, cid = 111L)
+            updateUiState { it.copy(epid = 5127858) }
+
+            try {
+                viewModel.playNewVideo(VideoListItem(aid = 10, cid = 222L, title = "P2"))
+                awaitOnMain {
+                    viewModel.uiState.value.availableQuality
+                        .isNotEmpty()
+                }
+
+                coVerify(exactly = 1) {
+                    videoPlayRepository.getPgcPlayData(
+                        aid = 10L,
+                        cid = 222L,
+                        epid = 5127858,
+                        preferCodec = any(),
+                        preferApiType = BiliApiType.Web,
+                        requestRemaster = true,
+                    )
+                }
+                coVerify(exactly = 0) { videoPlayRepository.getPlayData(any(), any(), any(), any()) }
+            } finally {
+                viewModel.viewModelScope.cancel()
+            }
+        }
+
+    @Test
+    fun `playNewVideo refetch keeps a pause pressed while loading`() =
+        runTest(testDispatcher) {
+            // 补分集 ID 的重新取流用户看不到：加载期间按过暂停，重载之后不能自己播起来
+            setVideoPlayer(mockPlayer)
+            stubApiSpecificStreams()
+            detailArrivesWithLoad(detailRedirectingToEpisode(epid = 5127858))
+
+            viewModel.playNewVideo(VideoListItem(aid = 10, cid = 111L, title = "ep"))
+            viewModel.pausePlayback()
+            awaitOnMain {
+                viewModel.uiState.value.availableQuality
+                    .containsKey(112)
+            }
+            runCurrent()
+
+            verify(exactly = 0) { mockPlayer.start() }
+        }
+
+    @Test
+    fun `playNewVideo does not refetch for a video switched away from`() =
+        runTest(testDispatcher) {
+            // 连续切换时上一个视频的详情才回来：既不能把它的分集 ID 记到当前视频上，也不能为它重新取流
+            setVideoPlayer(mockPlayer)
+            stubApiSpecificStreams()
+            val second = fakeVideoDetail(cid = 222L)
+            every { second.aid } returns 20L
+            val firstDetail = CompletableDeferred<Unit>()
+            val detailFlow = MutableStateFlow<VideoDetail?>(null)
+            every { videoInfoRepository.videoDetail } returns detailFlow
+            coEvery { videoInfoRepository.loadVideoDetail(eq(10L), any(), any()) } coAnswers {
+                firstDetail.await()
+                detailFlow.value = detailRedirectingToEpisode(epid = 5127858)
+            }
+            coEvery { videoInfoRepository.loadVideoDetail(eq(20L), any(), any()) } coAnswers {
+                detailFlow.value = second
+            }
+
+            viewModel.playNewVideo(VideoListItem(aid = 10, cid = 111L, title = "first"))
+            viewModel.playNewVideo(VideoListItem(aid = 20, cid = 222L, title = "second"))
+            awaitOnMain {
+                viewModel.uiState.value.availableQuality
+                    .isNotEmpty()
+            }
+            runCurrent()
+
+            firstDetail.complete(Unit)
+            runCurrent()
+
+            assertThat(viewModel.uiState.value.epid).isNull()
+            coVerify(exactly = 0) { videoPlayRepository.getPgcPlayData(any(), any(), any(), any(), any(), any()) }
+        }
+
+    // ── init 与播放列表 ─────────────────────────────────────────
+
+    @Test
+    fun `init keeps the playlist the detail page filled for the current video`() {
+        // 视频详情页、番剧详情页在跳转播放器前填好了 UGC 合集或整季分集，不能被换成单个视频。
+        // init 的状态更新是同步的：不进 runTest，免得它启动的周期任务拖垮调度器
+        val playlist = MutableStateFlow(listOf(VideoListItem(aid = 100L, cid = 200L, title = "合集里的当前视频")))
+        every { videoInfoRepository.videoList } returns playlist
+
+        viewModel.init(
+            aid = 100L,
+            cid = 200L,
+            epid = 62780,
+            title = "Test",
+            lastPlayed = 0,
+            fromSeason = false,
+            subType = 0,
+            seasonId = 0,
+            authorName = "UP",
+        )
+
+        verify(exactly = 0) { videoInfoRepository.updateVideoList(any()) }
+    }
+
+    @Test
+    fun `init replaces a playlist left over by another video with the current video`() {
+        // 播放列表是进程级共享的：从历史、搜索直进播放器时没有详情页来填，留着的是上一个视频的选集
+        val playlist = MutableStateFlow(listOf(VideoListItem(aid = 1L, cid = 2L, title = "上一个视频")))
+        every { videoInfoRepository.videoList } returns playlist
+
+        viewModel.init(
+            aid = 100L,
+            cid = 200L,
+            epid = null,
+            title = "当前视频",
+            lastPlayed = 0,
+            fromSeason = false,
+            subType = 0,
+            seasonId = 0,
+            authorName = "UP",
+        )
+
+        verify(exactly = 1) {
+            videoInfoRepository.updateVideoList(
+                listOf(VideoListItem(aid = 100L, cid = 200L, title = "当前视频")),
+            )
+        }
+    }
+
+    // ── 番剧分集的选集列表 ───────────────────────────────────────
+
+    /** 葫芦兄弟的合集稿件：它的 aid 与第 1 集相同，稿件的第 n 个分 P 就是第 n 集。 */
+    private val collectionAid = 2425770L
+
+    /** 葫芦兄弟整季分集（ss2514），cid 从 3684209 起逐集加一。 */
+    private fun gourdBrothersEpisodes(): List<VideoListItem> =
+        (1..13).map { index ->
+            VideoListItem(
+                aid = if (index == 1) collectionAid else 719288134L + index,
+                cid = 3684208L + index,
+                epid = 62779 + index,
+                seasonId = 2514,
+                title = "$index 第${index}集",
+            )
+        }
+
+    @Test
+    fun `loadVideoDetail replaces the playlist with the whole season once the episode id is known`() =
+        runTest(testDispatcher) {
+            // 历史里按稿件记录的番剧分集只带着 aid 进来，选集列表里本来只有它自己
+            currentDetailIs(detailRedirectingToEpisode(epid = 62780))
+            coEvery { videoInfoRepository.getPgcEpisodes(62780, BiliApiType.Web) } returns gourdBrothersEpisodes()
+
+            try {
+                initSession(aid = 10, cid = 111L)
+                viewModel.loadVideoDetail(aid = 10)
+                runCurrent()
+
+                verify(exactly = 1) { videoInfoRepository.updateVideoList(gourdBrothersEpisodes()) }
+                coVerify(exactly = 1) { videoInfoRepository.getPgcEpisodes(62780, BiliApiType.Web) }
+            } finally {
+                viewModel.viewModelScope.cancel()
+            }
+        }
+
+    @Test
+    fun `loadVideoDetail keeps the season list filled by the bangumi detail page`() =
+        runTest(testDispatcher) {
+            // 从番剧详情页进来时列表已经是整季分集，不必再取一次
+            every { videoInfoRepository.videoList } returns MutableStateFlow(gourdBrothersEpisodes())
+            currentDetailIs(detailRedirectingToEpisode(epid = 62780))
+
+            try {
+                initSession(aid = collectionAid, cid = 3684209L)
+                viewModel.loadVideoDetail(aid = collectionAid)
+                runCurrent()
+
+                coVerify(exactly = 0) { videoInfoRepository.getPgcEpisodes(any(), any()) }
+            } finally {
+                viewModel.viewModelScope.cancel()
+            }
+        }
+
+    @Test
+    fun `loadVideoDetail does not fetch a season for a plain video`() =
+        runTest(testDispatcher) {
+            currentDetailIs(fakeVideoDetail(cid = 111L))
+
+            try {
+                initSession(aid = 10, cid = 111L)
+                viewModel.loadVideoDetail(aid = 10)
+                runCurrent()
+
+                coVerify(exactly = 0) { videoInfoRepository.getPgcEpisodes(any(), any()) }
+            } finally {
+                viewModel.viewModelScope.cancel()
+            }
+        }
+
+    @Test
+    fun `a season that cannot be loaded leaves the playlist alone`() =
+        runTest(testDispatcher) {
+            // 取不到整季分集只影响选集列表：不能拿空列表把当前这一集也挤出去
+            currentDetailIs(detailRedirectingToEpisode(epid = 62780))
+            coEvery { videoInfoRepository.getPgcEpisodes(62780, BiliApiType.Web) } returns null
+
+            try {
+                initSession(aid = 10, cid = 111L)
+                viewModel.loadVideoDetail(aid = 10)
+                runCurrent()
+
+                verify(exactly = 0) {
+                    videoInfoRepository.updateVideoList(
+                        match<List<VideoListItem>> { list -> list.any { it.seasonId != null } },
+                    )
+                }
+            } finally {
+                viewModel.viewModelScope.cancel()
+            }
+        }
+
+    @Test
+    fun `a season list that outlives a switch to another video is discarded`() =
+        runTest(testDispatcher) {
+            // 取消之后仍然会返回的慢响应：取消拦不住它，只能靠「还是不是当前视频」的核对挡住
+            setVideoPlayer(mockPlayer)
+            stubApiSpecificStreams()
+            val detailFlow = MutableStateFlow<VideoDetail?>(detailRedirectingToEpisode(epid = 62780))
+            every { videoInfoRepository.videoDetail } returns detailFlow
+            coEvery { videoInfoRepository.loadVideoDetail(eq(20L), any(), any()) } coAnswers {
+                val plain = fakeVideoDetail(cid = 222L)
+                every { plain.aid } returns 20L
+                detailFlow.value = plain
+            }
+            var seasonResponse: Continuation<List<VideoListItem>?>? = null
+            coEvery { videoInfoRepository.getPgcEpisodes(62780, BiliApiType.Web) } coAnswers {
+                suspendCoroutine { continuation -> seasonResponse = continuation }
+            }
+
+            try {
+                initSession(aid = 10, cid = 111L)
+                viewModel.loadVideoDetail(aid = 10)
+                runCurrent()
+
+                viewModel.playNewVideo(VideoListItem(aid = 20, cid = 222L, title = "另一个视频"))
+                awaitOnMain {
+                    viewModel.uiState.value.availableQuality
+                        .isNotEmpty()
+                }
+                runCurrent()
+                assertThat(viewModel.uiState.value.aid).isEqualTo(20L)
+
+                seasonResponse!!.resume(gourdBrothersEpisodes())
+                runCurrent()
+
+                verify(exactly = 0) {
+                    videoInfoRepository.updateVideoList(
+                        match<List<VideoListItem>> { list -> list.any { it.seasonId != null } },
+                    )
+                }
+            } finally {
+                viewModel.viewModelScope.cancel()
+            }
+        }
+
+    @Test
+    fun `a season list that arrives late for the video still playing is applied`() =
+        runTest(testDispatcher) {
+            // 上一条的对照：同样的慢响应，没有切视频时必须写进播放列表，否则上一条的「没有写入」什么也证明不了
+            setVideoPlayer(mockPlayer)
+            stubApiSpecificStreams()
+            currentDetailIs(detailRedirectingToEpisode(epid = 62780))
+            var seasonResponse: Continuation<List<VideoListItem>?>? = null
+            coEvery { videoInfoRepository.getPgcEpisodes(62780, BiliApiType.Web) } coAnswers {
+                suspendCoroutine { continuation -> seasonResponse = continuation }
+            }
+
+            try {
+                initSession(aid = 10, cid = 111L)
+                viewModel.loadVideoDetail(aid = 10)
+                runCurrent()
+
+                seasonResponse!!.resume(gourdBrothersEpisodes())
+                runCurrent()
+
+                verify(exactly = 1) { videoInfoRepository.updateVideoList(gourdBrothersEpisodes()) }
+            } finally {
+                viewModel.viewModelScope.cancel()
+            }
+        }
+
+    @Test
+    fun `playNewVideo fetches the season once the detail reveals a bangumi episode`() =
+        runTest(testDispatcher) {
+            // 列表项不带分集 ID 的番剧分集：详情回来才知道身份，选集列表要到那时才能补
+            setVideoPlayer(mockPlayer)
+            stubApiSpecificStreams()
+            detailArrivesWithLoad(detailRedirectingToEpisode(epid = 62780))
+            coEvery { videoInfoRepository.getPgcEpisodes(62780, BiliApiType.Web) } returns gourdBrothersEpisodes()
+
+            try {
+                viewModel.playNewVideo(VideoListItem(aid = 10, cid = 111L, title = "ep"))
+                awaitOnMain {
+                    viewModel.uiState.value.availableQuality
+                        .containsKey(112)
+                }
+                runCurrent()
+
+                verify(exactly = 1) { videoInfoRepository.updateVideoList(gourdBrothersEpisodes()) }
+            } finally {
+                viewModel.viewModelScope.cancel()
+            }
+        }
+
+    @Test
+    fun `a season already being fetched is not requested again when the detail arrives`() {
+        // 列表项自带分集 ID：切过去就开始取整季分集，详情回来时还会再触发一次。
+        // 同一次请求还在路上，不能取消它再发一次。
+        //
+        // 生产环境 viewModelScope 基于 Dispatchers.Main.immediate：playNewVideo 里 launch 出的协程会内联
+        // 执行到第一个挂起点，请求在详情返回之前就已经发出。StandardTestDispatcher 下它只会排队，
+        // 详情回来时被取消的那次根本没发出请求，次数不变，测不到去重（§11.5.10）
+        val mainDispatcher = FakeAndroidMainDispatcher()
+        Dispatchers.setMain(mainDispatcher)
+        setVideoPlayer(mockPlayer)
+        every { mockPlayer.currentPosition } returns 0L
+        stubApiSpecificStreams()
+        val detailFlow = MutableStateFlow<VideoDetail?>(null)
+        every { videoInfoRepository.videoDetail } returns detailFlow
+        val detailGate = CompletableDeferred<Unit>()
+        coEvery { videoInfoRepository.loadVideoDetail(eq(10L), any(), any()) } coAnswers {
+            detailGate.await()
+            detailFlow.value = detailRedirectingToEpisode(epid = 62780)
+        }
+        val response = CompletableDeferred<List<VideoListItem>>()
+        coEvery { videoInfoRepository.getPgcEpisodes(62780, BiliApiType.Web) } coAnswers { response.await() }
+
+        try {
+            mainDispatcher.runOnMain {
+                viewModel.playNewVideo(VideoListItem(aid = 10, cid = 111L, epid = 62780, title = "ep"))
+            }
+            // 详情还没回来，取整季分集的请求已经发出去了
+            coVerify(exactly = 1) { videoInfoRepository.getPgcEpisodes(62780, BiliApiType.Web) }
+
+            // When: 详情返回，协程经消息队列恢复，再次触发取整季分集
+            detailGate.complete(Unit)
+            mainDispatcher.runUntilIdle()
+
+            // Then: 没有取消在途的请求重发
+            coVerify(exactly = 1) { videoInfoRepository.getPgcEpisodes(62780, BiliApiType.Web) }
+
+            response.complete(gourdBrothersEpisodes())
+            mainDispatcher.runUntilIdle()
+
+            verify(exactly = 1) { videoInfoRepository.updateVideoList(gourdBrothersEpisodes()) }
+            // 等真实 IO 线程上的取流跑完，免得它落到用例结束之后
+            runBlocking {
+                val deadline = System.currentTimeMillis() + 10_000
+                while (!streamResolved() && System.currentTimeMillis() < deadline) {
+                    delay(20)
+                }
+            }
+        } finally {
+            viewModel.viewModelScope.cancel()
+        }
+    }
+
+    /** 取流结果是否已经回到 UI 状态上。 */
+    private fun streamResolved(): Boolean =
+        viewModel.uiState.value.availableQuality
+            .isNotEmpty()
+
+    @Test
+    fun `switching to another page of the same video fetches the season again`() =
+        runTest(testDispatcher) {
+            // 合集稿件被补上了分 P：整季分集还在路上时用户换到另一个分 P，上一个请求被取消，
+            // 换完必须重新取，否则这一集的选集列表只剩分 P
+            setVideoPlayer(mockPlayer)
+            stubApiSpecificStreams()
+            currentDetailIs(detailRedirectingToEpisode(epid = 62780))
+            val response = CompletableDeferred<List<VideoListItem>>()
+            coEvery { videoInfoRepository.getPgcEpisodes(62780, BiliApiType.Web) } coAnswers { response.await() }
+
+            try {
+                initSession(aid = 10, cid = 111L)
+                viewModel.loadVideoDetail(aid = 10)
+                runCurrent()
+
+                viewModel.playNewVideo(VideoListItem(aid = 10, cid = 222L, title = "P2"))
+                awaitOnMain {
+                    viewModel.uiState.value.availableQuality
+                        .isNotEmpty()
+                }
+                runCurrent()
+
+                coVerify(exactly = 2) { videoInfoRepository.getPgcEpisodes(62780, BiliApiType.Web) }
+
+                response.complete(gourdBrothersEpisodes())
+                runCurrent()
+
+                verify(exactly = 1) { videoInfoRepository.updateVideoList(gourdBrothersEpisodes()) }
+            } finally {
+                viewModel.viewModelScope.cancel()
+            }
+        }
+
+    // ── 上下集的定位 ─────────────────────────────────────────────
+
+    /** 播放列表与当前播放项就位，取流走番剧接口；断言失败时由调用方取消 `viewModelScope`。 */
+    private fun playingFrom(
+        playlist: List<VideoListItem>,
+        aid: Long,
+        cid: Long,
+        epid: Int? = 62780,
+    ) {
+        every { videoInfoRepository.videoList } returns MutableStateFlow(playlist)
+        setVideoPlayer(mockPlayer)
+        every { mockPlayer.currentPosition } returns 0L
+        stubApiSpecificStreams()
+        updateUiState { it.copy(aid = aid, cid = cid, epid = epid) }
+    }
+
+    @Test
+    fun `play next of a collection upload follows the episode being played`() =
+        runTest(testDispatcher) {
+            // 葫芦兄弟的合集稿件与第 1 集共用 aid，第 3 集是它的 P3：
+            // 只按 aid 找会停在第 1 集上，第 3 集播完自动连播会接回第 2 集
+            val episodes = gourdBrothersEpisodes()
+            playingFrom(episodes, aid = collectionAid, cid = 3684211L)
+
+            try {
+                viewModel.playNextNow()
+                awaitOnMain {
+                    viewModel.uiState.value.availableQuality
+                        .isNotEmpty()
+                }
+
+                assertThat(viewModel.uiState.value.cid).isEqualTo(3684212L)
+                assertThat(viewModel.uiState.value.epid).isEqualTo(62783)
+            } finally {
+                viewModel.viewModelScope.cancel()
+            }
+        }
+
+    @Test
+    fun `play previous of a collection upload follows the episode being played`() =
+        runTest(testDispatcher) {
+            val episodes = gourdBrothersEpisodes()
+            playingFrom(episodes, aid = collectionAid, cid = 3684211L)
+
+            try {
+                viewModel.playPreviousNow()
+                awaitOnMain {
+                    viewModel.uiState.value.availableQuality
+                        .isNotEmpty()
+                }
+
+                assertThat(viewModel.uiState.value.cid).isEqualTo(3684210L)
+            } finally {
+                viewModel.viewModelScope.cancel()
+            }
+        }
+
+    @Test
+    fun `play next of a bangumi episode moves to the following episode`() =
+        runTest(testDispatcher) {
+            // 每集独立 aid 的番剧：这是原本就正常的情况，改定位方式不能把它带坏
+            val episodes = gourdBrothersEpisodes()
+            playingFrom(episodes, aid = episodes[2].aid, cid = 3684211L, epid = 62782)
+
+            try {
+                viewModel.playNextNow()
+                awaitOnMain {
+                    viewModel.uiState.value.availableQuality
+                        .isNotEmpty()
+                }
+
+                assertThat(viewModel.uiState.value.cid).isEqualTo(3684212L)
+            } finally {
+                viewModel.viewModelScope.cancel()
+            }
+        }
+
+    @Test
+    fun `play next of a multi-page video still moves to its next page`() =
+        runTest(testDispatcher) {
+            val pages =
+                (1L..3L).map { index ->
+                    VideoPage(
+                        cid = 100L + index,
+                        index = index.toInt(),
+                        title = "P$index",
+                        duration = 60,
+                        dimension = Dimension(1920, 1080),
+                    )
+                }
+            playingFrom(
+                playlist = listOf(VideoListItem(aid = 7L, cid = 101L, title = "多P视频", ugcPages = pages)),
+                aid = 7L,
+                cid = 102L,
+                epid = null,
+            )
+
+            try {
+                viewModel.playNextNow()
+                awaitOnMain {
+                    viewModel.uiState.value.availableQuality
+                        .isNotEmpty()
+                }
+
+                assertThat(viewModel.uiState.value.cid).isEqualTo(103L)
+            } finally {
+                viewModel.viewModelScope.cancel()
+            }
+        }
+
+    @Test
+    fun `play next locates the video by its id while its cid is still unknown`() =
+        runTest(testDispatcher) {
+            // 直进播放器后 cid 要等详情回来才有（此时为 0）；列表里 cid 同为 0 的其他视频不能被当成当前视频
+            playingFrom(
+                playlist =
+                    listOf(
+                        VideoListItem(aid = 999L, cid = 0L, title = "相关视频"),
+                        VideoListItem(aid = 100L, cid = 200L, title = "当前视频"),
+                        VideoListItem(aid = 300L, cid = 400L, title = "下一个"),
+                    ),
+                aid = 100L,
+                cid = 0L,
+                epid = null,
+            )
+
+            try {
+                viewModel.playNextNow()
+                awaitOnMain {
+                    viewModel.uiState.value.availableQuality
+                        .isNotEmpty()
+                }
+
+                assertThat(viewModel.uiState.value.cid).isEqualTo(400L)
+            } finally {
+                viewModel.viewModelScope.cancel()
+            }
+        }
+
+    /** 一个三 P 的视频，视频自身的 cid 就是 P1 的 cid；[pages] 可以换成别的分 P 列表来构造不一致的数据。 */
+    private fun threePageVideo(
+        aid: Long = 7L,
+        cid: Long = 101L,
+        pages: List<VideoPage> =
+            (1L..3L).map { index ->
+                VideoPage(
+                    cid = 100L + index,
+                    index = index.toInt(),
+                    title = "P$index",
+                    duration = 60,
+                    dimension = Dimension(1920, 1080),
+                )
+            },
+    ) = VideoListItem(aid = aid, cid = cid, title = "多P视频", ugcPages = pages)
+
+    /** 前面一个三 P 的视频（aid 6，P1 的 cid 是 600）。 */
+    private fun earlierThreePageVideo() =
+        VideoListItem(
+            aid = 6L,
+            cid = 600L,
+            title = "前一个多P视频",
+            ugcPages =
+                (0L..2L).map { index ->
+                    VideoPage(
+                        cid = 600L + index,
+                        index = index.toInt() + 1,
+                        title = "P${index + 1}",
+                        duration = 60,
+                        dimension = Dimension(1920, 1080),
+                    )
+                },
+        )
+
+    /** 播放列表里排在后面的一个单 P 视频（aid 8，cid 800）。 */
+    private fun followingVideo() = VideoListItem(aid = 8L, cid = 800L, title = "下一个视频")
+
+    private suspend fun TestScope.playNextAndWait() {
+        viewModel.playNextNow()
+        awaitOnMain {
+            viewModel.uiState.value.availableQuality
+                .isNotEmpty()
+        }
+    }
+
+    private suspend fun TestScope.playPreviousAndWait() {
+        viewModel.playPreviousNow()
+        awaitOnMain {
+            viewModel.uiState.value.availableQuality
+                .isNotEmpty()
+        }
+    }
+
+    @Test
+    fun `play next of the first page moves to the second page`() =
+        runTest(testDispatcher) {
+            // P1 的 cid 既是视频自身的 cid，也在分 P 列表里：要认成分 P，下一个才是 P2
+            playingFrom(playlist = listOf(threePageVideo(), followingVideo()), aid = 7L, cid = 101L, epid = null)
+
+            try {
+                playNextAndWait()
+
+                assertThat(viewModel.uiState.value.aid).isEqualTo(7L)
+                assertThat(viewModel.uiState.value.cid).isEqualTo(102L)
+            } finally {
+                viewModel.viewModelScope.cancel()
+            }
+        }
+
+    @Test
+    fun `play next of the last page moves to the following video`() =
+        runTest(testDispatcher) {
+            playingFrom(playlist = listOf(threePageVideo(), followingVideo()), aid = 7L, cid = 103L, epid = null)
+
+            try {
+                playNextAndWait()
+
+                assertThat(viewModel.uiState.value.aid).isEqualTo(8L)
+                assertThat(viewModel.uiState.value.cid).isEqualTo(800L)
+            } finally {
+                viewModel.viewModelScope.cancel()
+            }
+        }
+
+    @Test
+    fun `play previous of the first page moves to the last page of the earlier video`() =
+        runTest(testDispatcher) {
+            playingFrom(playlist = listOf(earlierThreePageVideo(), threePageVideo()), aid = 7L, cid = 101L, epid = null)
+
+            try {
+                playPreviousAndWait()
+
+                assertThat(viewModel.uiState.value.aid).isEqualTo(6L)
+                assertThat(viewModel.uiState.value.cid).isEqualTo(602L)
+            } finally {
+                viewModel.viewModelScope.cancel()
+            }
+        }
+
+    @Test
+    fun `play next of a video whose page list does not contain the playing cid moves to the following video`() =
+        runTest(testDispatcher) {
+            // 播的是视频本身、它的分 P 列表里却没有这个 cid（数据不一致）：下一个是列表里的后一项，不是第一个分 P
+            val video = threePageVideo(pages = emptyList())
+            playingFrom(listOf(video, followingVideo()), aid = 7L, cid = 101L, epid = null)
+
+            try {
+                playNextAndWait()
+
+                assertThat(viewModel.uiState.value.aid).isEqualTo(8L)
+                assertThat(viewModel.uiState.value.cid).isEqualTo(800L)
+            } finally {
+                viewModel.viewModelScope.cancel()
+            }
+        }
+
+    @Test
+    fun `play next of a video whose cid is still unknown moves to the following video`() =
+        runTest(testDispatcher) {
+            // cid 要等详情回来才有：此时按 aid 认出当前项，但它播的是不是哪个分 P 还不知道，不能替它跳进分 P
+            playingFrom(listOf(threePageVideo(), followingVideo()), aid = 7L, cid = 0L, epid = null)
+
+            try {
+                playNextAndWait()
+
+                assertThat(viewModel.uiState.value.aid).isEqualTo(8L)
+                assertThat(viewModel.uiState.value.cid).isEqualTo(800L)
+            } finally {
+                viewModel.viewModelScope.cancel()
+            }
+        }
+
+    @Test
+    fun `play previous of the first video in the playlist does nothing`() =
+        runTest(testDispatcher) {
+            playingFrom(playlist = listOf(threePageVideo(), followingVideo()), aid = 7L, cid = 101L, epid = null)
+
+            try {
+                viewModel.playPreviousNow()
+                testScheduler.runCurrent()
+
+                // 列表前面没有视频，当前也不是第二个分 P：没有可退的，停在原地
+                assertThat(viewModel.uiState.value.aid).isEqualTo(7L)
+                assertThat(viewModel.uiState.value.cid).isEqualTo(101L)
+            } finally {
+                viewModel.viewModelScope.cancel()
+            }
+        }
+
+    @Test
+    fun `play previous of a video after a single-page video moves to that video`() =
+        runTest(testDispatcher) {
+            playingFrom(
+                playlist = listOf(VideoListItem(aid = 6L, cid = 600L, title = "单P视频"), threePageVideo()),
+                aid = 7L,
+                cid = 101L,
+                epid = null,
+            )
+
+            try {
+                playPreviousAndWait()
+
+                assertThat(viewModel.uiState.value.aid).isEqualTo(6L)
+                assertThat(viewModel.uiState.value.cid).isEqualTo(600L)
+            } finally {
+                viewModel.viewModelScope.cancel()
+            }
+        }
+
+    @Test
+    fun `play next of a video that is not in the playlist stays where it is`() =
+        runTest(testDispatcher) {
+            // 列表里是别的视频（被迟到的整季分集替换过）：不能把列表的第一项当成「当前项」，
+            // 否则「下一个」会跳到列表的第二项上，所以这里要放两个
+            playingFrom(
+                playlist = listOf(VideoListItem(aid = 6L, cid = 600L, title = "别的视频"), followingVideo()),
+                aid = 7L,
+                cid = 101L,
+                epid = null,
+            )
+
+            try {
+                viewModel.playNextNow()
+                testScheduler.runCurrent()
+
+                assertThat(viewModel.uiState.value.aid).isEqualTo(7L)
+                assertThat(viewModel.uiState.value.cid).isEqualTo(101L)
+            } finally {
+                viewModel.viewModelScope.cancel()
+            }
         }
 }

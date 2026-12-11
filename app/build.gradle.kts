@@ -1,5 +1,6 @@
 @file:Suppress("UnstableApiUsage")
 
+import com.android.build.api.variant.HasUnitTestBuilder
 import java.util.Properties
 
 plugins {
@@ -56,6 +57,9 @@ android {
             "CRASH_REPORT_TOKEN",
             "\"${localProperties.getProperty("crashReport.token", "")}\"",
         )
+
+        // 桌面名称；测试包换成一眼能认出来的名字，免得和正式包分不清
+        manifestPlaceholders["appLabel"] = "@string/app_name"
     }
 
     buildTypes {
@@ -73,10 +77,28 @@ android {
         debug {
             isMinifyEnabled = false
             applicationIdSuffix = ".debug"
+            manifestPlaceholders["appLabel"] = "new BV Dev"
+        }
+        // 真机测试用：混淆、资源压缩与 release 完全一致，只是签 debug 签名、装在 debug 的包名上。
+        // release 的签名密钥只在 CI 上，本地产出的包装不了；拿 debug 包去测的又是没经过 R8 的另一份代码
+        create("preview") {
+            initWith(getByName("release"))
+            applicationIdSuffix = ".debug"
+            signingConfig = signingConfigs.getByName("debug")
+            versionNameSuffix = "-preview"
+            manifestPlaceholders["appLabel"] = "new BV Dev"
+            // 依赖的库模块没有 preview 构建类型，取它们的 release（同样是优化过的）
+            matchingFallbacks += listOf("release")
         }
     }
 
     androidComponents {
+        // 单元测试和插桩测试跑的都是没经过 R8 的 class，结果与 debug / release 的相同，不必再跑一遍
+        beforeVariants(selector().withBuildType("preview")) { variantBuilder ->
+            // enableUnitTest 在 VariantBuilder 和 HasUnitTestBuilder 上各声明了一次，直接访问会被判为歧义
+            (variantBuilder as HasUnitTestBuilder).enableUnitTest = false
+            variantBuilder.enableAndroidTest = false
+        }
         onVariants { variant ->
             variant.outputs.forEach { output ->
                 if (output is com.android.build.api.variant.impl.VariantOutputImpl) {

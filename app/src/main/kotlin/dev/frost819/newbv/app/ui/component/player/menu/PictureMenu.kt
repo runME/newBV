@@ -6,8 +6,10 @@ import androidx.compose.ui.Modifier
 import dev.frost819.newbv.app.entity.player.VideoAspectRatio
 import dev.frost819.newbv.app.ui.component.player.menu.component.PlayerThreeLevelMenu
 import dev.frost819.newbv.app.ui.component.player.menu.component.RadioMenuList
+import dev.frost819.newbv.app.ui.component.settings.qualityDisplayName
 import dev.frost819.newbv.app.viewmodel.player.MenuFocusState
 import dev.frost819.newbv.app.viewmodel.player.VideoPlayerPictureMenuItem
+import dev.frost819.newbv.biliapi.entity.PlayUrlFlags
 import dev.frost819.newbv.data.datastore.Audio
 import dev.frost819.newbv.data.datastore.Resolution
 import dev.frost819.newbv.data.datastore.VideoCodec
@@ -50,7 +52,8 @@ fun PictureMenuList(
 ) {
     val qualityIdList =
         remember(availableQualityIds) {
-            availableQualityIds.sortedByDescending { it }
+            // 智能修复置顶：它的 qn（100）落在 1080P 与 1080P+ 之间，纯按数值排序会夹在中间
+            availableQualityIds.sortedByDescending { if (it == PlayUrlFlags.REMASTER_QUALITY) Int.MAX_VALUE else it }
         }
     val audioList = remember(availableAudio) { availableAudio.sortedBy { it.ordinal } }
 
@@ -66,7 +69,7 @@ fun PictureMenuList(
                     modifier = itemModifier,
                     items =
                         qualityIdList.map { resolutionCode ->
-                            Resolution.fromCode(resolutionCode).displayName
+                            qualityDisplayName(resolutionCode)
                         },
                     selected = qualityIdList.indexOf(currentResolution),
                     onSelectedChanged = { onResolutionChange(qualityIdList[it]) },

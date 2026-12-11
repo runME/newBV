@@ -127,3 +127,17 @@ fun NavController.navigateToVideoDetailFromPlayer(aid: Long) {
         launchSingleTop = true
     }
 }
+
+/**
+ * 视频详情页发现这个稿件是番剧的一集时，换成番剧详情页。
+ *
+ * 视频详情页被替换掉而不是叠在下面：它只认得出这一集，返回时直接回到来源页，
+ * 不会先经过一个只有这一集的详情页。
+ *
+ * @param epid 这一集的分集 ID
+ */
+fun NavController.navigateToSeasonFromVideoDetail(epid: Int) {
+    navigate(PgcFeatureRoute(epid = epid.toLong())) {
+        popUpTo<VideoDetailRoute> { inclusive = true }
+    }
+}

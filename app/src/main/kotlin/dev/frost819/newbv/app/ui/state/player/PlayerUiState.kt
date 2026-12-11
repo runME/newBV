@@ -10,6 +10,7 @@ import dev.frost819.newbv.bilisubtitle.entity.SubtitleItem
 import dev.frost819.newbv.danmaku.config.DanmakuState
 import dev.frost819.newbv.data.datastore.Audio
 import dev.frost819.newbv.data.datastore.VideoCodec
+import dev.frost819.newbv.player.VideoEnhanceState
 
 /**
  * 播放器主 UI 状态（低频更新）。
@@ -54,6 +55,8 @@ data class PlayerUiState(
     val playSpeed: Float = 1f,
     val aspectRatio: VideoAspectRatio = VideoAspectRatio.Default,
     val isLooping: Boolean = false,
+    /** 端侧画质增强的运行状态（GPU 是否在处理视频帧，或为什么没有）。 */
+    val videoEnhanceState: VideoEnhanceState = VideoEnhanceState.Off,
     // 弹幕
     val danmakuState: DanmakuState = DanmakuState(),
     val danmakuMask: DanmakuMask? = null,
