@@ -1,6 +1,8 @@
 package dev.frost819.newbv.player
 
 import androidx.media3.common.PlaybackException
+import androidx.media3.common.VideoFrameProcessingException
+import androidx.media3.common.util.GlUtil
 import java.io.IOException
 
 /*
@@ -36,6 +38,14 @@ private val NETWORK_ERROR_CODES =
         PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE,
         PlaybackException.ERROR_CODE_TIMEOUT,
     )
+
+/**
+ * 视频效果管线（VideoEffect / GL 后处理）的故障判定用的错误码。
+ *
+ * media3 只给了这一个明确标记；其余情况（EGL 上下文建不起来、着色器编译失败等）抛的是
+ * [GlUtil.GlException]，要沿原因链识别。
+ */
+private const val VIDEO_EFFECT_ERROR_CODE = PlaybackException.ERROR_CODE_VIDEO_FRAME_PROCESSING_FAILED
 
 /** 视频解码能力相关错误码（可尝试换编码 / 降画质重试）。 */
 private val VIDEO_DECODE_ERROR_CODES =
@@ -75,6 +85,28 @@ fun PlaybackException.isVideoDecodeError(): Boolean = isVideoDecodeError(errorCo
  * @param errorCode media3 错误码
  */
 internal fun isVideoDecodeError(errorCode: Int): Boolean = errorCode in VIDEO_DECODE_ERROR_CODES
+
+/**
+ * 是否为视频效果管线（GL 后处理）的故障。
+ *
+ * 只应在端侧画质增强生效时使用：命中后调用方应去掉效果并恢复直通，而不是换编码或 CDN——
+ * 这类错误与视频源无关，是本机的 OpenGL 环境跑不了这条管线。
+ */
+fun PlaybackException.isVideoEffectFailure(): Boolean = isVideoEffectFailure(errorCode, this)
+
+/**
+ * 是否为视频效果管线（GL 后处理）的故障（参数化版本，便于单测）。
+ *
+ * @param errorCode media3 错误码
+ * @param throwable 待检查的异常，会连同原因链一起判定
+ */
+internal fun isVideoEffectFailure(
+    errorCode: Int,
+    throwable: Throwable?,
+): Boolean = errorCode == VIDEO_EFFECT_ERROR_CODE || throwable?.causeChain()?.any { it.isGlPipelineError() } == true
+
+/** 是否为 Media3 的 GL / 帧处理异常。 */
+private fun Throwable.isGlPipelineError(): Boolean = this is GlUtil.GlException || this is VideoFrameProcessingException
 
 /**
  * 是否为音频管线错误。

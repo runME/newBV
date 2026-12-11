@@ -85,6 +85,25 @@ abstract class AbstractVideoPlayer {
     abstract val videoHeight: Int
 
     /**
+     * 端侧画质增强的运行状态。
+     *
+     * 默认恒为 [VideoEnhanceState.Off]；支持增强的实现通过 [setVideoEnhance] 接收配置，
+     * 在状态变化时回调 [VideoPlayerListener.onVideoEnhanceStateChanged]。
+     */
+    open var videoEnhanceState: VideoEnhanceState = VideoEnhanceState.Off
+        protected set
+
+    /**
+     * 设置端侧画质增强；传 null 关闭。
+     *
+     * 必须在 [prepare] 之前调用：效果管线需要在起播前建立，起播后再开要重建视频输出。
+     * 默认实现什么都不做，表示该播放器不支持这项能力。
+     *
+     * @param options 增强配置，null 表示关闭
+     */
+    open fun setVideoEnhance(options: VideoEnhanceOptions?) {}
+
+    /**
      * 绑定播放器事件回调。
      *
      * @param playerEventListener 事件监听器，null 表示取消绑定

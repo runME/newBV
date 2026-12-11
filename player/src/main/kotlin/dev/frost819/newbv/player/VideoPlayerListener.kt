@@ -25,6 +25,17 @@ interface VideoPlayerListener {
      */
     fun onAudioDecodeUnsupported() {}
 
+    /**
+     * 端侧画质增强的运行状态变了。
+     *
+     * 用 [state] 区分「用户关掉的」和「播放器自己放弃的」：后者
+     * （[VideoEnhanceState.Unsupported] / [VideoEnhanceState.Failed] / [VideoEnhanceState.Reduced] /
+     * [VideoEnhanceState.Overloaded]）值得提示用户，前者不必。默认空实现。
+     *
+     * @param state 新状态
+     */
+    fun onVideoEnhanceStateChanged(state: VideoEnhanceState) {}
+
     /** 播放器准备就绪，可以开始播放 */
     fun onReady()
 

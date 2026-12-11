@@ -3,15 +3,22 @@ package dev.frost819.newbv.player.impl.exo
 import android.content.Context
 import androidx.annotation.OptIn
 import androidx.media3.common.C
+import androidx.media3.common.ColorInfo
+import androidx.media3.common.Effect
+import androidx.media3.common.Format
 import androidx.media3.common.MediaItem
+import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.Tracks
+import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.Renderer
+import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.exoplayer.hls.playlist.DefaultHlsPlaylistParserFactory
 import androidx.media3.exoplayer.hls.playlist.HlsMediaPlaylist
@@ -25,11 +32,19 @@ import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.source.MergingMediaSource
 import androidx.media3.exoplayer.upstream.ParsingLoadable
 import dev.frost819.newbv.player.AbstractVideoPlayer
+import dev.frost819.newbv.player.EnhanceDecision
+import dev.frost819.newbv.player.EnhanceLevel
+import dev.frost819.newbv.player.EnhanceWatchdog
+import dev.frost819.newbv.player.VideoEnhanceOptions
+import dev.frost819.newbv.player.VideoEnhanceState
 import dev.frost819.newbv.player.VideoPlayerOptions
+import dev.frost819.newbv.player.decideVideoEnhance
 import dev.frost819.newbv.player.formatBitrateKbps
 import dev.frost819.newbv.player.formatMinSec
+import dev.frost819.newbv.player.impl.exo.effect.VideoEnhanceEffects
 import dev.frost819.newbv.player.isAudioRenderError
 import dev.frost819.newbv.player.isVideoDecodeError
+import dev.frost819.newbv.player.isVideoEffectFailure
 import okhttp3.OkHttpClient
 import java.io.ByteArrayInputStream
 import java.io.InputStream
@@ -42,6 +57,7 @@ import java.util.Locale
  * - DASH 视频流（视频+音频分离，使用 [MergingMediaSource] 合并）
  * - HLS / FLV 直播流（使用 [ProgressiveMediaSource]）
  * - 软件解码 / 硬件解码切换
+ * - 端侧画质增强（GPU 锐化 + 放大，见 [setVideoEnhance]）
  *
  * @param context Android Context
  * @param options 播放器配置
@@ -80,6 +96,45 @@ class ExoMediaPlayer(
     private var behindLiveWindowRecoverCount = 0
     private var behindLiveWindowLastRecoverAtMs = 0L
 
+    // --- 端侧画质增强（GPU 后处理） ---
+
+    /** 用户期望的增强配置，null 表示关闭。 */
+    private var enhanceOptions: VideoEnhanceOptions? = null
+
+    /**
+     * GPU 管线是否在本机跑挂过。
+     *
+     * 挂过一次之后这个播放器实例不再尝试：换档、换集都会重建 MediaSource，
+     * 但驱动层面的故障不会因此消失。
+     */
+    private var enhanceBroken = false
+
+    /** 掉帧看门狗：GPU 跟不上时逐级降档。 */
+    private val enhanceWatchdog = EnhanceWatchdog()
+
+    /** 当前下发给 Media3 的效果列表。每次 setVideoEffects 都会重建视频输出，相同就不重复下发。 */
+    private var appliedEnhanceEffects: List<Effect> = emptyList()
+
+    private var surfaceWidth = 0
+    private var surfaceHeight = 0
+    private var enhanceVideoWidth = 0
+    private var enhanceVideoHeight = 0
+
+    /** Media3 从码流里解析出的是 HDR（HLG / PQ / 杜比视界）。 */
+    private var videoIsHdr = false
+
+    /** 效果管线丢帧的回调；只在增强生效时才有意义。 */
+    private val enhanceDropListener =
+        object : AnalyticsListener {
+            override fun onDroppedVideoFrames(
+                eventTime: AnalyticsListener.EventTime,
+                droppedFrames: Int,
+                elapsedMs: Long,
+            ) {
+                onEnhanceDroppedFrames(droppedFrames, elapsedMs)
+            }
+        }
+
     /**
      * 派生自共享 client 的媒体请求 client。
      *
@@ -92,11 +147,19 @@ class ExoMediaPlayer(
             .addInterceptor(MediaRangeInterceptor)
             .build()
 
+    /**
+     * 创建 MediaSource 时使用的默认请求头，[setHeader] 可整体替换。
+     *
+     * 构造时取自 [VideoPlayerOptions.referer]。只承载 Referer，而且同一台设备上两种地址都可能出现
+     * （App 接口模式下借用 Web 接口取流），所以不能只在构造时按接口类型定死。
+     */
+    private var mediaRequestHeaders: Map<String, String> = MediaRequestHeaders.of(options.referer)
+
     private val httpDataSourceFactory =
         OkHttpDataSource.Factory(mediaHttpClient).apply {
             // Range 不能放进默认请求头：seek 时 media3 会用 addHeader 再追加一个，
             // 首包兜底由 MediaRangeInterceptor 在「请求没有 Range」时补。
-            setDefaultRequestProperties(MediaRequestHeaders.of(options.referer))
+            setDefaultRequestProperties(mediaRequestHeaders)
             options.userAgent?.let { setUserAgent(it) }
         }
 
@@ -140,10 +203,23 @@ class ExoMediaPlayer(
                 .build()
 
         mPlayer?.addListener(this)
+        mPlayer?.addAnalyticsListener(enhanceDropListener)
     }
 
+    /**
+     * 替换后续媒体请求的默认请求头，对下一次 [playUrl] 创建的 MediaSource 生效。
+     *
+     * 播放地址该不该带 Referer 取决于它是哪个接口签发的（见 [MediaRequestHeaders]），而这一点
+     * 每次取流都可能变，所以由调用方在每次 [playUrl] 之前下发。传入的表会整体替换默认头
+     * （空表即不带任何默认头）；已经建好的 MediaSource 不受影响。
+     *
+     * 这里只管 [MediaRequestHeaders] 承载的头。User-Agent 不在其中，
+     * 仍由 [VideoPlayerOptions.userAgent] 决定。
+     */
     override fun setHeader(headers: Map<String, String>) {
-        // ExoPlayer 通过 dataSourceFactory 设置默认请求头，此方法预留
+        if (headers == mediaRequestHeaders) return
+        mediaRequestHeaders = headers
+        httpDataSourceFactory.setDefaultRequestProperties(headers)
     }
 
     override fun playUrl(
@@ -214,6 +290,9 @@ class ExoMediaPlayer(
 
     override fun prepare() {
         mMediaSource?.let {
+            // VideoEffect 管线必须在 prepare() 之前建立。此时还没拿到视频规格，先按「只锐化」下发，
+            // onTracksChanged 之后再按实际尺寸决定要不要加上放大
+            if (enhanceOptions != null) refreshVideoEnhance()
             mPlayer?.setMediaSource(it)
             mPlayer?.prepare()
         }
@@ -244,6 +323,113 @@ class ExoMediaPlayer(
 
     override fun release() {
         mPlayer?.release()
+    }
+
+    // ── 端侧画质增强 ──────────────────────────────────────────
+
+    override fun setVideoEnhance(options: VideoEnhanceOptions?) {
+        // 只有设置变了才从头试：切档、换集也会走到这里，GPU 跟不上的话重试只会再卡一次
+        if (options != enhanceOptions) enhanceWatchdog.reset()
+        enhanceOptions = options
+        // 上一部视频的规格不作数：带着旧规格决策，可能在 prepare() 之前就判成「不支持」，
+        // 效果管线没建立起来，之后想加也加不上。规格未知时一律先建「只锐化」的管线
+        enhanceVideoWidth = 0
+        enhanceVideoHeight = 0
+        videoIsHdr = false
+        refreshVideoEnhance()
+    }
+
+    /**
+     * 重新决策端侧画质增强，并下发结论。
+     *
+     * 视频规格、显示尺寸、HDR 判定、掉帧档位任何一项变了都走这里，
+     * 决策本身在 [decideVideoEnhance] 里（纯函数）。
+     */
+    private fun refreshVideoEnhance() {
+        val options = enhanceOptions
+        val decision =
+            if (options == null) {
+                EnhanceDecision(EnhanceLevel.None, VideoEnhanceState.Off)
+            } else {
+                decideVideoEnhance(
+                    options = options,
+                    broken = enhanceBroken,
+                    hdr = videoIsHdr,
+                    videoWidth = enhanceVideoWidth,
+                    videoHeight = enhanceVideoHeight,
+                    surfaceWidth = surfaceWidth,
+                    surfaceHeight = surfaceHeight,
+                    tier = enhanceWatchdog.tier,
+                )
+            }
+        updateVideoEnhance(decision, options)
+    }
+
+    /** 把决策换算成效果列表下发；与上次相同则跳过。状态有变化时回调监听器。 */
+    private fun updateVideoEnhance(
+        decision: EnhanceDecision,
+        options: VideoEnhanceOptions?,
+    ) {
+        val effects =
+            if (options == null) {
+                emptyList()
+            } else {
+                VideoEnhanceEffects.build(
+                    decision.level,
+                    options,
+                    enhanceVideoWidth,
+                    enhanceVideoHeight,
+                    surfaceWidth,
+                    surfaceHeight,
+                )
+            }
+        if (effects != appliedEnhanceEffects) {
+            appliedEnhanceEffects = effects
+            mPlayer?.setVideoEffects(effects)
+        }
+        if (decision.state == videoEnhanceState) return
+        videoEnhanceState = decision.state
+        mPlayerEventListener?.onVideoEnhanceStateChanged(decision.state)
+    }
+
+    /**
+     * 效果管线丢了一批帧：够密集就降一档。
+     *
+     * 只在增强生效时处理——没开增强时的丢帧是解码或系统的问题，与这里无关。
+     *
+     * @param droppedFrames 这一批丢了多少帧
+     * @param elapsedMs 这批帧是从多久开始丢的
+     */
+    private fun onEnhanceDroppedFrames(
+        droppedFrames: Int,
+        elapsedMs: Long,
+    ) {
+        if (videoEnhanceState != VideoEnhanceState.Active && videoEnhanceState != VideoEnhanceState.Reduced) return
+        if (!enhanceWatchdog.onDroppedFrames(droppedFrames, elapsedMs)) return
+        refreshVideoEnhance()
+    }
+
+    /**
+     * GPU 管线跑挂后的恢复：本实例内不再启用，去掉效果后从原位置重播。
+     *
+     * 与 BEHIND_LIVE_WINDOW 的恢复不同，这里没有重试次数的限制——试过一次就知道本机不行，
+     * 再试只会把同一个错误再抛给用户一次。
+     */
+    private fun recoverFromEnhanceFailure(error: PlaybackException) {
+        enhanceBroken = true
+        val player = mPlayer
+        val source = mMediaSource
+        if (player == null || source == null) {
+            mPlayerEventListener?.onError(error)
+            return
+        }
+        val resumePositionMs = currentPosition
+        val shouldPlay = player.playWhenReady
+        refreshVideoEnhance()
+        player.setMediaSource(source)
+        player.prepare()
+        player.seekTo(resumePositionMs)
+        player.playWhenReady = shouldPlay
     }
 
     override val currentPosition: Long
@@ -283,6 +469,52 @@ class ExoMediaPlayer(
         }
     }
 
+    /**
+     * 显示区域尺寸变了：GPU 输出尺寸以它为上限，重新决策。
+     *
+     * 增强把画面放大到「不超过显示区域」为止，所以显示区域是输入条件，而不只是输出容器。
+     */
+    override fun onSurfaceSizeChanged(
+        width: Int,
+        height: Int,
+    ) {
+        // 尺寸未知时 media3 回传 LENGTH_UNSET，保留上一次的值
+        if (width > 0) surfaceWidth = width
+        if (height > 0) surfaceHeight = height
+        if (enhanceOptions != null) refreshVideoEnhance()
+    }
+
+    /**
+     * 轨道就绪：拿到容器里声明的视频规格后重新决策。
+     *
+     * 有的封装不带尺寸（部分 FLV），拿不到就等 [onVideoSizeChanged] 的解码器输出尺寸。
+     */
+    override fun onTracksChanged(tracks: Tracks) {
+        val videoFormat =
+            tracks.groups
+                .asSequence()
+                .filter { it.type == C.TRACK_TYPE_VIDEO && it.isSelected }
+                .mapNotNull { group -> group.getTrackFormat(0) }
+                .firstOrNull()
+        // 取不到时保留上一次的值：换档后新轨道的规格晚于 setVideoEffects 生效
+        videoFormat?.width?.takeIf { it > 0 }?.let { enhanceVideoWidth = it }
+        videoFormat?.height?.takeIf { it > 0 }?.let { enhanceVideoHeight = it }
+        // Media3 从码流里解析出的色彩信息比播放地址里的 codec 串可靠，HDR 在这里兜底旁路
+        videoIsHdr = videoFormat?.isHdrFormat() == true
+        if (enhanceOptions != null) refreshVideoEnhance()
+    }
+
+    /** 解码器出了第一帧：输出尺寸是效果管线真实的输入尺寸，比容器里声明的更可靠。 */
+    override fun onVideoSizeChanged(videoSize: VideoSize) {
+        val width = videoSize.width
+        val height = videoSize.height
+        if (width <= 0 || height <= 0) return
+        if (width == enhanceVideoWidth && height == enhanceVideoHeight) return
+        enhanceVideoWidth = width
+        enhanceVideoHeight = height
+        if (enhanceOptions != null) refreshVideoEnhance()
+    }
+
     override fun onSeekBackIncrementChanged(seekBackIncrementMs: Long) {
         mPlayerEventListener?.onSeekBack(seekBackIncrementMs)
     }
@@ -298,11 +530,12 @@ class ExoMediaPlayer(
                 time: ${currentPosition.formatMinSec()} / ${duration.formatMinSec()}
                 speed: ${speed}x
                 buffered: $bufferedPercentage%
-                resolution: ${mPlayer?.videoSize?.width} x ${mPlayer?.videoSize?.height}
+                resolution: $videoWidth x $videoHeight
                 video: ${(mPlayer?.videoFormat?.bitrate ?: 0).formatBitrateKbps()}
                 audio: ${(mPlayer?.audioFormat?.bitrate ?: 0).formatBitrateKbps()}
                 video codec: ${mPlayer?.videoFormat?.sampleMimeType ?: "null"}
                 audio codec: ${mPlayer?.audioFormat?.sampleMimeType ?: "null"} ($audioRendererName)
+                enhance: $videoEnhanceState ${appliedEnhanceEffects.size} effect(s) view=${surfaceWidth}x$surfaceHeight
                 """.trimIndent()
         }
 
@@ -321,14 +554,20 @@ class ExoMediaPlayer(
         return "UnknownRenderer"
     }
 
+    // 效果管线生效时 Media3 不上报视频尺寸（1.8 的已知限制，恒为 0），退回用轨道信息里记下的尺寸
     override val videoWidth: Int
-        get() = mPlayer?.videoSize?.width ?: 0
+        get() = mPlayer?.videoSize?.width?.takeIf { it > 0 } ?: enhanceVideoWidth
     override val videoHeight: Int
-        get() = mPlayer?.videoSize?.height ?: 0
+        get() = mPlayer?.videoSize?.height?.takeIf { it > 0 } ?: enhanceVideoHeight
 
     override fun onPlayerError(error: PlaybackException) {
         if (error.errorCode == PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW) {
             tryRecoverBehindLiveWindow(error)
+            return
+        }
+        // GPU 管线在本机跑不起来：去掉效果、恢复直通后重播，不让增强把播放整个拖垮
+        if (appliedEnhanceEffects.isNotEmpty() && error.isVideoEffectFailure()) {
+            recoverFromEnhanceFailure(error)
             return
         }
         // 解码 / 音轨故障交由上层回退后重试，其余错误进入错误态
@@ -446,3 +685,11 @@ private class ExtXStartStrippingParser(
         return delegate.parse(uri, ByteArrayInputStream(filtered.toByteArray(Charsets.UTF_8)))
     }
 }
+
+/**
+ * 是否为 HDR（HLG / PQ 传递函数，或杜比视界）。
+ *
+ * [Format.colorInfo] 在码流没标注时可能为空，所以杜比视界另按 MIME 类型判断。
+ */
+private fun Format.isHdrFormat(): Boolean =
+    ColorInfo.isTransferHdr(colorInfo) || sampleMimeType == MimeTypes.VIDEO_DOLBY_VISION

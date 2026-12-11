@@ -1,6 +1,8 @@
 package dev.frost819.newbv.player
 
 import androidx.media3.common.PlaybackException
+import androidx.media3.common.VideoFrameProcessingException
+import androidx.media3.common.util.GlUtil
 import com.google.common.truth.Truth.assertThat
 import org.junit.jupiter.api.Test
 import java.io.IOException
@@ -132,4 +134,37 @@ class PlaybackErrorsTest {
                     ),
                 )
         }
+
+    // ── 视频效果管线故障 ──────────────────────────────────────
+
+    @Test
+    fun `frame processing error code is a video effect failure`() {
+        assertThat(
+            isVideoEffectFailure(PlaybackException.ERROR_CODE_VIDEO_FRAME_PROCESSING_FAILED, throwable = null),
+        ).isTrue()
+    }
+
+    @Test
+    fun `GL exception in the cause chain is a video effect failure`() {
+        val glError = GlUtil.GlException("eglCreateContext failed")
+        val error = RuntimeException("Playback error", RuntimeException("wrapper", glError))
+
+        assertThat(isVideoEffectFailure(PlaybackException.ERROR_CODE_UNSPECIFIED, error)).isTrue()
+    }
+
+    @Test
+    fun `video frame processing exception in the cause chain is a video effect failure`() {
+        val error = RuntimeException("Playback error", VideoFrameProcessingException(IllegalStateException("shader")))
+
+        assertThat(isVideoEffectFailure(PlaybackException.ERROR_CODE_UNSPECIFIED, error)).isTrue()
+    }
+
+    @Test
+    fun `decode and network failures are not video effect failures`() {
+        // 解码失败、网络超时与 GPU 管线无关：命中后不该去关增强
+        assertThat(isVideoEffectFailure(PlaybackException.ERROR_CODE_DECODING_FAILED, throwable = null)).isFalse()
+        assertThat(
+            isVideoEffectFailure(PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT, IOException("timeout")),
+        ).isFalse()
+    }
 }
