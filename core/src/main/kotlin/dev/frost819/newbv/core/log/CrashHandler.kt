@@ -4,6 +4,12 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.content.pm.PackageInfo
 import android.os.Build
+import android.os.Process
+import android.os.SystemClock
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import java.io.BufferedReader
 import java.io.File
 import java.io.FileOutputStream
@@ -36,7 +42,26 @@ class CrashHandler(
         const val LOG_DIR = "crash_logs"
         const val CRASH_LOG_PREFIX = "logs_crash"
         const val MANUAL_LOG_PREFIX = "logs_manual"
+
+        /** 每类日志（崩溃、手动）最多保留的份数，更旧的在写完新的一份后删掉。 */
+        const val MAX_LOGS_PER_KIND = 10
     }
+
+    /**
+     * logcat 命令行：最近 [LOGCAT_LINES] 行。
+     *
+     * 能按进程过滤时只取本进程的日志（`--pid` 自 API 24 起可用）。不过滤的话，盒子上其它应用
+     * 刷出来的几行就能把这一万行的名额占满，轮不到我们自己的日志。
+     */
+    private val logcatCommand =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            arrayOf("logcat", "-t", LOGCAT_LINES, "-v", "threadtime", "--pid=${Process.myPid()}")
+        } else {
+            arrayOf("logcat", "-t", LOGCAT_LINES, "-v", "threadtime")
+        }
+
+    /** 不过滤进程的命令行：个别系统不认 `--pid`，输出为空时退回它。 */
+    private val unfilteredLogcatCommand = arrayOf("logcat", "-t", LOGCAT_LINES, "-v", "threadtime")
 
     private var originalHandler: Thread.UncaughtExceptionHandler? = null
 
@@ -55,9 +80,12 @@ class CrashHandler(
      * 仅应调用一次。
      */
     fun install() {
-        runCatching {
-            Runtime.getRuntime().exec("logcat -c")
-            logger.info { "Cleared logcat buffer" }
+        // 清缓冲要起一个子进程。install 在 Application.onCreate 的主线程上调用，放到后台线程去做
+        CoroutineScope(Dispatchers.IO + SupervisorJob()).launch {
+            val startedAt = SystemClock.elapsedRealtime()
+            runCatching { Runtime.getRuntime().exec("logcat -c").waitFor() }
+                .onFailure { logger.warn(it) { "Failed to clear logcat buffer" } }
+                .onSuccess { logger.info { "Cleared logcat buffer in ${SystemClock.elapsedRealtime() - startedAt}ms" } }
         }
 
         originalHandler = Thread.getDefaultUncaughtExceptionHandler()
@@ -82,27 +110,17 @@ class CrashHandler(
      */
     fun createManualLog(): File? =
         runCatching {
-            val process = Runtime.getRuntime().exec("logcat -t 10000 -v threadtime")
-            val reader = BufferedReader(InputStreamReader(process.inputStream))
-
-            val logDir = File(context.filesDir, LOG_DIR)
-            if (!logDir.exists()) logDir.mkdirs()
-
-            val logFile = File(logDir, createFilename(manual = true))
-            logFile.createNewFile()
-
-            with(logFile.writer()) {
-                writeDeviceInfo(this)
-                appendLine("======== Logs ========")
-                var line: String?
-                while (reader.readLine().also { line = it } != null) {
-                    appendLine(line)
+            createRotatedLog(
+                logDir = File(context.filesDir, LOG_DIR),
+                fileName = createFilename(manual = true),
+                prefix = MANUAL_LOG_PREFIX,
+            ) { logFile ->
+                logFile.writer().use { writer ->
+                    writeDeviceInfo(writer)
+                    writer.appendLine("======== Logs ========")
+                    writer.append(collectLogcatText())
                 }
-                flush()
-                close()
-                reader.close()
             }
-            logFile
         }.onFailure {
             logger.error(it) { "Failed to create manual log" }
         }.getOrNull()
@@ -132,25 +150,25 @@ class CrashHandler(
         exception: Throwable,
     ) {
         runCatching {
-            val logDir = File(context.filesDir, LOG_DIR)
-            if (!logDir.exists()) logDir.mkdirs()
+            createRotatedLog(
+                logDir = File(context.filesDir, LOG_DIR),
+                fileName = createFilename(manual = false),
+                prefix = CRASH_LOG_PREFIX,
+            ) { crashFile ->
+                val deviceInfo = collectDeviceInfo()
 
-            val crashFile = File(logDir, createFilename(manual = false))
-            crashFile.createNewFile()
+                // 先写入设备信息和异常，再追加 Logcat，确保应用 Logger 输出也被保留。
+                writeCrashContext(crashFile, deviceInfo, thread, exception)
 
-            val deviceInfo = collectDeviceInfo()
+                // 收集 logcat 文本（用于文本日志和 JSON 上传）
+                val logcatText = collectLogcatText()
 
-            // 先写入设备信息和异常，再追加 Logcat，确保应用 Logger 输出也被保留。
-            writeCrashContext(crashFile, deviceInfo, thread, exception)
+                // 追加 logcat 输出到文本日志
+                appendLogcatText(crashFile, logcatText)
 
-            // 收集 logcat 文本（用于文本日志和 JSON 上传）
-            val logcatText = collectLogcatText()
-
-            // 追加 logcat 输出到文本日志
-            appendLogcatText(crashFile, logcatText)
-
-            // best-effort 同步上传崩溃日志
-            crashUploader?.uploadCrash(deviceInfo, thread, exception, logcatText)
+                // best-effort 同步上传崩溃日志
+                crashUploader?.uploadCrash(deviceInfo, thread, exception, logcatText)
+            }
         }.onFailure { error ->
             logger.error(error) { "Failed to write crash log" }
         }
@@ -165,18 +183,23 @@ class CrashHandler(
      */
     private fun collectLogcatText(): String =
         runCatching {
-            val process = Runtime.getRuntime().exec("logcat -t 10000 -v threadtime")
-            val reader = BufferedReader(InputStreamReader(process.inputStream))
-            val sb = StringBuilder()
-            var line: String?
-            while (reader.readLine().also { line = it } != null) {
-                sb.appendLine(line)
-            }
-            reader.close()
-            sb.toString()
+            readProcessOutput(logcatCommand).ifBlank { readProcessOutput(unfilteredLogcatCommand) }
         }.onFailure {
             logger.error(it) { "Failed to collect logcat" }
         }.getOrDefault("")
+
+    /** 运行 [command] 并读完它的标准输出。 */
+    private fun readProcessOutput(command: Array<String>): String {
+        val process = Runtime.getRuntime().exec(command)
+        val reader = BufferedReader(InputStreamReader(process.inputStream))
+        val sb = StringBuilder()
+        var line: String?
+        while (reader.readLine().also { line = it } != null) {
+            sb.appendLine(line)
+        }
+        reader.close()
+        return sb.toString()
+    }
 
     /**
      * 将 logcat 文本追加到文件。
@@ -254,6 +277,61 @@ class CrashHandler(
         val date = SimpleDateFormat("yyyy-MM-dd_HH:mm:ss", Locale.getDefault()).format(Date())
         return "${prefix}_$date.log"
     }
+}
+
+/** logcat 的行数上限。 */
+private const val LOGCAT_LINES = "10000"
+
+/**
+ * 在日志目录里新建一份日志，交给 [write] 写入，然后这一类只保留最新的几份（见 [pruneLogFiles]）。
+ *
+ * 写入途中抛异常也照常轮转：崩溃循环时最要紧的是不让文件堆下去，哪怕每份都只写了一半。
+ *
+ * @param logDir 日志目录
+ * @param fileName 新日志的文件名
+ * @param prefix 这一类日志的文件名前缀
+ * @param write 写入新文件；抛出的异常原样传出
+ * @return 新建的日志文件
+ */
+internal fun createRotatedLog(
+    logDir: File,
+    fileName: String,
+    prefix: String,
+    write: (File) -> Unit,
+): File {
+    if (!logDir.exists()) logDir.mkdirs()
+    val file = File(logDir, fileName)
+    file.createNewFile()
+    try {
+        write(file)
+    } finally {
+        pruneLogFiles(logDir, prefix, CrashHandler.MAX_LOGS_PER_KIND)
+    }
+    return file
+}
+
+/**
+ * 只保留最新的 [keep] 份文件名以 [prefix] 开头的文件，其余删除。
+ *
+ * 崩溃日志每份都带着上万行 logcat，崩溃循环时会把内部存储写满；手动日志同理。
+ * 崩溃日志的 `.log` 文本和 `.json` 上传队列用同一个前缀，两类文件合在一起计数。
+ *
+ * @param logDir 日志目录
+ * @param prefix 文件名前缀
+ * @param keep 保留的份数
+ * @return 删除的文件数；目录不存在或读不了时为 0
+ */
+internal fun pruneLogFiles(
+    logDir: File,
+    prefix: String,
+    keep: Int,
+): Int {
+    val files = logDir.listFiles { file -> file.name.startsWith(prefix) } ?: return 0
+    return files
+        // 修改时间只精确到毫秒，同一毫秒内的按文件名（带时间戳）再排一次
+        .sortedWith(compareByDescending<File> { it.lastModified() }.thenByDescending { it.name })
+        .drop(keep)
+        .count { it.delete() }
 }
 
 /**

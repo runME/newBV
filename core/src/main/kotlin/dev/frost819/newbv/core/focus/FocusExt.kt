@@ -67,20 +67,9 @@ fun Modifier.focusedBorder(
                 hasFocus
             }
 
-        val infiniteTransition = rememberInfiniteTransition(label = "focused-border-transition")
-        val animateColor by infiniteTransition.animateColor(
-            initialValue = resolvedColor.copy(alpha = 1f),
-            targetValue = resolvedColor.copy(alpha = 0.1f),
-            animationSpec =
-                infiniteRepeatable(
-                    animation = tween(1000, easing = LinearEasing),
-                    repeatMode = RepeatMode.Reverse,
-                ),
-            label = "focused-border-color",
-        )
         val borderColor =
             if (showBorder) {
-                if (animate) animateColor else resolvedColor
+                if (animate) pulsedBorderColor(resolvedColor) else resolvedColor
             } else {
                 Color.Transparent
             }
@@ -88,6 +77,31 @@ fun Modifier.focusedBorder(
         onFocusChanged { hasFocus = it.hasFocus }
             .border(width = width, color = borderColor, shape = shape)
     }
+
+/**
+ * 呼吸动画用的边框色。
+ *
+ * 只在边框确实要显示、并且开了动画时才建立无限动画：[rememberInfiniteTransition] 一进入组合就逐帧
+ * 运行，没人读它的值也不会停。每张卡片常驻一个的话，界面完全静止时也在以每秒几十次刷新，
+ * 遥控器连续滚动时更是雪上加霜。改成按需建立之后，同一时刻最多只有聚焦的那一个元素在动。
+ *
+ * @param color 边框色（呼吸动画在它的高亮与暗淡之间往复）
+ */
+@Composable
+private fun pulsedBorderColor(color: Color): Color {
+    val infiniteTransition = rememberInfiniteTransition(label = "focused-border-transition")
+    val animateColor by infiniteTransition.animateColor(
+        initialValue = color.copy(alpha = 1f),
+        targetValue = color.copy(alpha = 0.1f),
+        animationSpec =
+            infiniteRepeatable(
+                animation = tween(1000, easing = LinearEasing),
+                repeatMode = RepeatMode.Reverse,
+            ),
+        label = "focused-border-color",
+    )
+    return animateColor
+}
 
 /**
  * 未获焦点时缩小，获焦点时恢复原大小。
