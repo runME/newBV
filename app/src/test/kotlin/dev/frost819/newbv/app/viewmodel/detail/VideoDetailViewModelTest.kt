@@ -4,6 +4,7 @@ import androidx.lifecycle.SavedStateHandle
 import app.cash.turbine.test
 import com.google.common.truth.Truth.assertThat
 import dev.frost819.newbv.app.data.VideoInfoRepository
+import dev.frost819.newbv.app.data.VideoSharedState
 import dev.frost819.newbv.biliapi.entity.FavoriteFolderMetadata
 import dev.frost819.newbv.biliapi.entity.user.Author
 import dev.frost819.newbv.biliapi.entity.video.Dimension
@@ -26,6 +27,7 @@ import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.mockkObject
+import io.mockk.verify
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -745,6 +747,117 @@ class VideoDetailViewModelTest {
             assertThat(viewModel.uiState.value.favoriteFolders).hasSize(1)
             assertThat(viewModel.uiState.value.videoFavoriteFolderIds).contains(1L)
             assertThat(viewModel.uiState.value.isFollowing).isTrue()
+        }
+
+    @Test
+    fun `resume info of another video is not picked up as this page's`() =
+        runTest(testDispatcher) {
+            // 从播放器里叠开这个详情页：共享状态里是正在播放的另一个视频的进度与收藏状态
+            coEvery { videoDetailRepository.getVideoDetail(any(), any(), any()) } returns fakeVideoDetail(aid = 1L)
+            val shared = MutableStateFlow<VideoSharedState?>(null)
+            every { videoInfoRepository.videoSharedState } returns shared
+            viewModel = createViewModel(aid = 1L)
+            advanceUntilIdle()
+
+            shared.value =
+                VideoSharedState(
+                    aid = 2L,
+                    favorited = true,
+                    lastPlayedCid = 555L,
+                    lastPlayedTime = 300,
+                )
+            runCurrent()
+
+            // Then: 别的视频的分 P 与进度不能变成这一页的续播入口
+            assertThat(viewModel.uiState.value.historyLastPlayedCid).isEqualTo(0L)
+            assertThat(viewModel.uiState.value.historyLastPlayedTime).isEqualTo(0)
+            assertThat(viewModel.uiState.value.isFavorite).isFalse()
+
+            shared.value = VideoSharedState(aid = 1L, lastPlayedCid = 100L, lastPlayedTime = 42)
+            runCurrent()
+
+            assertThat(viewModel.uiState.value.historyLastPlayedCid).isEqualTo(100L)
+            assertThat(viewModel.uiState.value.historyLastPlayedTime).isEqualTo(42)
+        }
+
+    @Test
+    fun `updateFavorite pressed twice before the first request finishes sends the latest selection`() =
+        runTest(testDispatcher) {
+            coEvery { videoDetailRepository.getVideoDetail(any(), any(), any()) } returns fakeVideoDetail()
+            val firstRequest = CompletableDeferred<Unit>()
+            var requests = 0
+            coEvery { favoriteRepository.updateVideoToFavoriteFolder(any(), any(), any(), any()) } coAnswers {
+                // 收藏夹弹窗连按两下的情形：第一个请求还没回来，第二个就来了
+                if (++requests == 1) firstRequest.await()
+            }
+            viewModel = createViewModel()
+            advanceUntilIdle()
+
+            viewModel.updateFavorite(listOf(1L))
+            runCurrent()
+            viewModel.updateFavorite(listOf(1L, 2L))
+            runCurrent()
+            assertThat(requests).isEqualTo(1)
+
+            firstRequest.complete(Unit)
+            advanceUntilIdle()
+
+            // Then: 第二次切换没有丢，服务端最终是最后选的那一套
+            coVerify(exactly = 1) {
+                favoriteRepository.updateVideoToFavoriteFolder(
+                    aid = 1L,
+                    addMediaIds = listOf(1L, 2L),
+                    delMediaIds = any(),
+                    preferApiType = any(),
+                )
+            }
+            assertThat(viewModel.uiState.value.videoFavoriteFolderIds).containsExactly(1L, 2L)
+        }
+
+    @Test
+    fun `a failed favorite update leaves the shared favorite state untouched`() =
+        runTest(testDispatcher) {
+            coEvery { videoDetailRepository.getVideoDetail(any(), any(), any()) } returns fakeVideoDetail()
+            coEvery { favoriteRepository.updateVideoToFavoriteFolder(any(), any(), any(), any()) } throws
+                RuntimeException("fav error")
+            viewModel = createViewModel()
+            advanceUntilIdle()
+
+            viewModel.updateFavorite(listOf(1L))
+            advanceUntilIdle()
+
+            assertThat(viewModel.uiState.value.isFavorite).isFalse()
+            // 共享状态是给播放器读的：请求失败了它不能说「已收藏」
+            verify(exactly = 0) { videoInfoRepository.updateVideoActionState(any(), any(), any(), any()) }
+        }
+
+    @Test
+    fun `favorite folders and following status are fetched in parallel without holding the page`() =
+        runTest(testDispatcher) {
+            coEvery { videoDetailRepository.getVideoDetail(any(), any(), any()) } returns fakeVideoDetail()
+            coEvery { Prefs.isLogin } returns true
+            coEvery { Prefs.uid } returns 123L
+            val folderRequest = CompletableDeferred<Unit>()
+            coEvery { favoriteRepository.getAllFavoriteFolderMetadataList(any(), any(), any(), any()) } coAnswers {
+                folderRequest.await()
+                emptyList()
+            }
+            var followingChecked = false
+            coEvery { userRepository.checkIsFollowing(any()) } coAnswers {
+                followingChecked = true
+                true
+            }
+            viewModel = createViewModel()
+            runCurrent()
+
+            // Given: 收藏夹的请求还挂着
+            // Then: 页面不再等它，关注状态也和它并发、不排在它后面
+            assertThat(viewModel.uiState.value.loading).isFalse()
+            assertThat(viewModel.uiState.value.detail).isNotNull()
+            assertThat(followingChecked).isTrue()
+
+            folderRequest.complete(Unit)
+            advanceUntilIdle()
         }
 
     @Test

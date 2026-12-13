@@ -7,9 +7,14 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.CheckBox
+import androidx.compose.material.icons.rounded.CheckBoxOutlineBlank
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -48,19 +53,25 @@ fun FavoriteFolderDialog(
     onUpdate: (List<Long>) -> Unit,
 ) {
     val selectedIds = remember { mutableStateListOf<Long>() }
+    // 自己上报过的选中集合：它们回显时不重置本地的选择——用户可能已经在某一次返回的路上又切换了别的收藏夹
+    val reportedSelections = remember { mutableSetOf<Set<Long>>() }
     val firstChipFocusRequester = remember { FocusRequester() }
     val initialFocus = remember { InitialFocusRequest(firstChipFocusRequester) }
 
     LaunchedEffect(selectedFolderIds) {
-        selectedIds.clear()
-        selectedIds.addAll(selectedFolderIds)
+        if (selectedFolderIds !in reportedSelections) {
+            selectedIds.clear()
+            selectedIds.addAll(selectedFolderIds)
+        }
     }
 
     fun toggle(folderId: Long) {
         if (!selectedIds.remove(folderId)) {
             selectedIds.add(folderId)
         }
-        onUpdate(selectedIds.toList())
+        val selection = selectedIds.toSet()
+        reportedSelections.add(selection)
+        onUpdate(selection.toList())
     }
 
     Dialog(
@@ -103,6 +114,22 @@ fun FavoriteFolderDialog(
                             }
                         FilterChip(
                             selected = selected,
+                            // TV Material3 的 FilterChip 聚焦时，已选与未选的容器色都是浅底反色，
+                            // 不聚焦时已选的容器色又是带透明度的深色，两种状态都分不出来，
+                            // 只能靠图标区分。图标槽位两种状态下都画，chip 宽度恒定，
+                            // 切换选中时焦点框不会跳动。
+                            leadingIcon = {
+                                Icon(
+                                    modifier = Modifier.size(20.dp),
+                                    imageVector =
+                                        if (selected) {
+                                            Icons.Rounded.CheckBox
+                                        } else {
+                                            Icons.Rounded.CheckBoxOutlineBlank
+                                        },
+                                    contentDescription = null,
+                                )
+                            },
                             onClick = { toggle(folder.id) },
                             modifier = chipModifier.touchClickable(onClick = { toggle(folder.id) }),
                         ) {
