@@ -239,17 +239,19 @@ fun SearchResultContent(
                             val v = item.video
                             val focusKey = "video_${v.aid}"
                             val cardData =
-                                VideoCardData(
-                                    avid = v.aid,
-                                    title = v.title.removeHtmlTags(),
-                                    cover = v.cover,
-                                    playString = v.play.toWanString(),
-                                    danmakuString = v.danmaku.toWanString(),
-                                    timeString = v.duration.formatHourMinSec(),
-                                    upName = v.author,
-                                    upMid = v.mid,
-                                    pubTime = v.pubTime,
-                                )
+                                remember(v) {
+                                    VideoCardData(
+                                        avid = v.aid,
+                                        title = v.title.removeHtmlTags(),
+                                        cover = v.cover,
+                                        playString = v.play.toWanString(),
+                                        danmakuString = v.danmaku.toWanString(),
+                                        timeString = v.duration.formatHourMinSec(),
+                                        upName = v.author,
+                                        upMid = v.mid,
+                                        pubTime = v.pubTime,
+                                    )
+                                }
                             SmallVideoCard(
                                 modifier = Modifier.focusSaverItem(focusSaver, focusKey),
                                 data = cardData,

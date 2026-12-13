@@ -34,6 +34,15 @@ class FormatExtTest {
     }
 
     @Test
+    fun `toWanString switches to yi at a hundred million`() {
+        // 上亿还用「万」是「12345.6万」，卡片上放不下也不好读
+        assertThat(99_999_999.toWanString()).isEqualTo("9999.9万")
+        assertThat(100_000_000.toWanString()).isEqualTo("1.0亿")
+        assertThat(123_456_789.toWanString()).isEqualTo("1.2亿")
+        assertThat(Int.MAX_VALUE.toWanString()).isEqualTo("21.4亿")
+    }
+
+    @Test
     fun `formatHourMinSec with zero milliseconds`() {
         assertThat(0L.formatHourMinSec()).isEqualTo("00:00")
     }

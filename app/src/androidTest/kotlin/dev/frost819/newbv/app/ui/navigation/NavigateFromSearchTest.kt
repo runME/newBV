@@ -94,6 +94,40 @@ class NavigateFromSearchTest {
     }
 
     @Test
+    fun avNumber_opensVideoDetail_likeBvid() {
+        Prefs.showVideoInfo = true
+
+        onMain { navController.navigateFromSearch("av170001") }
+
+        val top = requireNotNull(navController.currentBackStack.value.lastOrNull())
+        assertThat(top.destination.hasRoute(VideoDetailRoute::class)).isTrue()
+        assertThat(top.toRoute<VideoDetailRoute>()).isEqualTo(VideoDetailRoute(aid = 170001L, bvid = "BV17x411w7KC"))
+    }
+
+    @Test
+    fun videoLink_opensVideoDetail() {
+        Prefs.showVideoInfo = true
+
+        onMain { navController.navigateFromSearch("https://www.bilibili.com/video/BV17x411w7KC?p=2") }
+
+        val top = requireNotNull(navController.currentBackStack.value.lastOrNull())
+        assertThat(top.destination.hasRoute(VideoDetailRoute::class)).isTrue()
+        assertThat(top.toRoute<VideoDetailRoute>()).isEqualTo(VideoDetailRoute(aid = 170001L, bvid = "BV17x411w7KC"))
+    }
+
+    @Test
+    fun bvidWithTypo_isTreatedAsKeyword() {
+        // 含 0 的 BV 号是手误，不能换算成别的视频送过去
+        Prefs.showVideoInfo = false
+
+        onMain { navController.navigateFromSearch("BV10x411w7KC") }
+
+        val top = requireNotNull(navController.currentBackStack.value.lastOrNull())
+        assertThat(top.destination.hasRoute(SearchResultRoute::class)).isTrue()
+        assertThat(top.toRoute<SearchResultRoute>()).isEqualTo(SearchResultRoute(keyword = "BV10x411w7KC"))
+    }
+
+    @Test
     fun lowercaseBvPrefix_isTreatedAsKeyword() {
         Prefs.showVideoInfo = false
 

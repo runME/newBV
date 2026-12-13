@@ -15,6 +15,7 @@ import java.util.Locale
  * - null 或 -1 返回空字符串（表示数据缺失）
  * - < 10000 直接显示数字
  * - >= 10000 显示 "n.n万"
+ * - >= 1亿 显示 "n.n亿"（否则是「12345.6万」，卡片上放不下也不好读）
  */
 fun Int?.toWanString(): String =
     this
@@ -23,8 +24,10 @@ fun Int?.toWanString(): String =
                 ""
             } else if (it < 10_000) {
                 it.toString()
-            } else {
+            } else if (it < 100_000_000) {
                 "${(it / 1000) / 10f}万"
+            } else {
+                "${(it / 10_000_000) / 10f}亿"
             }
         }.orEmpty()
 
