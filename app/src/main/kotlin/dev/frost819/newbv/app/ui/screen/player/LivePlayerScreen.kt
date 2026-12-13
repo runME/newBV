@@ -19,6 +19,7 @@ import dev.frost819.newbv.app.ui.component.rememberDoublePressExit
 import dev.frost819.newbv.app.ui.navigation.UserSpaceRoute
 import dev.frost819.newbv.app.ui.state.live.LivePlayerState
 import dev.frost819.newbv.app.ui.state.live.errorMessage
+import dev.frost819.newbv.app.viewmodel.live.LIVE_MAX_RECOVERY_ATTEMPTS
 import dev.frost819.newbv.app.viewmodel.live.LivePlayerViewModel
 import dev.frost819.newbv.app.viewmodel.player.DanmakuViewModel
 import dev.frost819.newbv.danmaku.component.DanmakuPlayerCompose
@@ -84,6 +85,10 @@ fun LivePlayerScreen(
         isPlaying = uiState.playerState == LivePlayerState.Playing,
         isBuffering = uiState.isBuffering,
         errorMessage = uiState.playerState.errorMessage,
+        reconnectingText =
+            uiState.reconnectAttempt.takeIf { it > 0 }?.let { attempt ->
+                "连接中断，正在重连（$attempt/$LIVE_MAX_RECOVERY_ATTEMPTS）..."
+            },
         title = uiState.title,
         areaName = uiState.areaName,
         onlineCount = uiState.onlineCount,

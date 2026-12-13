@@ -38,6 +38,7 @@ import dev.frost819.newbv.app.viewmodel.player.LocalMenuFocusStateData
 import dev.frost819.newbv.app.viewmodel.player.MenuFocusState
 import dev.frost819.newbv.app.viewmodel.player.MenuFocusStateData
 import dev.frost819.newbv.app.viewmodel.player.VideoPlayerDanmakuFilterMenuItem
+import dev.frost819.newbv.app.viewmodel.player.VideoPlayerDanmakuMenuItem
 import dev.frost819.newbv.biliapi.repositories.LivePlayLine
 import dev.frost819.newbv.biliapi.repositories.LiveQuality
 import dev.frost819.newbv.danmaku.config.DanmakuState
@@ -244,6 +245,8 @@ private fun LiveMenuList(
                         runCatching { DanmakuType.entries[entity.ordinal] }.getOrNull()
                     }
                 DanmakuMenuList(
+                    // 蒙版是点播按视频下发的，直播没有；留在这里只会悄悄改掉点播的设置
+                    categories = VideoPlayerDanmakuMenuItem.entries.filterNot { it == VideoPlayerDanmakuMenuItem.Mask },
                     currentEnabledTypes = dataTypes,
                     currentScale = danmakuState.scale,
                     currentOpacity = danmakuState.opacity,

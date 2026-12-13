@@ -55,6 +55,7 @@ import dev.frost819.newbv.data.datastore.Prefs
  * @param isPlaying 是否正在播放
  * @param isBuffering 是否缓冲中
  * @param errorMessage 错误信息
+ * @param reconnectingText 断流后自动重连时显示在转圈旁边的文案；null 表示不在重连
  * @param title 直播间标题
  * @param areaName 分区名
  * @param onlineCount 人气值
@@ -84,6 +85,7 @@ fun LivePlayerController(
     isPlaying: Boolean,
     isBuffering: Boolean,
     errorMessage: String?,
+    reconnectingText: String?,
     title: String,
     areaName: String,
     onlineCount: String,
@@ -296,6 +298,9 @@ fun LivePlayerController(
                 isPlaying = isPlaying,
                 isBuffering = isBuffering,
                 errorMessage = errorMessage,
+                // 直播没有可续播的位置，重试就是从头重新进房
+                onRetry = onRefresh,
+                bufferingText = reconnectingText,
             )
 
             GestureTip(

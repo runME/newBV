@@ -7,6 +7,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.util.UnstableApi
 import com.kuaishou.akdanmaku.data.DanmakuItemData
 import com.kuaishou.akdanmaku.ui.DanmakuPlayer
@@ -22,6 +23,7 @@ import dev.frost819.newbv.biliapi.http.entity.live.DanmakuEvent
 import dev.frost819.newbv.biliapi.http.entity.live.LiveEvent
 import dev.frost819.newbv.biliapi.http.entity.live.OnlineRankCountEvent
 import dev.frost819.newbv.biliapi.http.entity.live.RoomInfoData
+import dev.frost819.newbv.biliapi.http.entity.live.RoomInitData
 import dev.frost819.newbv.biliapi.repositories.LivePlayInfo
 import dev.frost819.newbv.biliapi.repositories.LivePlayLine
 import dev.frost819.newbv.biliapi.repositories.LiveQuality
@@ -36,6 +38,7 @@ import dev.frost819.newbv.player.VideoPlayerListener
 import dev.frost819.newbv.player.VideoPlayerOptions
 import dev.frost819.newbv.player.impl.exo.ExoMediaPlayer
 import dev.frost819.newbv.player.impl.exo.ExoPlayerFactory
+import dev.frost819.newbv.player.isNetworkError
 import dev.frost819.newbv.player.toPlaybackErrorMessage
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -53,6 +56,20 @@ import javax.inject.Inject
 
 /** 直播间整轮加载、换画质/换线路时单个请求的超时（毫秒）。 */
 private const val LOAD_TIMEOUT_MS = 15_000L
+
+/**
+ * 断流后自动重连的退避间隔（毫秒）：第 n 次重连前等这么久，用完还没恢复才报错。
+ *
+ * 直播的连接经常被 CDN 掐断（签名地址过期、节点抖动、主播推流中断重连）。以前一断就进错误态，
+ * 要用户自己按重试；多数情况下重新进一次房就好了。
+ */
+private val RECOVERY_DELAYS_MS = longArrayOf(1_000L, 2_000L, 4_000L)
+
+/** 自动重连的最大次数，界面显示「第 n 次」时用。 */
+internal val LIVE_MAX_RECOVERY_ATTEMPTS = RECOVERY_DELAYS_MS.size
+
+/** 流重新起播后稳定播放这么久，重连次数才清零；连着断的流不会无限重连。 */
+private const val RECOVERY_STABLE_MS = 30_000L
 
 /**
  * 直播播放器 ViewModel。
@@ -98,8 +115,22 @@ class LivePlayerViewModel
          */
         private var reloadGeneration = 0
         private var wsJob: Job? = null
+        private var roomInfoJob: Job? = null
         private var debugInfoJob: Job? = null
         private var danmakuIdCounter = 0L
+
+        /**
+         * 播放意图：用户要的是播放还是暂停。
+         *
+         * 不能拿 `player.isPlaying` 代替——重新缓冲时它恒为 false（见 AGENTS.md §11.10.11），
+         * 按它判断的话缓冲期间按暂停会走成播放。
+         */
+        private var playbackWanted = true
+
+        /** 这一轮断流已经重连过几次；稳定播放一段时间后清零。 */
+        private var recoveryAttempts = 0
+        private var recoveryJob: Job? = null
+        private var stableJob: Job? = null
 
         private val _debugInfo = MutableStateFlow("")
 
@@ -111,7 +142,11 @@ class LivePlayerViewModel
             object : VideoPlayerListener {
                 override fun onError(error: Exception) {
                     logger.error(error) { "Live player error" }
-                    failPlayback(error.toPlaybackErrorMessage())
+                    if (isRecoverableLiveError((error as? PlaybackException)?.errorCode, error.isNetworkError())) {
+                        scheduleRecovery("player error: ${error.message}")
+                    } else {
+                        failPlayback(error.toPlaybackErrorMessage())
+                    }
                 }
 
                 override fun onVideoDecodeUnsupported() {
@@ -127,7 +162,9 @@ class LivePlayerViewModel
 
                 override fun onReady() {
                     _uiState.update {
-                        it.copy(playerState = LivePlayerState.Playing, isBuffering = false)
+                        // 加载期间用户按过暂停的话停在首帧，不自己播起来
+                        val state = if (playbackWanted) LivePlayerState.Playing else LivePlayerState.Paused
+                        it.copy(playerState = state, isBuffering = false)
                     }
                 }
 
@@ -146,7 +183,9 @@ class LivePlayerViewModel
                 }
 
                 override fun onEnd() {
-                    _uiState.update { it.copy(playerState = LivePlayerState.Ended) }
+                    // 直播流不会正常「播完」：不是 CDN 掐了连接，就是主播下播了。
+                    // 重新进一次房，两种情况都有交代——下播了会拿到「主播暂时离开了」
+                    scheduleRecovery("stream ended")
                 }
 
                 override fun onSeekBack(seekBackIncrementMs: Long) {}
@@ -213,6 +252,7 @@ class LivePlayerViewModel
         fun refresh() {
             val roomId = _uiState.value.roomId
             if (roomId == 0L) return
+            resetRecovery()
             wsJob?.cancel()
             stopDebugInfoUpdater()
             loadLiveInternal(roomId)
@@ -229,38 +269,28 @@ class LivePlayerViewModel
 
             loadJob =
                 viewModelScope.launch {
-                    _uiState.update { it.copy(playerState = LivePlayerState.Loading, isBuffering = true) }
+                    _uiState.update {
+                        it.copy(playerState = LivePlayerState.Loading, isBuffering = true, reconnectAttempt = 0)
+                    }
 
                     runCatching {
                         val roomInit =
                             withTimeout(LOAD_TIMEOUT_MS) { liveRepository.getRoomInit(roomId.toInt()) }
                         val realRoomId = roomInit.roomId
                         _uiState.update { it.copy(realRoomId = realRoomId, liveStatus = roomInit.liveStatus) }
+                        // 房间信息只管标题、分区和主播入口，和流地址互不依赖：单独去取，不挡在起播前面
+                        loadRoomInfo(realRoomId, generation)
 
-                        val roomInfo = withTimeout(LOAD_TIMEOUT_MS) { liveRepository.getRoomInfo(realRoomId) }
-                        // /room/v1/Room/get_info 不含 uname/face，需再查用户卡片补全主播名称与头像
-                        val anchorCard =
-                            runCatching {
-                                withTimeout(LOAD_TIMEOUT_MS) { liveRepository.getAnchorCard(roomInfo.uid) }
-                            }.onFailureExceptCancellation {
-                                logger.warn(it) { "Failed to fetch anchor card: uid=${roomInfo.uid}" }
-                            }.getOrNull()
-                        _uiState.update {
-                            it.withRoomInfo(
-                                roomInfo = roomInfo,
-                                anchorName = anchorCard?.name ?: "",
-                                anchorFace = anchorCard?.face ?: "",
-                            )
-                        }
-
-                        val requestedKey = _uiState.value.currentQuality.takeIf { it > 0 } ?: 0
+                        // 这一场选过就用这一场的选择，否则沿用上次在别的直播间选的
+                        val requestedKey =
+                            _uiState.value.currentQuality.takeIf { it > 0 } ?: Prefs.liveQuality
                         val playInfo =
                             withTimeout(LOAD_TIMEOUT_MS) {
                                 liveRepository.getLivePlayInfo(realRoomId, requestedKey)
                             }
                         val line = resolveLine(playInfo, _uiState.value.currentLine)
                         if (line == null) {
-                            failPlayback("获取直播流地址失败")
+                            failPlayback(noStreamMessage(roomInit))
                             return@launch
                         }
 
@@ -275,10 +305,8 @@ class LivePlayerViewModel
                                     currentLine = line.order,
                                 )
                             }
-
-                            videoPlayer?.playUrl(line.url)
-                            videoPlayer?.prepare()
-                            videoPlayer?.start()
+                            startPlayback(line.url)
+                            resetRecoveryWhenStable()
                         }
                         danmakuPlayer?.start(null)
                         startDebugInfoUpdater()
@@ -299,6 +327,7 @@ class LivePlayerViewModel
                 it.copy(
                     playerState = LivePlayerState.Error(message),
                     isBuffering = false,
+                    reconnectAttempt = 0,
                 )
             }
         }
@@ -329,6 +358,57 @@ class LivePlayerViewModel
                     }
                 }
             }
+        }
+
+        /**
+         * 取房间信息，补全标题、分区、在线人数和主播入口。
+         *
+         * 和取流地址并行。拿不到不影响看直播：记一条日志，界面继续用进房时带进来的标题和封面。
+         *
+         * @param realRoomId 真实房间号
+         * @param generation 发起时的整轮加载代次，回来时已经换代就丢弃
+         */
+        private fun loadRoomInfo(
+            realRoomId: Int,
+            generation: Int,
+        ) {
+            roomInfoJob?.cancel()
+            roomInfoJob =
+                viewModelScope.launch {
+                    val roomInfo =
+                        runCatching {
+                            withTimeout(LOAD_TIMEOUT_MS) { liveRepository.getRoomInfo(realRoomId) }
+                        }.onFailureExceptCancellation { error ->
+                            logger.warn(error) { "Failed to fetch room info: $realRoomId" }
+                        }.getOrNull()
+                            ?: return@launch
+                    // /room/v1/Room/get_info 不含 uname/face，需再查用户卡片补全主播名称与头像
+                    val anchorCard =
+                        runCatching {
+                            withTimeout(LOAD_TIMEOUT_MS) { liveRepository.getAnchorCard(roomInfo.uid) }
+                        }.onFailureExceptCancellation { error ->
+                            logger.warn(error) { "Failed to fetch anchor card: uid=${roomInfo.uid}" }
+                        }.getOrNull()
+                    if (generation != loadGeneration) return@launch
+                    _uiState.update {
+                        it.withRoomInfo(
+                            roomInfo = roomInfo,
+                            anchorName = anchorCard?.name ?: "",
+                            anchorFace = anchorCard?.face ?: "",
+                        )
+                    }
+                }
+        }
+
+        /**
+         * 用新地址起播。加载期间用户按过暂停的话停在首帧，不自己播起来。
+         *
+         * @param url 流地址
+         */
+        private fun startPlayback(url: String) {
+            videoPlayer?.playUrl(url)
+            videoPlayer?.prepare()
+            if (playbackWanted) videoPlayer?.start()
         }
 
         /**
@@ -454,9 +534,24 @@ class LivePlayerViewModel
          */
         fun togglePlayPause() {
             val player = videoPlayer ?: return
-            if (player.isPlaying) {
+            when (_uiState.value.playerState) {
+                // 流已经断了：这时不管按的是播放还是暂停，要的都是「重新进房」
+                is LivePlayerState.Error, LivePlayerState.Ended -> {
+                    playbackWanted = true
+                    refresh()
+                    return
+                }
+
+                else -> {}
+            }
+            if (playbackWanted) {
+                playbackWanted = false
                 player.pause()
+                if (_uiState.value.playerState !is LivePlayerState.Error) {
+                    _uiState.update { it.copy(playerState = LivePlayerState.Paused) }
+                }
             } else {
+                playbackWanted = true
                 player.start()
             }
         }
@@ -469,6 +564,9 @@ class LivePlayerViewModel
          * @param key 目标画质档位标识（[LiveQuality.key]）
          */
         fun changeQuality(key: Int) {
+            // 记住这次的选择：进别的直播间沿用，这台电视的带宽不会因为换了个房间就变
+            Prefs.liveQuality = key
+            resetRecovery()
             _uiState.update { it.copy(currentQuality = key, currentLine = 0) }
             reloadAndPlay(key)
         }
@@ -482,6 +580,7 @@ class LivePlayerViewModel
          * @param order 目标线路序号（从 1 开始）
          */
         fun changeLine(order: Int) {
+            resetRecovery()
             _uiState.update { it.copy(currentLine = order) }
             reloadAndPlay(_uiState.value.currentQuality)
         }
@@ -490,8 +589,12 @@ class LivePlayerViewModel
          * 重新拉取直播流信息并播放当前选中的线路。
          *
          * @param key 目标画质档位标识（[LiveQuality.key]，0 = 自动）
+         * @param recovering 是不是断流后的自动重连：失败时接着退避重试，而不是直接报错
          */
-        private fun reloadAndPlay(key: Int) {
+        private fun reloadAndPlay(
+            key: Int,
+            recovering: Boolean = false,
+        ) {
             val realRoomId = _uiState.value.realRoomId
             if (realRoomId == 0) return
 
@@ -503,15 +606,37 @@ class LivePlayerViewModel
                 viewModelScope.launch {
                     // 换档/换线路期间进入加载态并清掉旧错误，避免错误浮层压住新的加载状态
                     _uiState.update {
-                        it.copy(playerState = LivePlayerState.Loading, isBuffering = true)
+                        it.copy(
+                            playerState = LivePlayerState.Loading,
+                            isBuffering = true,
+                            reconnectAttempt = if (recovering) it.reconnectAttempt else 0,
+                        )
                     }
                     runCatching {
+                        // 断流后的重连先看一眼房间状态：主播已经下播的话直接说明，不再一遍遍重连
+                        var roomInit: RoomInitData? = null
+                        if (recovering) {
+                            val init = withTimeout(LOAD_TIMEOUT_MS) { liveRepository.getRoomInit(roomForInit()) }
+                            _uiState.update { it.copy(realRoomId = init.roomId, liveStatus = init.liveStatus) }
+                            if (init.liveStatus == 0) {
+                                failPlayback(noStreamMessage(init))
+                                return@runCatching
+                            }
+                            roomInit = init
+                        }
                         val playInfo = withTimeout(LOAD_TIMEOUT_MS) { liveRepository.getLivePlayInfo(realRoomId, key) }
                         // 已被后一次换档/换线路或刷新取代：这次的结果作废
                         if (generation != reloadGeneration) return@runCatching
-                        val line =
-                            resolveLine(playInfo, _uiState.value.currentLine)
-                                ?: error("获取直播流地址失败")
+                        val line = resolveLine(playInfo, _uiState.value.currentLine)
+                        if (line == null) {
+                            val message = roomInit?.let(::noStreamMessage) ?: "获取直播流地址失败"
+                            if (recovering) {
+                                // 房间在播却拿不到流（推流还没接上）：交给失败分支按退避接着重试
+                                throw IllegalStateException(message)
+                            }
+                            failPlayback(message)
+                            return@runCatching
+                        }
                         _uiState.update {
                             // 响应未下发画质时保留既有列表；否则以过滤结果为准，避免残留已判定不可解的 HDR 档
                             val qualities =
@@ -525,18 +650,74 @@ class LivePlayerViewModel
                                 currentQuality = resolveCurrentKey(qualities, playInfo.currentKey, key),
                                 availableLines = playInfo.lines,
                                 currentLine = line.order,
+                                reconnectAttempt = 0,
                             )
                         }
-                        videoPlayer?.playUrl(line.url)
-                        videoPlayer?.prepare()
-                        videoPlayer?.start()
+                        startPlayback(line.url)
+                        resetRecoveryWhenStable()
                     }.onFailureExceptCancellation { error ->
                         if (generation != reloadGeneration) return@onFailureExceptCancellation
-                        logger.error(error) { "Failed to reload live stream" }
-                        failPlayback(error.toPlaybackLoadErrorMessage())
+                        if (recovering) {
+                            logger.warn(error) { "Live recovery reload failed" }
+                            scheduleRecovery("reload failed")
+                        } else {
+                            logger.error(error) { "Failed to reload live stream" }
+                            failPlayback(error.toPlaybackLoadErrorMessage())
+                        }
                     }
                 }
         }
+
+        /**
+         * 断流后的自动恢复：等一个退避间隔后重新进房，次数用完才报错。
+         *
+         * @param reason 断流的原因，只进日志
+         */
+        private fun scheduleRecovery(reason: String) {
+            stableJob?.cancel()
+            if (recoveryAttempts >= RECOVERY_DELAYS_MS.size) {
+                logger.warn { "Live recovery gave up after $recoveryAttempts attempts ($reason)" }
+                recoveryAttempts = 0
+                failPlayback("连接中断，请检查网络或切换线路")
+                return
+            }
+            val attempt = recoveryAttempts++
+            logger.info {
+                "Live stream interrupted ($reason), reconnecting in ${RECOVERY_DELAYS_MS[attempt]}ms " +
+                    "(${attempt + 1}/${RECOVERY_DELAYS_MS.size})"
+            }
+            _uiState.update {
+                it.copy(playerState = LivePlayerState.Loading, isBuffering = true, reconnectAttempt = attempt + 1)
+            }
+            recoveryJob?.cancel()
+            recoveryJob =
+                viewModelScope.launch {
+                    delay(RECOVERY_DELAYS_MS[attempt])
+                    reloadAndPlay(_uiState.value.currentQuality, recovering = true)
+                }
+        }
+
+        /** 流重新起播了：稳定播放 [RECOVERY_STABLE_MS] 之后才把重连次数清零。 */
+        private fun resetRecoveryWhenStable() {
+            stableJob?.cancel()
+            if (recoveryAttempts == 0) return
+            stableJob =
+                viewModelScope.launch {
+                    delay(RECOVERY_STABLE_MS)
+                    recoveryAttempts = 0
+                }
+        }
+
+        /** 用户自己动手（刷新、换画质、换线路）或离开直播间：重连从头算。 */
+        private fun resetRecovery() {
+            recoveryJob?.cancel()
+            stableJob?.cancel()
+            recoveryAttempts = 0
+            _uiState.update { it.copy(reconnectAttempt = 0) }
+        }
+
+        /** 查房间状态用的房间号：优先用真实房间号，还没拿到时用进房时的那个。 */
+        private fun roomForInit(): Int = _uiState.value.realRoomId.takeIf { it != 0 } ?: _uiState.value.roomId.toInt()
 
         /** 隐藏本机无法解码的 HDR 档（SDR 始终保留），避免选中后播放失败。 */
         private fun filterDecodableQualities(qualities: List<LiveQuality>): List<LiveQuality> =
@@ -599,6 +780,8 @@ class LivePlayerViewModel
          * 弹幕播放器由 [DanmakuViewModel] 管理释放，此处不释放。
          */
         fun detachPlayer() {
+            resetRecovery()
+            roomInfoJob?.cancel()
             loadJob?.cancel()
             reloadJob?.cancel()
             wsJob?.cancel()
@@ -612,6 +795,36 @@ class LivePlayerViewModel
             super.onCleared()
             detachPlayer()
         }
+    }
+
+/**
+ * 播放器报的错里，重新进房可能自愈的那些。
+ *
+ * 网络类（含地址过期、节点返回坏数据，见 [isNetworkError]），以及暂停太久落后于直播窗口——
+ * 后者不在网络类错误码里，但重新进房就能回到窗口内。解码、音频管线的错误换地址没用，不在此列。
+ *
+ * @param errorCode media3 错误码；不是 [PlaybackException] 时传 null
+ * @param isNetworkError 这个错误是不是网络类
+ */
+internal fun isRecoverableLiveError(
+    errorCode: Int?,
+    isNetworkError: Boolean,
+): Boolean = errorCode == PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW || isNetworkError
+
+/**
+ * 拿不到流地址时按房间状态给出原因。
+ *
+ * 一律报「获取直播流地址失败」的话，主播没开播和出了故障分不开。
+ *
+ * @param roomInit 进房接口返回的房间状态
+ */
+internal fun noStreamMessage(roomInit: RoomInitData): String =
+    when {
+        roomInit.isLocked -> "直播间已被封禁"
+        roomInit.isHidden -> "直播间已被隐藏"
+        roomInit.encrypted && !roomInit.pwdVerified -> "直播间需要房主密码，暂不支持观看"
+        roomInit.liveStatus == 0 -> "主播暂时离开了，稍后再来看看"
+        else -> "获取直播流地址失败"
     }
 
 /**

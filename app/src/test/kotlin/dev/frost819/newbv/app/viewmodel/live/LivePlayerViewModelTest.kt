@@ -1,6 +1,9 @@
 package dev.frost819.newbv.app.viewmodel.live
 
 import androidx.compose.runtime.MutableState
+import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.PreferenceDataStoreFactory
+import androidx.datastore.preferences.core.Preferences
 import androidx.lifecycle.viewModelScope
 import com.google.common.truth.Truth.assertThat
 import com.kuaishou.akdanmaku.data.DanmakuItemData
@@ -15,6 +18,7 @@ import dev.frost819.newbv.biliapi.repositories.LivePlayInfo
 import dev.frost819.newbv.biliapi.repositories.LivePlayLine
 import dev.frost819.newbv.biliapi.repositories.LiveQuality
 import dev.frost819.newbv.biliapi.repositories.LiveRepository
+import dev.frost819.newbv.data.datastore.Prefs
 import dev.frost819.newbv.player.AbstractVideoPlayer
 import dev.frost819.newbv.player.VideoPlayerListener
 import dev.frost819.newbv.player.impl.exo.ExoPlayerFactory
@@ -24,10 +28,13 @@ import io.mockk.every
 import io.mockk.mockk
 import io.mockk.verify
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.resetMain
@@ -36,16 +43,21 @@ import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import kotlinx.coroutines.withContext
 import org.junit.jupiter.api.AfterEach
+import org.junit.jupiter.api.BeforeAll
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.TestInstance
+import java.io.File
 
 /**
  * [LivePlayerViewModel] 的单元测试。
  *
  * 验证手动切线路逻辑：重新拉取流信息、越界 clamp、切画质重置线路、失败进错误态。
  * 通过反射设置 `_uiState` 与 `videoPlayer`，避免触发 `loadLive` 的 WebSocket 连接。
+ * 换画质会记住所选的档位（写偏好），Prefs 初始化一次，每个用例前 clear。
  */
 @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+@TestInstance(TestInstance.Lifecycle.PER_CLASS)
 class LivePlayerViewModelTest {
     private val testDispatcher = StandardTestDispatcher()
 
@@ -56,9 +68,25 @@ class LivePlayerViewModelTest {
     private lateinit var viewModel: LivePlayerViewModel
     private lateinit var mockPlayer: AbstractVideoPlayer
 
+    companion object {
+        private lateinit var testDataStore: DataStore<Preferences>
+
+        @JvmStatic
+        @BeforeAll
+        fun initPrefs() {
+            Prefs.resetForTesting()
+            val scope = CoroutineScope(Dispatchers.Unconfined + SupervisorJob())
+            val file = File.createTempFile("test_live_player", ".preferences_pb")
+            file.deleteOnExit()
+            testDataStore = PreferenceDataStoreFactory.create(scope = scope, produceFile = { file })
+            Prefs.init(testDataStore)
+        }
+    }
+
     @BeforeEach
     fun setUp() {
         Dispatchers.setMain(testDispatcher)
+        runBlocking { Prefs.clear() }
         liveRepository = mockk(relaxed = true)
         exoPlayerFactory = mockk(relaxed = true)
         videoCapabilityProvider = mockk(relaxed = true)

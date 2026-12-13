@@ -18,9 +18,11 @@ import java.util.Locale
  * 弹幕设置面板。
  *
  * 双列布局：左侧为选项值面板（CheckBoxMenuList / StepLessMenuItem），右侧为子项列表。
- * 子项包括：开关、大小、透明度、速度、区域、蒙版。
+ * 子项默认包括：开关、大小、透明度、速度、区域、蒙版；蒙版只对点播有意义，
+ * 直播通过 [categories] 把它去掉。
  *
  * @param modifier 修饰符
+ * @param categories 显示哪些子项，默认全部
  * @param currentEnabledTypes 当前启用的弹幕类型
  * @param currentScale 当前字体缩放
  * @param currentOpacity 当前透明度
@@ -39,6 +41,7 @@ import java.util.Locale
 @Suppress("CyclomaticComplexMethod")
 fun DanmakuMenuList(
     modifier: Modifier = Modifier,
+    categories: List<VideoPlayerDanmakuMenuItem> = VideoPlayerDanmakuMenuItem.entries,
     currentEnabledTypes: List<DanmakuType>,
     currentScale: Float,
     currentOpacity: Float,
@@ -55,7 +58,7 @@ fun DanmakuMenuList(
 ) {
     PlayerThreeLevelMenu(
         modifier = modifier,
-        categories = VideoPlayerDanmakuMenuItem.entries,
+        categories = categories,
         categoryLabel = { it.displayName },
         onFocusStateChange = onFocusStateChange,
     ) { selectedItem, itemModifier, backToMenu ->

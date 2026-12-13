@@ -59,6 +59,8 @@ data class LivePlayerUiState(
     val upFace: String = "",
     val playerState: LivePlayerState = LivePlayerState.Idle,
     val isBuffering: Boolean = false,
+    /** 正在自动重连时的第几次尝试（从 1 开始）；0 表示没有在重连。 */
+    val reconnectAttempt: Int = 0,
     val availableQualities: List<LiveQuality> = emptyList(),
     /** 当前画质档位标识（[LiveQuality.key]，qn * 100 + hdrType * 10 + eotf）。 */
     val currentQuality: Int = 0,
