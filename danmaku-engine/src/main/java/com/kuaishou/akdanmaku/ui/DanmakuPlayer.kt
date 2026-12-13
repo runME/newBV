@@ -95,6 +95,13 @@ class DanmakuPlayer(
     @Volatile
     private var started = false
 
+    /** 是否暂停。[start] / [pause] 在主线程写，帧回调在 [actionThread] 读。 */
+    @Volatile
+    private var paused = false
+
+    /** 帧循环的登记簿，只在 [actionThread] 上读写（暂停时停帧，见 [FrameLoop]）。 */
+    private val frameLoop = FrameLoop()
+
     private val dataSystem: DataSystem?
         get() = engine.getSystem(DataSystem::class.java)
 
@@ -124,10 +131,21 @@ class DanmakuPlayer(
      * 运行在[actionHandler] [actionThread] 线程中
      */
     private fun postFrameCallback() {
-        Choreographer.getInstance().postFrameCallback(frameCallback)
+        frameLoop.post { Choreographer.getInstance().postFrameCallback(frameCallback) }
+    }
+
+    /**
+     * 请求跑一帧。
+     *
+     * 循环在跑时下一帧本来就会画，这一帧只是多画一遍。暂停时循环是停的：设置或尺寸变了，
+     * 不主动跑一帧的话，画面要等到恢复播放才更新。
+     */
+    private fun requestFrame() {
+        if (!isManualStep) actionHandler.sendEmptyMessage(MSG_FRAME_UPDATE)
     }
 
     private fun updateFrame(deltaTimeSeconds: Float? = null) {
+        frameLoop.onFrame()
         if (!started || isReleased) {
             return
         }
@@ -136,8 +154,11 @@ class DanmakuPlayer(
             // Time goes one step for manual debug.
             engine.step(deltaTimeSeconds)
         } else {
-            // Prepare next frameCallback.
-            postFrameCallback()
+            // Prepare next frameCallback. 暂停时画面不动，停在这里，start() 再接上；
+            // 这一帧照常跑完，停在屏幕上的要是最新的一幅
+            if (!paused) {
+                postFrameCallback()
+            }
             // update entities before system update
             engine.preAct()
             // Wait for acquiring a permit.
@@ -213,20 +234,24 @@ class DanmakuPlayer(
             updateConfig(it)
         }
         engine.start()
-        if (!started) {
-            started = true
-            if (!isManualStep) {
-                actionHandler.post { postFrameCallback() }
-            }
+        paused = false
+        if (!isManualStep) {
+            // 首次启动，或者从暂停恢复：循环要是已经停了就重新排一帧；还排着的话不会重复排
+            actionHandler.post { if (!paused) postFrameCallback() }
         }
+        started = true
     }
 
+    /**
+     * 暂停弹幕，并停掉帧循环（见 [FrameLoop]）。
+     */
     fun pause() {
         engine.pause()
+        paused = true
     }
 
     fun stop() {
-        engine.pause()
+        pause()
         seekTo(0)
     }
 
@@ -319,6 +344,7 @@ class DanmakuPlayer(
         if (currentDisplayerWidth > 0) {
             updateViewportState(currentDisplayerWidth, currentDisplayerHeight, currentDisplayerSizeFactor, true)
         }
+        requestFrame()
     }
 
     fun getConfig(): DanmakuConfig? = engine.getConfig()
@@ -421,6 +447,8 @@ class DanmakuPlayer(
                     newConfig.updateMeasure()
                     newConfig.updateCache()
                     newConfig.updateRetainer()
+                    // 暂停时帧循环是停的，尺寸变了要按新尺寸重排、重绘一遍
+                    if (paused) updateFrame()
                 }
             }
         }
