@@ -197,7 +197,13 @@ fun LogViewerScreen(
                 ) {
                     Text(
                         modifier = Modifier.padding(16.dp),
-                        text = "浏览器打开 ${uiState.serverAddress}\n或扫码进入日志管理",
+                        // 访问码随服务启动才生成：没就绪时别展示半句「输入访问码 」
+                        text =
+                            if (uiState.isServerReady) {
+                                "浏览器打开 ${uiState.serverAddress}，输入访问码 ${uiState.accessToken}\n或扫码直接进入日志管理"
+                            } else {
+                                "正在启动日志服务..."
+                            },
                         fontSize = 20.sp,
                         textAlign = TextAlign.Center,
                     )

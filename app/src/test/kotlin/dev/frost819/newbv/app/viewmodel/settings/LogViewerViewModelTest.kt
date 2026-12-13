@@ -26,6 +26,10 @@ import java.nio.file.Files
  * init 块中的协程运行在 Dispatchers.IO 上，测试中使用 Thread.sleep 等待完成。
  */
 class LogViewerViewModelTest {
+    private companion object {
+        const val ACCESS_TOKEN = "0123456789abcdef"
+    }
+
     private val testDispatcher = StandardTestDispatcher()
     private lateinit var httpServer: HttpServer
     private lateinit var crashHandler: CrashHandler
@@ -39,6 +43,11 @@ class LogViewerViewModelTest {
 
         httpServer = mockk(relaxed = true)
         every { httpServer.getPort() } returns 8080
+        // 服务端要求每个请求带访问码：链接由 HttpServer.getAuthorizedUrl 生成，这里按真实实现拼
+        every { httpServer.getAccessToken() } returns ACCESS_TOKEN
+        every { httpServer.getAuthorizedUrl(any(), any()) } answers {
+            "http://${arg<String>(0)}${arg<String>(1)}?token=$ACCESS_TOKEN"
+        }
         crashHandler = mockk(relaxed = true)
         every { crashHandler.listManualLogs() } returns emptyList()
         every { crashHandler.listCrashLogs() } returns emptyList()
@@ -118,6 +127,8 @@ class LogViewerViewModelTest {
 
         assertThat(url).contains("http://")
         assertThat(url).contains("/api/logs/logs_manual_test.log")
+        // 没带访问码的下载请求会被服务端拒绝
+        assertThat(url).endsWith("?token=$ACCESS_TOKEN")
     }
 
     @Test
@@ -125,7 +136,14 @@ class LogViewerViewModelTest {
         val url = viewModel.getServerUrl()
 
         assertThat(url).startsWith("http://")
-        assertThat(url).endsWith("/")
+        // 首页链接带访问码：扫出来的页面靠它种下会话 Cookie
+        assertThat(url).contains("/?token=$ACCESS_TOKEN")
+    }
+
+    @Test
+    fun `access token is exposed in ui state once the server is ready`() {
+        assertThat(viewModel.uiState.value.isServerReady).isTrue()
+        assertThat(viewModel.uiState.value.accessToken).isEqualTo(ACCESS_TOKEN)
     }
 
     // ── refreshLogs ───────────────────────────────────────────────────

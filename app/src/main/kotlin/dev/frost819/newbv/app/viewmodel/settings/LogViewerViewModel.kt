@@ -11,6 +11,7 @@ import dev.frost819.newbv.app.network.HttpServer
 import dev.frost819.newbv.core.log.CrashHandler
 import dev.frost819.newbv.core.log.Loggers
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -43,6 +44,9 @@ class LogViewerViewModel
         private val _uiState = MutableStateFlow(LogViewerUiState())
         val uiState: StateFlow<LogViewerUiState> = _uiState.asStateFlow()
 
+        /** 服务器启动任务：离开页面时先取消它再停服务，免得启动在停止之后才落地，留下没有界面的常驻服务。 */
+        private var serverJob: Job? = null
+
         init {
             startServer()
             refreshLogs()
@@ -51,20 +55,22 @@ class LogViewerViewModel
         /**
          * 启动 HTTP 服务器并解析本地 IP。
          *
-         * 在 IO 线程启动服务器，获取端口后更新 UI 状态。
+         * 在 IO 线程启动服务器，获取端口后更新 UI 状态（含本次启动的访问码）。
          * 同时扫描 wlan0 接口获取 IPv4 地址，用于生成二维码 URL。
          */
         private fun startServer() {
-            viewModelScope.launch(Dispatchers.IO) {
-                httpServer.start()
-                val port = httpServer.getPort() ?: 0
-                val host = getLocalIpAddress()
-                _uiState.value =
-                    _uiState.value.copy(
-                        serverAddress = "$host:$port",
-                        isServerReady = port > 0,
-                    )
-            }
+            serverJob =
+                viewModelScope.launch(Dispatchers.IO) {
+                    httpServer.start()
+                    val port = httpServer.getPort() ?: 0
+                    val host = getLocalIpAddress()
+                    _uiState.value =
+                        _uiState.value.copy(
+                            serverAddress = "$host:$port",
+                            accessToken = httpServer.getAccessToken().orEmpty(),
+                            isServerReady = port > 0,
+                        )
+                }
         }
 
         /**
@@ -96,27 +102,30 @@ class LogViewerViewModel
         }
 
         /**
-         * 获取当前选中日志文件的下载 URL。
+         * 获取当前选中日志文件的下载 URL（带访问码）。
          *
          * @param file 日志文件。
-         * @return 形如 `http://192.168.1.100:12345/api/logs/filename.log` 的 URL。
+         * @return 形如 `http://192.168.1.100:12345/api/logs/filename.log?token=<访问码>` 的 URL。
          */
         fun getFileUrl(file: File): String {
             val addr = _uiState.value.serverAddress
-            return "http://$addr/api/logs/${file.name}"
+            val path = "/api/logs/${file.name}"
+            return httpServer.getAuthorizedUrl(addr, path) ?: "http://$addr$path"
         }
 
         /**
-         * 获取服务器首页 URL（用于生成二维码）。
+         * 获取服务器首页 URL（带访问码，用于生成二维码）。
          *
-         * @return 形如 `http://192.168.1.100:12345/` 的 URL。
+         * @return 形如 `http://192.168.1.100:12345/?token=<访问码>` 的 URL。
          */
         fun getServerUrl(): String {
             val addr = _uiState.value.serverAddress
-            return "http://$addr/"
+            return httpServer.getAuthorizedUrl(addr) ?: "http://$addr/"
         }
 
         override fun onCleared() {
+            // 先取消启动协程再停服务：HttpServer 的 start 与 stop 互斥，停完之后它不可能再被拉起来
+            serverJob?.cancel()
             httpServer.stop()
             super.onCleared()
         }
@@ -182,10 +191,12 @@ class LogViewerViewModel
  *
  * @property logFiles 日志文件列表（按时间降序）。
  * @property serverAddress HTTP 服务器地址（`host:port`）。
+ * @property accessToken 本次启动的访问码：局域网里的每个请求都要带它，见 [HttpServer]。
  * @property isServerReady 服务器是否已启动并获取到端口。
  */
 data class LogViewerUiState(
     val logFiles: List<File> = emptyList(),
     val serverAddress: String = "",
+    val accessToken: String = "",
     val isServerReady: Boolean = false,
 )

@@ -1,9 +1,9 @@
 // 网页服务相关逻辑：请求日志列表、渲染卡片、触发下载/生成
 //
-// 约定后端接口：
+// 约定后端接口（访问码由首次进入时的 Cookie 带着，这里的请求都不用再管）：
 // - GET /api/logs/list -> JSON Array [{ name, size, lastModified, type }]
 // - GET /api/logs/{filename} -> 下载（保持原文件名）
-// - GET /api/logs/create-manual-and-download -> 生成并下载
+// - POST /api/logs/create-manual-and-download -> 生成并下载
 
 (function () {
   "use strict";
@@ -134,8 +134,16 @@
     renderList(crashEl, split.crash);
   }
 
+  // 生成并下载手动日志。这是有副作用的操作，服务端只接受 POST：
+  // 浏览器的预加载、爬虫的探测请求发不出 POST，不会在用户不知情时生成一堆日志
   async function createManualAndDownload() {
-    window.open("/api/logs/create-manual-and-download", "_blank");
+    var form = document.createElement("form");
+    form.method = "post";
+    form.action = "/api/logs/create-manual-and-download";
+    form.target = "_blank";
+    document.body.appendChild(form);
+    form.submit();
+    document.body.removeChild(form);
     setTimeout(function () {
       refresh().catch(function () { });
     }, 1500);
