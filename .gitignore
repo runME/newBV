@@ -56,5 +56,7 @@ logs/
 /bv/
 .playwright-mcp/
 
-# docs 目录：本地文档（PRD、开发计划等）与第三方 API 参考，不纳入版本控制
-/docs/
+# docs 目录：本地文档（PRD、开发计划等）与第三方 API 参考，不纳入版本控制；
+# 只有 docs/agents/（AGENTS.md 的分册）随仓库分发，见 AGENTS.md「分册导航」
+/docs/*
+!/docs/agents/
