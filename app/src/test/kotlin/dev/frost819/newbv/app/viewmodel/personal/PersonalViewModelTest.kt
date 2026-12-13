@@ -4,6 +4,8 @@ import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.datastore.preferences.core.Preferences
 import com.google.common.truth.Truth.assertThat
+import dev.frost819.newbv.app.data.AccountRepositoryImpl
+import dev.frost819.newbv.app.data.AccountUiState
 import dev.frost819.newbv.app.util.FakeAndroidMainDispatcher
 import dev.frost819.newbv.biliapi.entity.FavoriteFolderData
 import dev.frost819.newbv.biliapi.entity.FavoriteFolderMetadata
@@ -27,11 +29,13 @@ import dev.frost819.newbv.biliapi.repositories.ToViewRepository
 import dev.frost819.newbv.data.datastore.Prefs
 import io.mockk.coEvery
 import io.mockk.coVerify
+import io.mockk.every
 import io.mockk.mockk
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.resetMain
@@ -60,6 +64,8 @@ class PersonalViewModelTest {
     private lateinit var historyRepo: HistoryRepository
     private lateinit var favoriteRepo: FavoriteRepository
     private lateinit var seasonRepo: SeasonRepository
+    private lateinit var accountRepo: AccountRepositoryImpl
+    private lateinit var accountState: MutableStateFlow<AccountUiState>
     private lateinit var viewModel: PersonalViewModel
 
     companion object {
@@ -95,6 +101,9 @@ class PersonalViewModelTest {
         historyRepo = mockk()
         favoriteRepo = mockk()
         seasonRepo = mockk()
+        accountState = MutableStateFlow(AccountUiState(isLogin = true, uid = 7L))
+        accountRepo = mockk()
+        every { accountRepo.uiState } returns accountState
     }
 
     @AfterEach
@@ -109,6 +118,7 @@ class PersonalViewModelTest {
                 historyRepository = historyRepo,
                 favoriteRepository = favoriteRepo,
                 seasonRepository = seasonRepo,
+                accountRepository = accountRepo,
             )
         return viewModel
     }
@@ -1000,4 +1010,154 @@ class PersonalViewModelTest {
 
             coVerify(exactly = 2) { toViewRepo.getToView(any(), any()) }
         }
+
+    // region 刷新作废进行中的加载；退出登录与换号
+
+    @Test
+    fun `refreshHistory supersedes a load more that is still in flight`() =
+        runTest(testDispatcher) {
+            // Given: 第一页已到（游标 100），翻页请求挂在这个游标上
+            coEvery { historyRepo.getHistories(0, any()) } returns
+                fakeHistoryData(listOf(fakeHistoryItem(1)), cursor = 100)
+            val stalePage = CompletableDeferred<Unit>()
+            coEvery { historyRepo.getHistories(100, any()) } coAnswers {
+                stalePage.await()
+                fakeHistoryData(listOf(fakeHistoryItem(50)), cursor = 200)
+            }
+            val vm = createViewModel()
+            advanceUntilIdle()
+            vm.loadHistory()
+            runCurrent()
+
+            // When: 翻页还在路上时按了刷新
+            coEvery { historyRepo.getHistories(0, any()) } returns
+                fakeHistoryData(listOf(fakeHistoryItem(9)), cursor = 300)
+            vm.refreshHistory()
+            runCurrent()
+            stalePage.complete(Unit)
+            advanceUntilIdle()
+
+            // Then: 列表只有刷新后的第一页，游标也以它为准——下一页从 300 接着翻，不会跳页
+            assertThat(
+                vm.uiState.value.historyItems
+                    .map { it.oid },
+            ).containsExactly(9L)
+            coVerify(exactly = 0) { historyRepo.getHistories(200, any()) }
+
+            coEvery { historyRepo.getHistories(300, any()) } returns
+                fakeHistoryData(listOf(fakeHistoryItem(10)), cursor = 0)
+            vm.loadHistory()
+            advanceUntilIdle()
+            assertThat(
+                vm.uiState.value.historyItems
+                    .map { it.oid },
+            ).containsExactly(9L, 10L).inOrder()
+        }
+
+    @Test
+    fun `changing the following filter supersedes a load still in flight for the previous filter`() =
+        runTest(testDispatcher) {
+            val staleLoad = CompletableDeferred<Unit>()
+            var calls = 0
+            coEvery { seasonRepo.getFollowingSeasons(any(), any(), any(), any(), any()) } coAnswers {
+                // 上一个筛选（全部）的请求挂着；新筛选（在看）的请求立即返回
+                if (++calls == 1) {
+                    staleLoad.await()
+                    fakeFollowingSeasonData(listOf(fakeFollowingSeason(1)), total = 1)
+                } else {
+                    fakeFollowingSeasonData(listOf(fakeFollowingSeason(10)), total = 1)
+                }
+            }
+            val vm = createViewModel()
+            runCurrent()
+
+            // When: 上一个筛选的请求还在路上就换了筛选
+            vm.setFollowingFilter(FollowingSeasonType.Cinema, FollowingSeasonStatus.Watching)
+            advanceUntilIdle()
+
+            assertThat(
+                vm.uiState.value.followingSeasons
+                    .map { it.seasonId },
+            ).containsExactly(10)
+
+            staleLoad.complete(Unit)
+            advanceUntilIdle()
+
+            // Then: 上一个筛选的结果没有落进新筛选的列表
+            assertThat(
+                vm.uiState.value.followingSeasons
+                    .map { it.seasonId },
+            ).containsExactly(10)
+            assertThat(vm.uiState.value.followingLoading).isFalse()
+        }
+
+    @Test
+    fun `logging out clears the account's lists and drops loads still in flight`() =
+        runTest(testDispatcher) {
+            coEvery { historyRepo.getHistories(0, any()) } returns
+                fakeHistoryData(listOf(fakeHistoryItem(1)), cursor = 0)
+            coEvery { toViewRepo.getToView(any(), any()) } returns fakeToViewData(listOf(fakeToViewItem(1)))
+            val vm = createViewModel()
+            advanceUntilIdle()
+            assertThat(vm.uiState.value.historyItems).isNotEmpty()
+            assertThat(vm.toViewItems).isNotEmpty()
+
+            val stalePage = CompletableDeferred<Unit>()
+            coEvery { historyRepo.getHistories(0, any()) } coAnswers {
+                stalePage.await()
+                fakeHistoryData(listOf(fakeHistoryItem(50)), cursor = 0)
+            }
+            vm.refreshHistory()
+            runCurrent()
+
+            // When: 退出了登录
+            accountState.value = AccountUiState()
+            runCurrent()
+
+            // Then: 上一个账号的数据立刻清掉
+            assertThat(vm.uiState.value.isLogin).isFalse()
+            assertThat(vm.uiState.value.historyItems).isEmpty()
+            assertThat(vm.toViewItems).isEmpty()
+
+            // 还挂着的请求回来之后，也不会把它们带回来
+            stalePage.complete(Unit)
+            advanceUntilIdle()
+            assertThat(vm.uiState.value.historyItems).isEmpty()
+            assertThat(vm.uiState.value.historyLoading).isFalse()
+        }
+
+    @Test
+    fun `switching accounts reloads every list for the new account`() =
+        runTest(testDispatcher) {
+            coEvery { historyRepo.getHistories(any(), any()) } returns
+                fakeHistoryData(listOf(fakeHistoryItem(1)), cursor = 0)
+            coEvery { toViewRepo.getToView(any(), any()) } returns fakeToViewData(listOf(fakeToViewItem(1)))
+            val vm = createViewModel()
+            advanceUntilIdle()
+            coVerify(exactly = 1) { historyRepo.getHistories(any(), any()) }
+            coVerify(exactly = 1) { toViewRepo.getToView(any(), any()) }
+
+            // When: 换了账号
+            accountState.value = AccountUiState(isLogin = true, uid = 8L)
+            advanceUntilIdle()
+
+            // Then: 四个列表都按新账号重新加载
+            coVerify(exactly = 2) { historyRepo.getHistories(any(), any()) }
+            coVerify(exactly = 2) { toViewRepo.getToView(any(), any()) }
+            coVerify(exactly = 2) { seasonRepo.getFollowingSeasons(any(), any(), any(), any(), any()) }
+        }
+
+    @Test
+    fun `the account present when the page opens is not treated as a switch`() =
+        runTest(testDispatcher) {
+            // 首个值只是起点：把它当成换号的话，进页面时四个列表会被清空重载一遍
+            coEvery { historyRepo.getHistories(any(), any()) } returns
+                fakeHistoryData(listOf(fakeHistoryItem(1)), cursor = 0)
+            val vm = createViewModel()
+            advanceUntilIdle()
+
+            coVerify(exactly = 1) { historyRepo.getHistories(any(), any()) }
+        }
+
+    // endregion
 }

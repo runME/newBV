@@ -3,6 +3,7 @@ package dev.frost819.newbv.app.viewmodel.user
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import dagger.hilt.android.lifecycle.HiltViewModel
+import dev.frost819.newbv.app.viewmodel.common.LatestRequest
 import dev.frost819.newbv.biliapi.entity.user.SpaceVideo
 import dev.frost819.newbv.biliapi.entity.user.SpaceVideoOrder
 import dev.frost819.newbv.biliapi.entity.user.SpaceVideoPage
@@ -75,6 +76,9 @@ class UserSpaceViewModel
         val uiEffect: SharedFlow<UserSpaceUiEffect> = _uiEffect.asSharedFlow()
 
         private var videoPage = SpaceVideoPage()
+
+        /** 投稿列表加载的「最新一轮」：刷新时作废进行中的翻页（见 [LatestRequest]）。 */
+        private val videosRequest = LatestRequest()
 
         private fun prefApiType(): BiliApiType =
             when (Prefs.apiType) {
@@ -181,6 +185,7 @@ class UserSpaceViewModel
         }
 
         fun refresh(mid: Long) {
+            // 进行中的翻页属于旧的一轮：不取消的话，它会带着旧页码回来，落在刚清空的列表上
             videoPage = SpaceVideoPage()
             _uiState.update {
                 it.copy(
@@ -189,37 +194,50 @@ class UserSpaceViewModel
                     error = false,
                 )
             }
-            loadVideos(mid)
+            loadVideos(mid, force = true)
         }
 
         fun loadVideos(mid: Long) {
-            if (_uiState.value.loading || !_uiState.value.hasMore) return
+            loadVideos(mid, force = false)
+        }
 
+        private fun loadVideos(
+            mid: Long,
+            force: Boolean,
+        ) {
+            if (!force && (_uiState.value.loading || !_uiState.value.hasMore)) return
+            // loading 在发起点同步置上：页面据此立刻显示加载态，紧接着的重复调用也会被上面拦下
             _uiState.update { it.copy(loading = true, error = false) }
-
-            viewModelScope.launch {
-                runCatching {
-                    withTimeout(LOAD_TIMEOUT_MS) {
-                        userRepository.getSpaceVideos(
-                            mid = mid,
-                            order = SpaceVideoOrder.PubDate,
-                            page = videoPage,
-                            preferApiType = prefApiType(),
-                        )
+            videosRequest.restart(viewModelScope) { generation ->
+                val result =
+                    runCatching {
+                        withTimeout(LOAD_TIMEOUT_MS) {
+                            userRepository.getSpaceVideos(
+                                mid = mid,
+                                order = SpaceVideoOrder.PubDate,
+                                page = videoPage,
+                                preferApiType = prefApiType(),
+                            )
+                        }
+                    }.onFailureExceptCancellation { error ->
+                        logger.error(error) { "Failed to load space videos" }
+                        if (videosRequest.isCurrent(generation)) {
+                            _uiState.update { it.copy(loading = false, error = true) }
+                        }
                     }
-                }.onSuccess { data ->
+
+                // 刷新会开始新一轮：旧一轮的页码与结果都不能再落地
+                if (!videosRequest.isCurrent(generation)) return@restart
+                result.getOrNull()?.let { data ->
+                    videoPage = data.page
                     _uiState.update {
                         it.copy(
                             videos = it.videos + data.videos,
-                            loading = false,
                             hasMore = data.page.hasNext,
                         )
                     }
-                    videoPage = data.page
-                }.onFailureExceptCancellation { error ->
-                    logger.error(error) { "Failed to load space videos" }
-                    _uiState.update { it.copy(loading = false, error = true) }
                 }
+                _uiState.update { it.copy(loading = false) }
             }
         }
     }

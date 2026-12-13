@@ -14,11 +14,13 @@ import io.mockk.every
 import io.mockk.mockk
 import io.mockk.mockkObject
 import io.mockk.unmockkObject
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import org.junit.jupiter.api.AfterEach
@@ -230,6 +232,40 @@ class UserSpaceViewModelTest {
     // ------------------------------------------------------------------
     // refresh
     // ------------------------------------------------------------------
+
+    @Test
+    fun `refresh supersedes a load more that is still in flight`() =
+        runTest(testDispatcher) {
+            coEvery { userRepository.getSpaceVideos(any(), any(), any(), any()) } returns
+                fakeVideoData(videos = listOf(fakeVideo(1)), hasNext = true)
+            viewModel = createViewModel()
+            viewModel.init(1L, "测试UP")
+            advanceUntilIdle()
+
+            // Given: 翻页请求挂着
+            val stale = CompletableDeferred<Unit>()
+            coEvery { userRepository.getSpaceVideos(any(), any(), any(), any()) } coAnswers {
+                stale.await()
+                fakeVideoData(videos = listOf(fakeVideo(50)), hasNext = true)
+            }
+            viewModel.loadVideos(1L)
+            runCurrent()
+
+            // When: 翻页还在路上时按了刷新
+            coEvery { userRepository.getSpaceVideos(any(), any(), any(), any()) } returns
+                fakeVideoData(videos = listOf(fakeVideo(9)), hasNext = true)
+            viewModel.refresh(1L)
+            runCurrent()
+            stale.complete(Unit)
+            advanceUntilIdle()
+
+            // Then: 列表里只有刷新后的内容
+            assertThat(
+                viewModel.uiState.value.videos
+                    .map { it.aid },
+            ).containsExactly(9L)
+            assertThat(viewModel.uiState.value.loading).isFalse()
+        }
 
     @Test
     fun `refresh clears videos and reloads`() =

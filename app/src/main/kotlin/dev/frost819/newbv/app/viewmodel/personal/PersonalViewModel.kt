@@ -4,7 +4,9 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import dagger.hilt.android.lifecycle.HiltViewModel
+import dev.frost819.newbv.app.data.AccountRepositoryImpl
 import dev.frost819.newbv.app.util.stableKey
+import dev.frost819.newbv.app.viewmodel.common.LatestRequest
 import dev.frost819.newbv.biliapi.entity.FavoriteFolderData
 import dev.frost819.newbv.biliapi.entity.FavoriteFolderMetadata
 import dev.frost819.newbv.biliapi.entity.FavoriteItem
@@ -26,6 +28,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
@@ -100,6 +104,7 @@ data class PersonalUiState(
  * @property historyRepository 历史仓库。
  * @property favoriteRepository 收藏仓库。
  * @property seasonRepository 追番仓库。
+ * @property accountRepository 账户仓库（退出登录、换号时清掉上一个账号的数据）。
  */
 @HiltViewModel
 class PersonalViewModel
@@ -109,6 +114,7 @@ class PersonalViewModel
         private val historyRepository: HistoryRepository,
         private val favoriteRepository: FavoriteRepository,
         private val seasonRepository: SeasonRepository,
+        private val accountRepository: AccountRepositoryImpl,
     ) : ViewModel() {
         private val logger = Loggers.get("PersonalViewModel")
 
@@ -131,13 +137,43 @@ class PersonalViewModel
         private var followingPageNumber: Int = 1
         private var followingTotal: Int = 0
 
+        /** 当前账号：与账号仓库的状态比对，识别退出登录和换号。 */
+        private var currentUid: Long = 0L
+
+        /** 四个数据源各自的「最新一轮」：刷新、换号、退出登录时作废进行中的加载（见 [LatestRequest]）。 */
+        private val toViewRequest = LatestRequest()
+        private val historyRequest = LatestRequest()
+        private val followingRequest = LatestRequest()
+
         init {
             _uiState.update { it.copy(isLogin = Prefs.isLogin) }
             if (Prefs.isLogin) {
+                currentUid = Prefs.uid
                 loadToView()
                 loadHistory()
                 loadFavoriteFolders()
                 loadFollowingSeasons()
+            }
+            viewModelScope.launch {
+                var previous: Pair<Long, Boolean>? = null
+                accountRepository.uiState
+                    .map { it.uid to it.isLogin }
+                    .distinctUntilChanged()
+                    .collect { (uid, isLogin) ->
+                        val before = previous
+                        previous = uid to isLogin
+                        if (before == null) {
+                            // 首个值只是起点：init 已经按它加载过了，不是换号
+                            currentUid = if (isLogin) uid else 0L
+                            return@collect
+                        }
+                        when {
+                            // 退出登录：上一个账号的稍后再看、历史、收藏不能留在共用一台电视的界面上
+                            !isLogin && before.second -> onLoggedOut()
+                            // 登录或换号：清掉原有的列表，按新账号重新加载
+                            isLogin && uid != before.first -> onAccountSwitched(uid)
+                        }
+                    }
             }
         }
 
@@ -149,26 +185,35 @@ class PersonalViewModel
          * 稍后再看接口不支持分页，一次性加载全部。
          */
         fun loadToView() {
-            viewModelScope.launch {
-                if (_uiState.value.toViewLoading) return@launch
+            loadToView(force = false)
+        }
 
+        private fun loadToView(force: Boolean) {
+            if (!force && _uiState.value.toViewLoading) return
+            toViewRequest.restart(viewModelScope) { generation ->
                 _uiState.update { it.copy(toViewLoading = true, toViewError = false) }
 
-                runCatching {
-                    withTimeout(LOAD_TIMEOUT_MS) {
-                        val data =
+                val result =
+                    runCatching {
+                        withTimeout(LOAD_TIMEOUT_MS) {
                             toViewRepository.getToView(
                                 cursor = 0,
                                 preferApiType = prefApiType(),
                             )
-                        toViewItems.clear()
-                        toViewItems.addAll(data.data)
+                        }
+                    }.onFailureExceptCancellation { error ->
+                        logger.error(error) { "Failed to load toview" }
+                        if (toViewRequest.isCurrent(generation)) {
+                            _uiState.update { it.copy(toViewError = true) }
+                        }
                     }
-                }.onFailureExceptCancellation { error ->
-                    logger.error(error) { "Failed to load toview" }
-                    _uiState.update { it.copy(toViewError = true) }
-                }
 
+                // 刷新、换号、退出登录会开始新一轮：上一个账号的稍后再看不能再落回来
+                if (!toViewRequest.isCurrent(generation)) return@restart
+                result.getOrNull()?.let { data ->
+                    toViewItems.clear()
+                    toViewItems.addAll(data.data)
+                }
                 _uiState.update { it.copy(toViewLoading = false) }
             }
         }
@@ -204,7 +249,7 @@ class PersonalViewModel
         fun refreshToView() {
             toViewItems.clear()
             _uiState.update { it.copy(toViewError = false) }
-            loadToView()
+            loadToView(force = true)
         }
 
         // endregion
@@ -218,32 +263,40 @@ class PersonalViewModel
          * 超过 [LOAD_TIMEOUT_MS] 未返回时标记为加载失败。
          */
         fun loadHistory() {
-            viewModelScope.launch {
-                val current = _uiState.value
-                if (current.historyLoading || !current.historyHasMore) return@launch
+            loadHistory(force = false)
+        }
 
+        private fun loadHistory(force: Boolean) {
+            if (!force && (_uiState.value.historyLoading || !_uiState.value.historyHasMore)) return
+            historyRequest.restart(viewModelScope) { generation ->
                 _uiState.update { it.copy(historyLoading = true, historyError = false) }
 
-                runCatching {
-                    withTimeout(LOAD_TIMEOUT_MS) {
-                        val data =
+                val result =
+                    runCatching {
+                        withTimeout(LOAD_TIMEOUT_MS) {
                             historyRepository.getHistories(
                                 cursor = historyCursor,
                                 preferApiType = prefApiType(),
                             )
-                        historyCursor = data.cursor
-                        _uiState.update {
-                            it.copy(
-                                historyItems = it.historyItems + data.data,
-                                historyHasMore = data.cursor != 0L,
-                            )
+                        }
+                    }.onFailureExceptCancellation { error ->
+                        logger.error(error) { "Failed to load history" }
+                        if (historyRequest.isCurrent(generation)) {
+                            _uiState.update { it.copy(historyError = true) }
                         }
                     }
-                }.onFailureExceptCancellation { error ->
-                    logger.error(error) { "Failed to load history" }
-                    _uiState.update { it.copy(historyError = true) }
-                }
 
+                // 刷新、换号、退出登录会开始新一轮：旧一轮的游标与记录都不能再落地
+                if (!historyRequest.isCurrent(generation)) return@restart
+                result.getOrNull()?.let { data ->
+                    historyCursor = data.cursor
+                    _uiState.update {
+                        it.copy(
+                            historyItems = it.historyItems + data.data,
+                            historyHasMore = data.cursor != 0L,
+                        )
+                    }
+                }
                 _uiState.update { it.copy(historyLoading = false) }
             }
         }
@@ -257,12 +310,13 @@ class PersonalViewModel
          * 清空后从第一页重新加载，列表恢复服务端顺序。
          */
         fun refreshHistory() {
+            // 进行中的翻页属于旧的一轮：不取消的话，它会带着旧游标回来，把刚重置的游标改回去
             historySyncJob?.cancel()
             historyCursor = 0L
             _uiState.update {
                 it.copy(historyItems = emptyList(), historyHasMore = true, historyError = false)
             }
-            loadHistory()
+            loadHistory(force = true)
         }
 
         /**
@@ -464,35 +518,47 @@ class PersonalViewModel
          * 使用页码分页，每页 30 条。
          */
         fun loadFollowingSeasons() {
-            viewModelScope.launch {
-                val current = _uiState.value
-                if (current.followingLoading || !current.followingHasMore) return@launch
+            loadFollowingSeasons(force = false)
+        }
 
+        private fun loadFollowingSeasons(force: Boolean) {
+            if (!force && (_uiState.value.followingLoading || !_uiState.value.followingHasMore)) return
+            followingRequest.restart(viewModelScope) { generation ->
                 _uiState.update { it.copy(followingLoading = true, followingError = false) }
 
-                runCatching {
-                    withTimeout(LOAD_TIMEOUT_MS) {
-                        val data =
+                // 筛选条件与页码在发请求时记下：回来时用户可能已经换了筛选
+                val type = _uiState.value.followingType
+                val status = _uiState.value.followingStatus
+                val pageNumber = followingPageNumber
+                val result =
+                    runCatching {
+                        withTimeout(LOAD_TIMEOUT_MS) {
                             seasonRepository.getFollowingSeasons(
-                                type = current.followingType,
-                                status = current.followingStatus,
-                                pageNumber = followingPageNumber,
+                                type = type,
+                                status = status,
+                                pageNumber = pageNumber,
                                 preferApiType = prefApiType(),
                             )
-                        followingPageNumber++
-                        followingTotal = data.total
-                        _uiState.update {
-                            it.copy(
-                                followingSeasons = it.followingSeasons + data.list,
-                                followingHasMore = it.followingSeasons.size + data.list.size < followingTotal,
-                            )
+                        }
+                    }.onFailureExceptCancellation { error ->
+                        logger.error(error) { "Failed to load following seasons" }
+                        if (followingRequest.isCurrent(generation)) {
+                            _uiState.update { it.copy(followingError = true) }
                         }
                     }
-                }.onFailureExceptCancellation { error ->
-                    logger.error(error) { "Failed to load following seasons" }
-                    _uiState.update { it.copy(followingError = true) }
-                }
 
+                // 切筛选、刷新、换号、退出登录会开始新一轮：旧筛选的结果不能落到新筛选的列表上
+                if (!followingRequest.isCurrent(generation)) return@restart
+                result.getOrNull()?.let { data ->
+                    followingPageNumber = pageNumber + 1
+                    followingTotal = data.total
+                    _uiState.update {
+                        it.copy(
+                            followingSeasons = it.followingSeasons + data.list,
+                            followingHasMore = it.followingSeasons.size + data.list.size < data.total,
+                        )
+                    }
+                }
                 _uiState.update { it.copy(followingLoading = false) }
             }
         }
@@ -518,7 +584,8 @@ class PersonalViewModel
                     followingError = false,
                 )
             }
-            loadFollowingSeasons()
+            // 上一个筛选的请求还在路上：作废它，不然它的结果会落进新筛选的列表
+            loadFollowingSeasons(force = true)
         }
 
         /**
@@ -534,7 +601,68 @@ class PersonalViewModel
                     followingError = false,
                 )
             }
-            loadFollowingSeasons()
+            loadFollowingSeasons(force = true)
+        }
+
+        /** 退出登录：清掉当前账号的全部数据，并作废还在路上的请求。 */
+        private fun onLoggedOut() {
+            currentUid = 0L
+            cancelAccountRequests()
+            toViewItems.clear()
+            _uiState.update {
+                it.copy(
+                    isLogin = false,
+                    toViewLoading = false,
+                    toViewError = false,
+                    historyItems = emptyList(),
+                    historyLoading = false,
+                    historyError = false,
+                    favoriteFolders = emptyList(),
+                    favoriteItems = emptyList(),
+                    favoriteLoading = false,
+                    favoriteError = false,
+                    currentFolderId = -1L,
+                    followingSeasons = emptyList(),
+                    followingLoading = false,
+                    followingError = false,
+                )
+            }
+        }
+
+        /**
+         * 换号：清掉上一个账号的列表，按新账号重新加载。
+         *
+         * @param uid 新账号的 UID
+         */
+        private fun onAccountSwitched(uid: Long) {
+            currentUid = uid
+            cancelAccountRequests()
+            toViewItems.clear()
+            _uiState.update {
+                it.copy(
+                    isLogin = true,
+                    historyItems = emptyList(),
+                    followingSeasons = emptyList(),
+                )
+            }
+            loadToView(force = true)
+            loadHistory(force = true)
+            refreshFavorite()
+            loadFollowingSeasons(force = true)
+        }
+
+        /** 作废进行中的请求并重置分页位置：之后落地的只能是新一轮的结果。 */
+        private fun cancelAccountRequests() {
+            toViewRequest.cancel()
+            historyRequest.cancel()
+            followingRequest.cancel()
+            historySyncJob?.cancel()
+            favoriteFolderJob?.cancel()
+            favoriteItemJob?.cancel()
+            historyCursor = 0L
+            favoritePageNumber = 1
+            followingPageNumber = 1
+            followingTotal = 0
         }
 
         // endregion

@@ -6,6 +6,7 @@ import androidx.lifecycle.viewModelScope
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dev.frost819.newbv.app.data.VideoInfoRepository
 import dev.frost819.newbv.app.entity.player.toVideoListItems
+import dev.frost819.newbv.app.viewmodel.common.LatestRequest
 import dev.frost819.newbv.app.viewmodel.common.SingleFlightGuard
 import dev.frost819.newbv.app.viewmodel.common.launchSingleFlight
 import dev.frost819.newbv.biliapi.entity.ApiType
@@ -93,6 +94,9 @@ class SeasonDetailViewModel
         /** 写操作的单飞守卫：同一个操作还在进行时忽略新的点击（连按、长按重复触发）。 */
         private val actionGuard = SingleFlightGuard()
 
+        /** 详情加载的「最新一轮」：切季、重试时作废进行中的那一次（见 [LatestRequest]）。 */
+        private val seasonRequest = LatestRequest()
+
         private val seasonId: Int = savedStateHandle.get<Long>("seasonId")?.toInt() ?: 0
         private val epid: Int? = savedStateHandle.get<Long>("epid")?.toInt()?.takeIf { it != 0 }
 
@@ -133,31 +137,50 @@ class SeasonDetailViewModel
         fun loadSeasonDetail() {
             // 正在加载时不重复请求（连续点重试）
             if (_uiState.value.loading) return
-            viewModelScope.launch {
+            loadSeason(epid = epid, seasonId = seasonId.takeIf { it != 0 })
+        }
+
+        /**
+         * 加载某一季的详情。
+         *
+         * 进入页面与切季共用：切季、重试会作废进行中的那一次，迟到的旧季详情不能盖掉新选的季。
+         *
+         * @param epid 经由分集进入时的分集 ID
+         * @param seasonId 季 ID
+         */
+        private fun loadSeason(
+            epid: Int?,
+            seasonId: Int?,
+        ) {
+            seasonRequest.restart(viewModelScope) { generation ->
                 _uiState.update {
                     it.copy(loading = true, error = false, errorTip = "")
                 }
 
-                runCatching {
-                    withTimeout(LOAD_TIMEOUT_MS) {
-                        val detail =
+                val result =
+                    runCatching {
+                        withTimeout(LOAD_TIMEOUT_MS) {
                             videoDetailRepository.getPgcVideoDetail(
                                 epid = epid,
-                                seasonId = seasonId.takeIf { it != 0 },
+                                seasonId = seasonId,
                                 preferApiType = prefApiType(),
                             )
-                        applyLoadedSeason(detail)
+                        }
+                    }.onFailureExceptCancellation { error ->
+                        logger.error(error) { "Failed to load season detail: seasonId=$seasonId, epid=$epid" }
+                        if (seasonRequest.isCurrent(generation)) {
+                            _uiState.update {
+                                it.copy(
+                                    error = true,
+                                    errorTip = error.localizedMessage ?: "加载失败",
+                                )
+                            }
+                        }
                     }
-                }.onFailureExceptCancellation { error ->
-                    logger.error(error) { "Failed to load season detail: seasonId=$seasonId, epid=$epid" }
-                    _uiState.update {
-                        it.copy(
-                            error = true,
-                            errorTip = error.localizedMessage ?: "加载失败",
-                        )
-                    }
-                }
 
+                // 连续切季时要看的是最后选的那一季：旧一季的详情不能再落地
+                if (!seasonRequest.isCurrent(generation)) return@restart
+                result.getOrNull()?.let { applyLoadedSeason(it) }
                 _uiState.update { it.copy(loading = false) }
             }
         }
@@ -236,32 +259,8 @@ class SeasonDetailViewModel
          * 切换到同系列的其他季。
          */
         fun onSwitchSeason(targetSeasonId: Int) {
-            viewModelScope.launch {
-                _uiState.update {
-                    it.copy(loading = true, error = false, errorTip = "")
-                }
-
-                runCatching {
-                    withTimeout(LOAD_TIMEOUT_MS) {
-                        val detail =
-                            videoDetailRepository.getPgcVideoDetail(
-                                seasonId = targetSeasonId,
-                                preferApiType = prefApiType(),
-                            )
-                        applyLoadedSeason(detail)
-                    }
-                }.onFailureExceptCancellation { error ->
-                    logger.error(error) { "Failed to switch season: $targetSeasonId" }
-                    _uiState.update {
-                        it.copy(
-                            error = true,
-                            errorTip = error.localizedMessage ?: "加载失败",
-                        )
-                    }
-                }
-
-                _uiState.update { it.copy(loading = false) }
-            }
+            // 连按两下切到另一季：上一季的请求还在路上，作废它
+            loadSeason(epid = null, seasonId = targetSeasonId)
         }
 
         /** 在正片和附加分集中查找指定 epid 的分集。 */

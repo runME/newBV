@@ -20,6 +20,7 @@ import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -28,6 +29,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import org.junit.jupiter.api.AfterAll
@@ -343,6 +345,90 @@ class HomeViewModelTest {
             val state = viewModel.uiState.value
             assertThat(state.isLogin).isFalse()
             assertThat(state.dynamicItems).isEmpty()
+        }
+
+    @Test
+    fun `refreshRecommend supersedes a load more that is still in flight`() =
+        runTest(testDispatcher) {
+            viewModel = createViewModel()
+            advanceUntilIdle()
+
+            // Given: 翻页请求挂着
+            val stalePage = CompletableDeferred<Unit>()
+            coEvery { recommendRepo.getRecommendVideos(any(), any()) } coAnswers {
+                stalePage.await()
+                RecommendData(items = listOf(fakeUgcItem(50)), nextPage = RecommendPage())
+            }
+            viewModel.loadRecommend()
+            runCurrent()
+
+            // When: 翻页还在路上时按了刷新
+            coEvery { recommendRepo.getRecommendVideos(any(), any()) } returns
+                RecommendData(items = listOf(fakeUgcItem(100)), nextPage = RecommendPage())
+            viewModel.refreshRecommend()
+            // 旧请求还挂着：这里只用 runCurrent（AGENTS.md §11.5.6）。advanceUntilIdle 会把虚拟时间推过
+            // 它的超时时刻，旧请求被超时丢掉，守卫有没有都一样
+            runCurrent()
+            stalePage.complete(Unit)
+            advanceUntilIdle()
+
+            // Then: 列表里只有刷新后的内容，旧一页不会落在刚清空的列表上，也不报错
+            assertThat(
+                viewModel.uiState.value.recommendItems
+                    .map { it.aid },
+            ).doesNotContain(50L)
+            assertThat(
+                viewModel.uiState.value.recommendItems
+                    .map { it.aid },
+            ).contains(100L)
+            assertThat(viewModel.uiState.value.recommendLoading).isFalse()
+            assertThat(viewModel.uiState.value.recommendError).isFalse()
+        }
+
+    @Test
+    fun `logout drops a dynamic load still in flight`() =
+        runTest(testDispatcher) {
+            viewModel = createViewModel()
+            advanceUntilIdle()
+            val stale = CompletableDeferred<Unit>()
+            coEvery { userRepo.getDynamicVideos(any(), any(), any(), any()) } coAnswers {
+                stale.await()
+                DynamicVideoData(
+                    videos = listOf(fakeDynamicVideo(5)),
+                    hasMore = true,
+                    historyOffset = "offset",
+                    updateBaseline = "baseline",
+                )
+            }
+            viewModel.updateLoginState(true)
+            runCurrent()
+
+            // When: 上一个账号的动态还在路上时退出了登录
+            viewModel.updateLoginState(false)
+
+            // Then: 它回来之后不会出现在已退出的界面上
+            stale.complete(Unit)
+            advanceUntilIdle()
+            assertThat(viewModel.uiState.value.dynamicItems).isEmpty()
+            assertThat(viewModel.uiState.value.dynamicLoading).isFalse()
+            assertThat(viewModel.uiState.value.dynamicError).isFalse()
+        }
+
+    @Test
+    fun `init does not reload everything for the account that is already signed in`() =
+        runTest(testDispatcher) {
+            // Given: 已登录，账号仓库的状态与之一致
+            Prefs.isLogin = true
+            Prefs.uid = 42L
+            every { accountRepo.uiState } returns MutableStateFlow(AccountUiState(isLogin = true, uid = 42L))
+
+            viewModel = createViewModel()
+            advanceUntilIdle()
+
+            // Then: 首屏三页各取一次。账号状态的首个值不是「换号」，不该把刚发出的请求取消再重发一遍
+            coVerify(exactly = 3) { recommendRepo.getRecommendVideos(any(), any()) }
+            coVerify(exactly = 1) { recommendRepo.getPopularVideos(any(), any()) }
+            coVerify(exactly = 1) { userRepo.getDynamicVideos(any(), any(), any(), any()) }
         }
 
     @Test

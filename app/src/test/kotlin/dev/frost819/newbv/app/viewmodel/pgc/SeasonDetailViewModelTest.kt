@@ -571,6 +571,40 @@ class SeasonDetailViewModelTest {
         }
 
     @Test
+    fun `switching seasons twice in a row keeps the season selected last`() =
+        runTest(testDispatcher) {
+            // 连按两下切季：上一季的请求还在路上，后选的那一季才是要看的
+            val staleSeason = fakeSeasonDetail(seasonId = 100)
+            val selectedSeason = fakeSeasonDetail(seasonId = 200)
+            val stale = CompletableDeferred<Unit>()
+            coEvery { videoDetailRepository.getPgcVideoDetail(null, 100, any()) } coAnswers {
+                stale.await()
+                staleSeason
+            }
+            coEvery { videoDetailRepository.getPgcVideoDetail(null, 200, any()) } returns selectedSeason
+            viewModel = createViewModel(seasonId = 100L)
+            runCurrent()
+
+            viewModel.onSwitchSeason(200)
+            runCurrent()
+            assertThat(
+                viewModel.uiState.value.seasonDetail
+                    ?.seasonId,
+            ).isEqualTo(200)
+
+            // When: 先请求的那一季这时才回来
+            stale.complete(Unit)
+            advanceUntilIdle()
+
+            // Then: 页面停在最后选的那一季上
+            assertThat(
+                viewModel.uiState.value.seasonDetail
+                    ?.seasonId,
+            ).isEqualTo(200)
+            assertThat(viewModel.uiState.value.loading).isFalse()
+        }
+
+    @Test
     fun `toggleFollow emits toast on failure`() =
         runTest(testDispatcher) {
             val detail = fakeSeasonDetail(follow = false)

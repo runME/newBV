@@ -4,10 +4,13 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dev.frost819.newbv.app.data.AccountRepositoryImpl
+import dev.frost819.newbv.app.viewmodel.common.LatestRequest
 import dev.frost819.newbv.biliapi.entity.home.RecommendPage
+import dev.frost819.newbv.biliapi.entity.rank.PopularVideoData
 import dev.frost819.newbv.biliapi.entity.rank.PopularVideoPage
 import dev.frost819.newbv.biliapi.entity.ugc.UgcItem
 import dev.frost819.newbv.biliapi.entity.user.DynamicVideo
+import dev.frost819.newbv.biliapi.entity.user.DynamicVideoData
 import dev.frost819.newbv.biliapi.repositories.RecommendVideoRepository
 import dev.frost819.newbv.biliapi.repositories.UserRepository
 import dev.frost819.newbv.core.log.Loggers
@@ -86,8 +89,16 @@ class HomeViewModel
         private var dynamicHistoryOffset: String? = null
         private var dynamicUpdateBaseline: String? = null
 
+        /** 三个数据源各自的「最新一轮」：刷新、切换账号时作废进行中的加载（见 [LatestRequest]）。 */
+        private val recommendRequest = LatestRequest()
+        private val popularRequest = LatestRequest()
+        private val dynamicRequest = LatestRequest()
+
         init {
-            _uiState.update { it.copy(isLogin = Prefs.isLogin) }
+            // 记下当前账号：否则账号状态的首个值会被当成「换号」，刚发出的三个请求立刻被取消重发一遍
+            _uiState.update {
+                it.copy(isLogin = Prefs.isLogin, currentUid = if (Prefs.isLogin) Prefs.uid else 0L)
+            }
             loadRecommend()
             loadPopular()
             if (Prefs.isLogin) loadDynamic()
@@ -110,20 +121,24 @@ class HomeViewModel
          * 加载推荐视频。
          *
          * 列表为空时视为首次加载，连续请求直到 >= 24 条或达到 3 次上限；
-         * 列表非空时视为加载更多，只请求一页。
+         * 列表非空时视为加载更多，只请求一页。加载中重复调用被忽略；
+         * 刷新（[refreshRecommend]）会作废进行中的加载。
          *
          * 每页请求使用独立的 [LOAD_TIMEOUT_MS] 超时：首次补齐首屏时某一页超时
          * 不应导致已加载的数据被标记为失败（避免"部分列表 + 报错"）。仅当列表
          * 最终为空时才置 [HomeUiState.recommendError]。
          */
         fun loadRecommend() {
-            viewModelScope.launch {
-                val current = _uiState.value
-                if (current.recommendLoading) return@launch
+            loadRecommend(force = false)
+        }
 
+        private fun loadRecommend(force: Boolean) {
+            if (!force && _uiState.value.recommendLoading) return
+            recommendRequest.restart(viewModelScope) { generation ->
                 _uiState.update { it.copy(recommendLoading = true, recommendError = false) }
 
                 // 首次加载（列表为空）需要连续请求补齐首屏；已有数据时每次只追加一页，
+                val current = _uiState.value
                 val isFirstLoad = current.recommendItems.isEmpty()
                 val maxLoadCount = if (isFirstLoad) 3 else 1
                 var loadCount = 0
@@ -150,6 +165,8 @@ class HomeViewModel
                             break
                         }
 
+                    // 刷新、切换账号会开始新一轮：旧一轮的页码与结果都不能再落地
+                    if (!recommendRequest.isCurrent(generation)) return@restart
                     recommendNextPage = data.nextPage
                     if (data.items.isEmpty()) {
                         _uiState.update { it.copy(recommendHasMore = false) }
@@ -161,6 +178,7 @@ class HomeViewModel
                     loadCount++
                     if (!isFirstLoad || _uiState.value.recommendItems.size >= 24) break
                 }
+                if (!recommendRequest.isCurrent(generation)) return@restart
 
                 // 首屏补齐过程中某一页失败时保留已加载内容，同时把错误交给底部提示重试。
                 // 不再静默停止：App 接口过滤卡片后列表可能偏短，用户会看到「加载不完整」
@@ -173,11 +191,12 @@ class HomeViewModel
          * 清空推荐数据并重新加载。
          */
         fun refreshRecommend() {
+            // 进行中的翻页属于旧的一轮：不取消的话，它会带着旧页码回来，落在刚清空的列表上
             recommendNextPage = RecommendPage()
             _uiState.update {
                 it.copy(recommendItems = emptyList(), recommendHasMore = true, recommendError = false)
             }
-            loadRecommend()
+            loadRecommend(force = true)
         }
 
         /**
@@ -186,32 +205,41 @@ class HomeViewModel
          * 超过 [LOAD_TIMEOUT_MS] 未返回时标记为加载失败。
          */
         fun loadPopular() {
-            viewModelScope.launch {
-                val current = _uiState.value
-                if (current.popularLoading) return@launch
+            loadPopular(force = false)
+        }
 
+        private fun loadPopular(force: Boolean) {
+            if (!force && _uiState.value.popularLoading) return
+            popularRequest.restart(viewModelScope) { generation ->
                 _uiState.update { it.copy(popularLoading = true, popularError = false) }
 
+                var result: PopularVideoData? = null
                 runCatching {
                     withTimeout(LOAD_TIMEOUT_MS) {
-                        val data =
+                        result =
                             recommendVideoRepository.getPopularVideos(
                                 page = popularNextPage,
                                 preferApiType = prefApiType(),
                             )
-                        popularNextPage = data.nextPage
-                        _uiState.update {
-                            it.copy(
-                                popularItems = it.popularItems + data.list,
-                                popularHasMore = !data.noMore,
-                            )
-                        }
                     }
                 }.onFailureExceptCancellation { error ->
                     logger.error(error) { "Failed to load popular videos" }
-                    _uiState.update { it.copy(popularError = true) }
+                    if (popularRequest.isCurrent(generation)) {
+                        _uiState.update { it.copy(popularError = true) }
+                    }
                 }
 
+                // 刷新、切换账号会开始新一轮：旧一轮的结果与页码都不能再落地
+                if (!popularRequest.isCurrent(generation)) return@restart
+                result?.let { data ->
+                    popularNextPage = data.nextPage
+                    _uiState.update {
+                        it.copy(
+                            popularItems = it.popularItems + data.list,
+                            popularHasMore = !data.noMore,
+                        )
+                    }
+                }
                 _uiState.update { it.copy(popularLoading = false) }
             }
         }
@@ -220,11 +248,12 @@ class HomeViewModel
          * 清空热门数据并重新加载。
          */
         fun refreshPopular() {
+            // 进行中的加载属于旧的一轮：不取消的话，它会带着旧页码回来，落在刚清空的列表上
             popularNextPage = PopularVideoPage()
             _uiState.update {
                 it.copy(popularItems = emptyList(), popularHasMore = true, popularError = false)
             }
-            loadPopular()
+            loadPopular(force = true)
         }
 
         /**
@@ -234,38 +263,47 @@ class HomeViewModel
          * 超过 [LOAD_TIMEOUT_MS] 未返回时标记为加载失败。
          */
         fun loadDynamic() {
-            if (!_uiState.value.isLogin) return
-            viewModelScope.launch {
-                val current = _uiState.value
-                if (current.dynamicLoading || !current.dynamicHasMore) return@launch
+            loadDynamic(force = false)
+        }
 
+        private fun loadDynamic(force: Boolean) {
+            if (!_uiState.value.isLogin) return
+            if (!force && (_uiState.value.dynamicLoading || !_uiState.value.dynamicHasMore)) return
+            dynamicRequest.restart(viewModelScope) { generation ->
                 _uiState.update { it.copy(dynamicLoading = true, dynamicError = false) }
 
                 val nextPage = dynamicCurrentPage + 1
+                var result: DynamicVideoData? = null
                 runCatching {
                     withTimeout(LOAD_TIMEOUT_MS) {
-                        val data =
+                        result =
                             userRepository.getDynamicVideos(
                                 page = nextPage,
                                 offset = dynamicHistoryOffset.orEmpty(),
                                 updateBaseline = dynamicUpdateBaseline.orEmpty(),
                                 preferApiType = prefApiType(),
                             )
-                        dynamicCurrentPage = nextPage
-                        dynamicHistoryOffset = data.historyOffset
-                        dynamicUpdateBaseline = data.updateBaseline
-                        _uiState.update {
-                            it.copy(
-                                dynamicItems = it.dynamicItems + data.videos,
-                                dynamicHasMore = data.hasMore,
-                            )
-                        }
                     }
                 }.onFailureExceptCancellation { error ->
                     logger.error(error) { "Failed to load dynamic videos" }
-                    _uiState.update { it.copy(dynamicError = true) }
+                    if (dynamicRequest.isCurrent(generation)) {
+                        _uiState.update { it.copy(dynamicError = true) }
+                    }
                 }
 
+                // 刷新、退出登录、切换账号会开始新一轮：旧一轮的结果不能落到别人的列表上
+                if (!dynamicRequest.isCurrent(generation)) return@restart
+                result?.let { data ->
+                    dynamicCurrentPage = nextPage
+                    dynamicHistoryOffset = data.historyOffset
+                    dynamicUpdateBaseline = data.updateBaseline
+                    _uiState.update {
+                        it.copy(
+                            dynamicItems = it.dynamicItems + data.videos,
+                            dynamicHasMore = data.hasMore,
+                        )
+                    }
+                }
                 _uiState.update { it.copy(dynamicLoading = false) }
             }
         }
@@ -274,13 +312,14 @@ class HomeViewModel
          * 清空动态数据并重新加载。
          */
         fun refreshDynamic() {
+            // 进行中的加载属于旧的一轮：不取消的话，它会带着旧游标回来，落在刚清空的列表上
             dynamicCurrentPage = 0
             dynamicHistoryOffset = null
             dynamicUpdateBaseline = null
             _uiState.update {
                 it.copy(dynamicItems = emptyList(), dynamicHasMore = true, dynamicError = false)
             }
-            loadDynamic()
+            loadDynamic(force = true)
         }
 
         /**
@@ -313,15 +352,26 @@ class HomeViewModel
          * 更新登录状态（登录/登出时调用）。
          */
         fun updateLoginState(isLogin: Boolean) {
-            _uiState.update { it.copy(isLogin = isLogin) }
+            _uiState.update {
+                it.copy(isLogin = isLogin, currentUid = if (isLogin) accountRepository.uiState.value.uid else 0L)
+            }
             if (isLogin) {
                 if (_uiState.value.dynamicItems.isEmpty()) loadDynamic()
             } else {
+                // 上一个账号的动态还在路上：作废它，不然退出之后又会写回列表
+                dynamicRequest.cancel()
                 dynamicCurrentPage = 0
                 dynamicHistoryOffset = null
                 dynamicUpdateBaseline = null
+                // 被作废的那一轮不会再收尾，加载态要在这里收掉
                 _uiState.update {
-                    it.copy(dynamicItems = emptyList(), dynamicHasMore = true, dynamicError = false, currentUid = 0L)
+                    it.copy(
+                        dynamicItems = emptyList(),
+                        dynamicHasMore = true,
+                        dynamicError = false,
+                        dynamicLoading = false,
+                        currentUid = 0L,
+                    )
                 }
             }
         }
