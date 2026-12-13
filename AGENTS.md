@@ -848,6 +848,13 @@ test(bili-api): 补全 VideoPlayRepository 单测
 - 必须通过 `./gradlew test` + `ktlintCheck` + `detekt`
 - 必须包含对应测试（新增功能无测试拒绝合并）
 
+### 7.4 与上游同步
+
+`runME` 靠定期合并上游 [Frost819/newBV](https://github.com/Frost819/newBV) 的 `main` 跟进改动。**与上游的差异只留给有意的改进**：每多一处无谓的差异，之后每次同步就多一处要手工处理的冲突。
+
+- **同一个问题两边各修过一次的**：默认保留本分支的实现，只并入上游多出来的注释与测试，取舍逐项写进合并提交的说明
+- **上游的文件不因为本分支用不到就删**。例：`ScrollableText` 及其插桩测试是上游修 #356（更新日志看不到全文）时加的通用组件，本分支的同一个问题是用 `ReleaseNotes`（`ui/component/settings/ReleaseNotes.kt`，逐行聚焦、清理 Markdown 标记）修的，`ScrollableText` 在 `runME` 里没有调用方，照样原样保留。删掉只是少两个文件，之后上游每改一次它们，同步时就多一对 modify/delete 冲突；上游在别处开始用它时，合并完还会编译不过
+
 ---
 
 ## 8. 常见模式参考
