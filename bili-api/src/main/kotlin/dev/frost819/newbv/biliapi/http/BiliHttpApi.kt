@@ -91,11 +91,13 @@ import io.ktor.client.plugins.HttpTimeout
 import io.ktor.client.plugins.compression.ContentEncoding
 import io.ktor.client.plugins.contentnegotiation.ContentNegotiation
 import io.ktor.client.plugins.defaultRequest
+import io.ktor.client.plugins.skipSavingBody
 import io.ktor.client.request.forms.FormDataContent
 import io.ktor.client.request.get
 import io.ktor.client.request.header
 import io.ktor.client.request.parameter
 import io.ktor.client.request.post
+import io.ktor.client.request.prepareGet
 import io.ktor.client.request.setBody
 import io.ktor.client.statement.bodyAsChannel
 import io.ktor.client.statement.bodyAsText
@@ -166,8 +168,12 @@ object BiliHttpApi {
      * 两个线程各建一个的话，输家的连接池和线程会一直留着，直到进程结束。
      */
     private val clientDelegate = lazy { createClient() }
+
+    /** 测试可以换上 MockEngine 的客户端，验证流式下载不会被整段缓冲；不用时为 null。 */
+    internal var clientForTest: HttpClient? = null
+
     private val client: HttpClient
-        get() = clientDelegate.value
+        get() = clientForTest ?: clientDelegate.value
 
     /**
      * 在后台协程预创建 Ktor HttpClient，与 UI 初始化并行执行。
@@ -2324,7 +2330,27 @@ object BiliHttpApi {
 
     suspend fun download(url: String): ByteArray = client.get(url).readRawBytes()
 
-    suspend fun downloadAsStream(url: String): InputStream = client.get(url).bodyAsChannel().toInputStream()
+    /**
+     * 下载为流，边读边消费（弹幕蒙版这种几十 MB 的文件靠它省内存）。
+     *
+     * 必须走 HttpStatement 的流式执行（`prepareGet(...).execute { }`）：普通的 `get()` 在返回前会把整个响应体读进内存
+     * （Ktor 3 的 `fetchResponse` 无条件 `save`，`skipSavingBody()` 只是关掉可重复读的包装），
+     * 之后拿到的流只是内存里那份拷贝的视图，流式名存实亡。
+     *
+     * 响应体只在 [block] 返回前有效：离开块时连接会被释放，所以消费要在块里做完。
+     * [block] 拿到的是阻塞式 [InputStream]，调用方应保证自己运行在 IO 线程上。
+     *
+     * @param url 下载地址
+     * @param block 消费输入流的块，不需要自己关流
+     * @return [block] 的返回值
+     */
+    suspend fun <T> downloadAsStream(
+        url: String,
+        block: (InputStream) -> T,
+    ): T =
+        client.prepareGet(url) { skipSavingBody() }.execute { response ->
+            block(response.bodyAsChannel().toInputStream())
+        }
 
     suspend fun getWebVideoShot(
         aid: Long? = null,

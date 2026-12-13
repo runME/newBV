@@ -29,6 +29,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.long
 import kotlinx.serialization.json.put
+import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
@@ -66,12 +67,22 @@ object LiveDataWebSocket {
 
     private val json = Json { ignoreUnknownKeys = true }
 
-    private val wsClient by lazy {
+    private val defaultWsClient by lazy {
         BiliOkHttpClient.instance
             .newBuilder()
             .pingInterval(30, TimeUnit.SECONDS)
             .build()
     }
+
+    /**
+     * 建连接用的 WebSocket 客户端。
+     *
+     * 测试可以换成假的 [OkHttpClient]，验证首连、重连与退避的节奏；不用时为 null，走默认客户端。
+     */
+    internal var webSocketClient: OkHttpClient? = null
+
+    private val wsClient: OkHttpClient
+        get() = webSocketClient ?: defaultWsClient
 
     private val scheduler by lazy {
         Executors.newSingleThreadScheduledExecutor { r ->
@@ -264,14 +275,22 @@ object LiveDataWebSocket {
 
             val reconnectJob =
                 launch {
-                    // 首次获取 token
-                    try {
-                        fetchDanmuInfo()
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: Exception) {
-                        logger.error(e) { "Failed to fetch initial danmu info" }
-                        return@launch
+                    // 首次获取 token：失败也按退避重试，直到取到或被取消。
+                    // 它只是一次 HTTP 请求，网络抖一下就失败一次；原先失败就直接放弃，
+                    // 弹幕流却还开着，结果是整场直播没有弹幕、也没有任何重连
+                    while (isActive) {
+                        try {
+                            fetchDanmuInfo()
+                            break
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            logger.warn(e) { "Failed to fetch danmu info" }
+                        }
+                        val delaySec = (1L shl reconnectAttempt.coerceAtMost(4)).coerceAtMost(10)
+                        reconnectAttempt++
+                        logger.info { "Retrying danmu info in ${delaySec}s (attempt=$reconnectAttempt)" }
+                        delay(delaySec * 1000)
                     }
 
                     while (isActive) {
@@ -293,8 +312,13 @@ object LiveDataWebSocket {
                         // 如果 auth 从未成功（token 可能过期），下次重连重新获取 token
                         if (needRefreshToken) {
                             logger.info { "Re-fetching danmu info (token may have expired)" }
-                            runCatching { fetchDanmuInfo() }
-                                .onFailure { logger.warn(it) { "Failed to re-fetch danmu info" } }
+                            try {
+                                fetchDanmuInfo()
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                logger.warn(e) { "Failed to re-fetch danmu info" }
+                            }
                         }
 
                         // 指数退避：1s, 2s, 4s, 8s, 10s, 10s, ...

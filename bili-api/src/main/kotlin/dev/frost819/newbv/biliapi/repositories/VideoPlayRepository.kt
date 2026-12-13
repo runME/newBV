@@ -719,9 +719,10 @@ class VideoPlayRepository(
         // 蒙版流是阻塞式 InputStream，且解析要按段做 gzip 解压（纯 CPU + 阻塞读），
         // 统一切到 IO 线程，保证调用方可在主线程安全调用而不卡 UI
         return withContext(Dispatchers.IO) {
-            // 直接拿流，不缓冲到 ByteArray
-            val maskStream = BiliHttpApi.downloadAsStream(maskUrl)
-            DanmakuMask.fromStream(maskStream, danmakuMaskType)
+            // 直接拿流，不缓冲到 ByteArray；流只在块内有效，解析必须在块里做完
+            BiliHttpApi.downloadAsStream(maskUrl) { maskStream ->
+                DanmakuMask.fromStream(maskStream, danmakuMaskType)
+            }
         }
     }
 

@@ -7,6 +7,11 @@ import dev.frost819.newbv.biliapi.grpc.utils.handleGrpcException
 import dev.frost819.newbv.biliapi.repositories.ChannelRepository
 import io.grpc.Metadata
 import io.grpc.Status
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertThrows
 
@@ -110,5 +115,32 @@ class GrpcInfrastructureTest {
         assertThat(exception).isInstanceOf(dev.frost819.newbv.biliapi.grpc.utils.BiliGrpcException::class.java)
         assertThat((exception as dev.frost819.newbv.biliapi.grpc.utils.BiliGrpcException).kind)
             .isEqualTo(GrpcErrorKind.Unknown)
+    }
+
+    @Test
+    fun `coroutine cancellation is rethrown as is`() {
+        // Given: 页面销毁、切集取消了请求，gRPC 调用以取消异常收场
+        val cancellation = CancellationException("request cancelled")
+
+        // When / Then: 不能被包成业务异常，否则调用方会把它当成接口失败去走兜底、记错误日志
+        val thrown = runCatching { handleGrpcException(cancellation) }.exceptionOrNull()
+
+        assertThat(thrown).isSameInstanceAs(cancellation)
+    }
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    @Test
+    fun `timeout cancellation is rethrown as is`() {
+        // Given: withTimeout 超时抛出的取消异常
+        val timeout =
+            runCatching {
+                runBlocking { withTimeout(1) { delay(1_000) } }
+            }.exceptionOrNull()
+        assertThat(timeout).isInstanceOf(TimeoutCancellationException::class.java)
+
+        // When / Then: 同样原样抛出，到 ViewModel 层由 onFailureExceptCancellation 按业务失败处理
+        val thrown = runCatching { handleGrpcException(timeout ?: error("expected a timeout")) }.exceptionOrNull()
+
+        assertThat(thrown).isSameInstanceAs(timeout)
     }
 }

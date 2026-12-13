@@ -5,6 +5,7 @@ import com.google.protobuf.Message
 import io.grpc.Metadata
 import io.grpc.StatusException
 import io.grpc.StatusRuntimeException
+import kotlinx.coroutines.CancellationException
 import io.grpc.Status as GrpcStatus
 import io.grpc.Status.Code as GrpcStatusCode
 
@@ -105,10 +106,16 @@ private data class BiliDetail(
  *
  * 该函数只负责分类和保留错误，不执行重试或 Web/App fallback。
  *
+ * 协程取消原样抛出：调用方都是 `runCatching { … }.onFailure { handleGrpcException(it) }`，
+ * 取消一旦被包成业务异常，页面销毁、切集时取消的请求就会被当成接口失败去走兜底、记错误日志
+ * （AGENTS.md §6.4.1）。超时（[kotlinx.coroutines.TimeoutCancellationException]）是取消异常的子类，
+ * 原样抛出后到 ViewModel 层仍按业务失败处理。
+ *
  * @param error 原始 gRPC 异常。
  * @throws BiliGrpcException 分类后的异常。
  */
 fun handleGrpcException(error: Throwable): Nothing {
+    if (error is CancellationException) throw error
     if (error is BiliGrpcException) throw error
     val status = GrpcStatus.fromThrowable(error)
     val biliDetail = grpcStatusDetail(error)

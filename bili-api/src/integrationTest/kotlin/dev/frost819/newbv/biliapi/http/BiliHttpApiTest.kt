@@ -1345,8 +1345,7 @@ internal class BiliHttpApiTest {
         runBlocking {
             val data = BiliHttpApi.getVideoInfo(av = 170001).getResponseData()
             val picUrl = data.pic
-            val stream = BiliHttpApi.downloadAsStream(picUrl)
-            val firstByte = stream.read()
+            val firstByte = BiliHttpApi.downloadAsStream(picUrl) { it.read() }
             assertThat(firstByte).isNotEqualTo(-1)
         }
 }
