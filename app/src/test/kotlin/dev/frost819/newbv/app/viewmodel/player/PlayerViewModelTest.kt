@@ -559,7 +559,7 @@ class PlayerViewModelTest {
     @Test
     fun `playNewVideo clears playData and resets UI state`() =
         runTest(testDispatcher) {
-            coEvery { videoPlayRepository.getPlayData(any(), any(), any(), any()) } coAnswers {
+            coEvery { videoPlayRepository.getPlayData(any(), any(), any()) } coAnswers {
                 delay(Long.MAX_VALUE)
                 error("unreachable")
             }
@@ -579,7 +579,7 @@ class PlayerViewModelTest {
     @Test
     fun `playNewVideo emits videoSwitchEvent`() =
         runTest(testDispatcher) {
-            coEvery { videoPlayRepository.getPlayData(any(), any(), any(), any()) } coAnswers {
+            coEvery { videoPlayRepository.getPlayData(any(), any(), any()) } coAnswers {
                 delay(Long.MAX_VALUE)
                 error("unreachable")
             }
@@ -598,7 +598,7 @@ class PlayerViewModelTest {
     fun `playNewVideo pauses old player`() =
         runTest(testDispatcher) {
             setVideoPlayer(mockPlayer)
-            coEvery { videoPlayRepository.getPlayData(any(), any(), any(), any()) } coAnswers {
+            coEvery { videoPlayRepository.getPlayData(any(), any(), any()) } coAnswers {
                 delay(Long.MAX_VALUE)
                 error("unreachable")
             }
@@ -611,7 +611,7 @@ class PlayerViewModelTest {
     @Test
     fun `playNewVideo applies author from list item immediately`() =
         runTest(testDispatcher) {
-            coEvery { videoPlayRepository.getPlayData(any(), any(), any(), any()) } coAnswers {
+            coEvery { videoPlayRepository.getPlayData(any(), any(), any()) } coAnswers {
                 delay(Long.MAX_VALUE)
                 error("unreachable")
             }
@@ -634,7 +634,7 @@ class PlayerViewModelTest {
     @Test
     fun `playNewVideo overrides author with loaded detail`() =
         runTest(testDispatcher) {
-            coEvery { videoPlayRepository.getPlayData(any(), any(), any(), any()) } coAnswers {
+            coEvery { videoPlayRepository.getPlayData(any(), any(), any()) } coAnswers {
                 delay(Long.MAX_VALUE)
                 error("unreachable")
             }
@@ -662,7 +662,7 @@ class PlayerViewModelTest {
     @Test
     fun `playNewVideo clears stale author when list item has none`() =
         runPlayerTest {
-            coEvery { videoPlayRepository.getPlayData(any(), any(), any(), any()) } coAnswers {
+            coEvery { videoPlayRepository.getPlayData(any(), any(), any()) } coAnswers {
                 delay(Long.MAX_VALUE)
                 error("unreachable")
             }
@@ -757,7 +757,7 @@ class PlayerViewModelTest {
     @Test
     fun `playNewVideo clears online watching then refetches for new cid instantly`() =
         runPlayerTest {
-            coEvery { videoPlayRepository.getPlayData(any(), any(), any(), any()) } coAnswers {
+            coEvery { videoPlayRepository.getPlayData(any(), any(), any()) } coAnswers {
                 delay(Long.MAX_VALUE)
                 error("unreachable")
             }
@@ -1215,7 +1215,7 @@ class PlayerViewModelTest {
             every { Prefs.actionAfterPlay } returns ActionAfterPlay.PlayRelated
             every { videoInfoRepository.relatedVideos } returns
                 MutableStateFlow(listOf(relatedVideo(aid = 999L, cid = 888L)))
-            coEvery { videoPlayRepository.getPlayData(any(), any(), any(), any()) } coAnswers {
+            coEvery { videoPlayRepository.getPlayData(any(), any(), any()) } coAnswers {
                 delay(Long.MAX_VALUE)
                 error("unreachable")
             }
@@ -1264,7 +1264,6 @@ class PlayerViewModelTest {
                     aid = 8L,
                     cid = 800L,
                     preferApiType = any(),
-                    requestRemaster = any(),
                 )
             }
             verify(exactly = 0) { mockPlayer.playUrl(any(), any()) }
@@ -1280,7 +1279,6 @@ class PlayerViewModelTest {
                     aid = 8L,
                     cid = 800L,
                     preferApiType = any(),
-                    requestRemaster = any(),
                 )
             }
             verify { mockPlayer.playUrl("https://example.com/80-7.m4s", "https://example.com/audio-30280.m4s") }
@@ -1315,7 +1313,6 @@ class PlayerViewModelTest {
                     aid = 8L,
                     cid = 801L,
                     preferApiType = any(),
-                    requestRemaster = any(),
                 )
             }
 
@@ -1328,7 +1325,6 @@ class PlayerViewModelTest {
                     aid = 8L,
                     cid = 801L,
                     preferApiType = any(),
-                    requestRemaster = any(),
                 )
             }
 
@@ -1337,7 +1333,6 @@ class PlayerViewModelTest {
                     aid = 8L,
                     cid = 800L,
                     preferApiType = any(),
-                    requestRemaster = any(),
                 )
             }
         }
@@ -1363,7 +1358,6 @@ class PlayerViewModelTest {
                     aid = 8L,
                     cid = 800L,
                     preferApiType = any(),
-                    requestRemaster = any(),
                 )
             } coAnswers {
                 attempts++
@@ -1404,7 +1398,7 @@ class PlayerViewModelTest {
     fun `wantsPlayback follows the user's intent rather than the player state`() =
         runPlayerTest {
             // Given: 还在加载、没出画面（playerState 不是 Playing），但用户是要播放的
-            coEvery { videoPlayRepository.getPlayData(any(), any(), any(), any()) } coAnswers {
+            coEvery { videoPlayRepository.getPlayData(any(), any(), any()) } coAnswers {
                 delay(Long.MAX_VALUE)
                 error("unreachable")
             }
@@ -1598,7 +1592,6 @@ class PlayerViewModelTest {
                     aid = 20L,
                     cid = 222L,
                     preferApiType = any(),
-                    requestRemaster = any(),
                 )
             } returns
                 PlayData(
@@ -2196,7 +2189,7 @@ class PlayerViewModelTest {
     @Test
     fun `playNewVideo resets media profile from prefs`() =
         runTest(testDispatcher) {
-            coEvery { videoPlayRepository.getPlayData(any(), any(), any(), any()) } coAnswers {
+            coEvery { videoPlayRepository.getPlayData(any(), any(), any()) } coAnswers {
                 delay(Long.MAX_VALUE)
                 error("unreachable")
             }
@@ -2530,7 +2523,7 @@ class PlayerViewModelTest {
     fun `loadPlaybackConfig toasts when device cannot decode requested quality`() =
         runTest(testDispatcher) {
             every { Prefs.defaultQuality } returns Resolution.R4K
-            coEvery { videoPlayRepository.getPlayData(any(), any(), any(), any()) } returns
+            coEvery { videoPlayRepository.getPlayData(any(), any(), any()) } returns
                 PlayData(
                     dashVideos =
                         listOf(
@@ -2561,7 +2554,7 @@ class PlayerViewModelTest {
         runTest(testDispatcher) {
             every { Prefs.defaultQuality } returns Resolution.R4K
             every { Prefs.defaultVideoCodec } returns VideoCodec.HEVC
-            coEvery { videoPlayRepository.getPlayData(any(), any(), any(), any()) } returns
+            coEvery { videoPlayRepository.getPlayData(any(), any(), any()) } returns
                 PlayData(
                     dashVideos = listOf(dashVideo(Resolution.R1080P.code, 7, "avc1.640028")),
                     dashAudios = emptyList(),
@@ -2737,7 +2730,7 @@ class PlayerViewModelTest {
             runCurrent()
 
             assertThat(viewModel.uiState.value.cid).isEqualTo(111L)
-            coVerify(exactly = 0) { videoPlayRepository.getPlayData(any(), any(), any(), any()) }
+            coVerify(exactly = 0) { videoPlayRepository.getPlayData(any(), any(), any()) }
         }
 
     @Test
@@ -2763,7 +2756,6 @@ class PlayerViewModelTest {
                     aid = 10L,
                     cid = 111L,
                     preferApiType = any(),
-                    requestRemaster = any(),
                 )
             }
             verify { mockPlayer.playUrl("https://example.com/80-7.m4s", "https://example.com/audio-30280.m4s") }
@@ -2916,7 +2908,7 @@ class PlayerViewModelTest {
             every { Prefs.preferRemaster } returns false
             // 默认分辨率高于所有普通档位：修复流（qn=100）要是混进候选，会被当成「不超过默认值的最高档」选中
             every { Prefs.defaultQuality } returns Resolution.R1080PPlus
-            coEvery { videoPlayRepository.getPlayData(any(), any(), any(), any()) } returns
+            coEvery { videoPlayRepository.getPlayData(any(), any(), any()) } returns
                 PlayData(
                     dashVideos = listOf(remasterTrack, dashVideo(80, 7, "avc1.64001F", 1920, 1080)),
                     dashAudios = listOf(dashAudio(30280)),
@@ -2941,7 +2933,7 @@ class PlayerViewModelTest {
     fun `loadPlaybackConfig prefers the remaster stream when the user opted in`() =
         runTest(testDispatcher) {
             every { Prefs.preferRemaster } returns true
-            coEvery { videoPlayRepository.getPlayData(any(), any(), any(), any()) } returns remasterPlayData()
+            coEvery { videoPlayRepository.getPlayData(any(), any(), any()) } returns remasterPlayData()
 
             loadPlaybackConfigForTest(aid = 1L, cid = 2L)
             advanceUntilIdle()
@@ -2955,7 +2947,7 @@ class PlayerViewModelTest {
         runTest(testDispatcher) {
             every { Prefs.preferRemaster } returns true
             every { Prefs.defaultQuality } returns Resolution.R480P
-            coEvery { videoPlayRepository.getPlayData(any(), any(), any(), any()) } returns remasterPlayData()
+            coEvery { videoPlayRepository.getPlayData(any(), any(), any()) } returns remasterPlayData()
 
             loadPlaybackConfigForTest(aid = 1L, cid = 2L)
             advanceUntilIdle()
@@ -2971,7 +2963,7 @@ class PlayerViewModelTest {
             every { Prefs.defaultQuality } returns Resolution.R4K
             every { Prefs.preferRemaster } returns false
             every { videoCapabilityProvider.isDecodable(match { it.codec == VideoCodec.HEVC }) } returns false
-            coEvery { videoPlayRepository.getPlayData(any(), any(), any(), any()) } returns
+            coEvery { videoPlayRepository.getPlayData(any(), any(), any()) } returns
                 PlayData(
                     dashVideos =
                         listOf(
@@ -3185,7 +3177,7 @@ class PlayerViewModelTest {
             every { Prefs.videoEnhanceMode } returns VideoEnhanceMode.On
             setVideoPlayer(mockPlayer)
             every { mockPlayer.currentPosition } returns 0L
-            coEvery { videoPlayRepository.getPlayData(any(), any(), any(), any()) } returns
+            coEvery { videoPlayRepository.getPlayData(any(), any(), any()) } returns
                 PlayData(
                     dashVideos = listOf(dashVideo(32, 7, "avc1.64001D", 854, 480)),
                     dashAudios = listOf(dashAudio(30280)),
@@ -3324,7 +3316,7 @@ class PlayerViewModelTest {
                 dashVideos = listOf(dashVideo(112, 7, "avc1.640028", 1920, 1080)),
                 dashAudios = listOf(dashAudio(30280)),
             )
-        coEvery { videoPlayRepository.getPlayData(any(), any(), any(), any()) } returns
+        coEvery { videoPlayRepository.getPlayData(any(), any(), any()) } returns
             PlayData(
                 dashVideos = listOf(dashVideo(80, 7, "avc1.640028", 1920, 1080)),
                 dashAudios = listOf(dashAudio(30280)),
@@ -3361,7 +3353,7 @@ class PlayerViewModelTest {
                     requestRemaster = true,
                 )
             }
-            coVerify(exactly = 0) { videoPlayRepository.getPlayData(any(), any(), any(), any()) }
+            coVerify(exactly = 0) { videoPlayRepository.getPlayData(any(), any(), any()) }
         }
 
     @Test
@@ -3374,7 +3366,6 @@ class PlayerViewModelTest {
                     aid = 1L,
                     cid = 2L,
                     preferApiType = BiliApiType.Web,
-                    requestRemaster = true,
                 )
             }
             coVerify(exactly = 0) { videoPlayRepository.getPgcPlayData(any(), any(), any(), any(), any(), any()) }
@@ -3531,7 +3522,6 @@ class PlayerViewModelTest {
                     aid = 10L,
                     cid = 111L,
                     preferApiType = BiliApiType.Web,
-                    requestRemaster = true,
                 )
             }
             coVerify(exactly = 0) { videoPlayRepository.getPgcPlayData(any(), any(), any(), any(), any(), any()) }
@@ -3562,7 +3552,7 @@ class PlayerViewModelTest {
                     requestRemaster = true,
                 )
             }
-            coVerify(exactly = 0) { videoPlayRepository.getPlayData(any(), any(), any(), any()) }
+            coVerify(exactly = 0) { videoPlayRepository.getPlayData(any(), any(), any()) }
         }
 
     @Test
@@ -3591,7 +3581,7 @@ class PlayerViewModelTest {
                         requestRemaster = true,
                     )
                 }
-                coVerify(exactly = 0) { videoPlayRepository.getPlayData(any(), any(), any(), any()) }
+                coVerify(exactly = 0) { videoPlayRepository.getPlayData(any(), any(), any()) }
             } finally {
                 viewModel.viewModelScope.cancel()
             }
@@ -3746,7 +3736,7 @@ class PlayerViewModelTest {
             // 上一次的失败不是用户按的暂停
             setVideoPlayer(mockPlayer)
             stubApiSpecificStreams()
-            coEvery { videoPlayRepository.getPlayData(any(), any(), any(), any()) } throws IOException("boom")
+            coEvery { videoPlayRepository.getPlayData(any(), any(), any()) } throws IOException("boom")
             val detailGate = CompletableDeferred<Unit>()
             detailArrivesAfter(detailGate, detailRedirectingToEpisode(epid = 5127858))
 
@@ -4531,7 +4521,7 @@ class PlayerViewModelTest {
 
             // 重新取地址并起播，从出错的位置续播（UiState 以秒保存，播放器用毫秒）
             coVerify(exactly = 1) {
-                videoPlayRepository.getPlayData(aid = 1L, cid = 2L, preferApiType = any(), requestRemaster = any())
+                videoPlayRepository.getPlayData(aid = 1L, cid = 2L, preferApiType = any())
             }
             verify { mockPlayer.prepare() }
             verify { mockPlayer.seekTo(120_000L) }
@@ -4568,7 +4558,7 @@ class PlayerViewModelTest {
             every { mockPlayer.duration } returns 600_000L
             markLoadedVideo(5L, 200L)
             updateUiState { it.copy(aid = 5L, cid = 200L) }
-            coEvery { videoPlayRepository.getPlayData(any(), any(), any(), any()) } coAnswers {
+            coEvery { videoPlayRepository.getPlayData(any(), any(), any()) } coAnswers {
                 delay(Long.MAX_VALUE)
                 error("unreachable")
             }

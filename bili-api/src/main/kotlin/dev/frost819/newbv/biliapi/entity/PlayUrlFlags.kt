@@ -13,9 +13,13 @@ object PlayUrlFlags {
     /**
      * 请求智能修复流的标志位。
      *
-     * 文档里写的是 `fnval & 12240`，但 12240 只是网页端整包发送的复合值
-     * （[FNVAL_ALL_DASH] | [FNVAL_REMASTER]）；匿名实测 `16 | 8192` 就能让
-     * `accept_quality` 多出 [REMASTER_QUALITY]，而 `16 | 4096` 不能。
+     * 文档里写作 `fnval & 12240`，即 DASH 位与这一位同时置位（[FNVAL_ALL_DASH] | [FNVAL_REMASTER]）。
+     * 只有番剧接口（Web 的 `/pgc/player/web/v2/playurl`）认这一位：带上之后才下发修复流，未登录的
+     * 请求带上它也返回 `code=0`，`accept_quality` 里也有 [REMASTER_QUALITY]，只是不给流。普通视频
+     * 接口（Web 的 `/x/player/playurl`）不认：带上它一律返回 `-400`，未登录和已登录的大会员账号
+     * 都一样。App 接口（gRPC）不需要它。以上为 2026-12-13 实测。
+     *
+     * 所以不能并进默认请求，由 `VideoPlayRepository` 只在番剧取流、已登录时携带。
      */
     const val FNVAL_REMASTER = 8192
 

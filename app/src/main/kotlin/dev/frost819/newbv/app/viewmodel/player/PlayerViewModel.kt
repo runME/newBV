@@ -1623,9 +1623,9 @@ class PlayerViewModel
          * 是不是番剧看 [epid]，不看 [PlayerUiState.fromSeason]：后者目前恒为 false，
          * 只决定进度上报的类型（番剧沿用按 aid / cid 上报，进度能正确记录）。
          *
-         * 始终请求智能修复流：登录后它与普通流在同一次响应里返回，不增加请求；是否真的带上
-         * 标志位、被服务端拒绝后如何回退由 [VideoPlayRepository] 决定。拿到的修复流只影响
-         * 分辨率列表里有没有「智能修复」这一项，不会被自动选中（见 [pickRemasterProfile]）。
+         * 智能修复流按接口各走各的，都由 [VideoPlayRepository] 处理：番剧取流时请求它，普通视频取流
+         * 不带标志位（见 [requestPlayData]）。拿到的修复流只影响分辨率列表里有没有「智能修复」
+         * 这一项，不会被自动选中（见 [pickRemasterProfile]）。
          */
         private suspend fun fetchPlayData(
             aid: Long,
@@ -1652,8 +1652,9 @@ class PlayerViewModel
          * 番剧分集在普通视频接口上拿不到完整清晰度（DRM 番剧在 Web 接口上直接 -404，
          * App 接口只给到 720P，见 [PlayUrlFlags.DRM_TECH_TYPE_WIDEVINE]）。
          *
-         * 始终请求智能修复流：登录后它与普通流在同一次响应里返回，不增加请求；是否真的带上
-         * 标志位、被服务端拒绝后如何回退由 [VideoPlayRepository] 决定。
+         * 番剧取流始终请求智能修复流：要不要带标志位、被服务端拒绝后如何回退、App 接口下怎么补，
+         * 都由 [VideoPlayRepository] 决定。普通视频取流不带标志位：App 接口在默认请求下就下发
+         * 修复流，Web 接口则一律拒绝带标志位的请求（见 [VideoPlayRepository.getPlayData]）。
          */
         private suspend fun requestPlayData(
             request: PlayDataRequest,
@@ -1681,7 +1682,6 @@ class PlayerViewModel
                     aid = request.aid,
                     cid = request.cid,
                     preferApiType = apiType,
-                    requestRemaster = true,
                 )
             }
 

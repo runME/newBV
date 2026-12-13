@@ -1,5 +1,9 @@
 package dev.frost819.newbv.biliapi.repositories
 
+import bilibili.app.playerunite.v1.PlayViewUniteReply
+import bilibili.app.playerunite.v1.PlayViewUniteReq
+import bilibili.app.playerunite.v1.PlayerGrpcKt
+import bilibili.app.playerunite.v1.playViewUniteReply
 import bilibili.pgc.gateway.player.v2.PlayURLGrpcKt
 import bilibili.pgc.gateway.player.v2.PlayViewReply
 import bilibili.pgc.gateway.player.v2.PlayViewReq
@@ -31,6 +35,8 @@ import dev.frost819.newbv.biliapi.http.entity.video.SegmentBase
 import dev.frost819.newbv.biliapi.http.entity.video.SupportFormat
 import dev.frost819.newbv.biliapi.http.entity.video.VideoMoreInfo
 import dev.frost819.newbv.biliapi.http.entity.video.VideoShot
+import io.grpc.BindableService
+import io.grpc.Status
 import io.grpc.inprocess.InProcessChannelBuilder
 import io.grpc.inprocess.InProcessServerBuilder
 import io.mockk.MockKMatcherScope
@@ -42,6 +48,7 @@ import io.mockk.mockkObject
 import io.mockk.unmockkObject
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
+import kotlinx.coroutines.test.TestResult
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.jupiter.api.AfterEach
@@ -51,13 +58,22 @@ import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertThrows
 import java.io.IOException
 import java.util.concurrent.CopyOnWriteArrayList
+import bilibili.playershared.CodeType as SharedCodeType
+import bilibili.playershared.dashItem as sharedDashItem
+import bilibili.playershared.dashVideo as sharedDashVideo
+import bilibili.playershared.responseUrl as sharedResponseUrl
+import bilibili.playershared.segmentVideo as sharedSegmentVideo
+import bilibili.playershared.stream as sharedStream
+import bilibili.playershared.streamInfo as sharedStreamInfo
+import bilibili.playershared.vodInfo as sharedVodInfo
 
 /**
  * [VideoPlayRepository] 的单元测试。
  *
  * 通过 MockK 模拟 [BiliHttpApi] 单例，验证 Web 路径下的播放数据获取、
  * PGC 播放数据、字幕、心跳、弹幕蒙版、视频截图等功能。
- * gRPC 路径因 [ChannelRepository.defaultChannel] 为 null 而走 stub 为 null 的降级逻辑。
+ * gRPC 路径在通道为 null 时走 stub 为 null 的降级逻辑；取流逻辑（请求了什么、合并了什么）
+ * 用进程内的假服务覆盖，见 [withFakeGrpcServer]。
  */
 class VideoPlayRepositoryUnitTest {
     private lateinit var repository: VideoPlayRepository
@@ -183,11 +199,11 @@ class VideoPlayRepositoryUnitTest {
         }
 
     // ------------------------------------------------------------------
-    // getPlayData - Web（智能修复标志位）
+    // getPlayData - Web（不请求智能修复）
     // ------------------------------------------------------------------
 
     @Test
-    fun `getPlayData Web with requestRemaster sends fnval 12240 when logged in`() =
+    fun `getPlayData Web keeps fnval 4048 even when logged in`() =
         runTest {
             every { BiliHttpApi.sessData } returns "test-sessdata"
             coEvery {
@@ -195,88 +211,38 @@ class VideoPlayRepositoryUnitTest {
             } returns
                 BiliResponse(code = 0, message = "", data = fakePlayUrlDataWithDash())
 
-            repository.getPlayData(aid = AID, cid = CID, preferApiType = ApiType.Web, requestRemaster = true)
+            repository.getPlayData(aid = AID, cid = CID, preferApiType = ApiType.Web)
 
+            // 普通视频接口带上修复标志位一律 -400，登录了也不带；番剧分集的修复流从番剧接口取
             coVerify(exactly = 1) {
-                BiliHttpApi.getVideoPlayUrl(av = eq(AID), cid = eq(CID), fnval = eq(12240), qn = eq(127))
-            }
-        }
-
-    @Test
-    fun `getPlayData Web with requestRemaster skips the flag when not logged in`() =
-        runTest {
-            every { BiliHttpApi.sessData } returns ""
-            coEvery {
-                BiliHttpApi.getVideoPlayUrl(any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any())
-            } returns
-                BiliResponse(code = 0, message = "", data = fakePlayUrlDataWithDash())
-
-            repository.getPlayData(aid = AID, cid = CID, preferApiType = ApiType.Web, requestRemaster = true)
-
-            // 匿名带标志位必然 -400，没有重试价值：直接发普通请求
-            coVerify(exactly = 1) { BiliHttpApi.getVideoPlayUrl(any(), any(), any(), qn = any(), fnval = eq(4048)) }
-            coVerify(exactly = 0) { BiliHttpApi.getVideoPlayUrl(any(), any(), any(), qn = any(), fnval = eq(12240)) }
-        }
-
-    @Test
-    fun `getPlayData Web falls back to fnval 4048 after the server rejects the flag`() =
-        runTest {
-            every { BiliHttpApi.sessData } returns "test-sessdata"
-            coEvery {
-                BiliHttpApi.getVideoPlayUrl(any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any())
-            } returnsMany
-                listOf(
-                    BiliResponse(code = -400, message = "请求错误", data = null),
-                    BiliResponse(code = 0, message = "", data = fakePlayUrlDataWithDash()),
+                BiliHttpApi.getVideoPlayUrl(
+                    eq(AID),
+                    any(),
+                    eq(CID),
+                    eq(127),
+                    eq(4048),
+                    any(),
+                    any(),
+                    any(),
+                    any(),
+                    any(),
+                    any(),
                 )
-
-            val result =
-                repository.getPlayData(
-                    aid = AID,
-                    cid = CID,
-                    preferApiType = ApiType.Web,
-                    requestRemaster = true,
-                )
-
-            assertThat(result.dashVideos).hasSize(1)
-            coVerify(exactly = 1) { BiliHttpApi.getVideoPlayUrl(any(), any(), any(), qn = any(), fnval = eq(12240)) }
-            coVerify(exactly = 1) { BiliHttpApi.getVideoPlayUrl(any(), any(), any(), qn = any(), fnval = eq(4048)) }
-        }
-
-    @Test
-    fun `getPlayData Web remembers the rejected flag and stops sending it`() =
-        runTest {
-            every { BiliHttpApi.sessData } returns "test-sessdata"
-            val ok = BiliResponse(code = 0, message = "", data = fakePlayUrlDataWithDash())
-            coEvery {
-                BiliHttpApi.getVideoPlayUrl(any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any())
-            } returnsMany
-                listOf(BiliResponse(code = -400, message = "请求错误", data = null), ok, ok)
-
-            // 第二个视频仍然请求智能修复：服务端已经拒绝过，不该再发一次注定失败的请求
-            repository.getPlayData(aid = AID, cid = CID, preferApiType = ApiType.Web, requestRemaster = true)
-            repository.getPlayData(aid = AID + 1, cid = CID, preferApiType = ApiType.Web, requestRemaster = true)
-
-            coVerify(exactly = 1) { BiliHttpApi.getVideoPlayUrl(any(), any(), any(), qn = any(), fnval = eq(12240)) }
-            coVerify(exactly = 2) { BiliHttpApi.getVideoPlayUrl(any(), any(), any(), qn = any(), fnval = eq(4048)) }
-        }
-
-    @Test
-    fun `getPlayData Web does not retry when the flagged request hits risk control`() =
-        runTest {
-            every { BiliHttpApi.sessData } returns "test-sessdata"
-            coEvery {
-                BiliHttpApi.getVideoPlayUrl(any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any())
-            } returns
-                BiliResponse(code = -352, message = "risk control", data = null)
-
-            assertThrows<RiskControlException> {
-                repository.getPlayData(aid = AID, cid = CID, preferApiType = ApiType.Web, requestRemaster = true)
             }
-
-            // 风控换成普通请求也好不了，重发只会放大风控
-            coVerify(exactly = 1) {
-                BiliHttpApi.getVideoPlayUrl(any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any())
+            coVerify(exactly = 0) {
+                BiliHttpApi.getVideoPlayUrl(
+                    any(),
+                    any(),
+                    any(),
+                    any(),
+                    eq(12240),
+                    any(),
+                    any(),
+                    any(),
+                    any(),
+                    any(),
+                    any(),
+                )
             }
         }
 
@@ -302,6 +268,29 @@ class VideoPlayRepositoryUnitTest {
         runTest {
             assertThrows<IllegalStateException> {
                 repository.getPlayData(aid = AID, cid = CID, preferApiType = ApiType.App)
+            }
+        }
+
+    // ------------------------------------------------------------------
+    // getPlayData - App（gRPC 走进程内假服务）
+    // ------------------------------------------------------------------
+
+    @Test
+    fun `getPlayData App requests fnval 4048 and returns the remaster stream delivered without the flag`() =
+        withFakePlayerServer({ request -> uniteReply(request.vod.preferCodecType) }) { channelRepository, unite ->
+            val result = appRepository(channelRepository).getPlayData(aid = AID, cid = CID, preferApiType = ApiType.App)
+
+            // App 普通视频接口在默认请求下就下发修复流
+            assertThat(result.remasters()).containsExactly("7:remaster-avc.m4s", "12:remaster-hevc.m4s")
+            assertThat(
+                result.regularVideos.map { "${it.quality}:${it.codecId}" },
+            ).containsExactly("64:7", "64:12", "64:13")
+            // 三种编码各请求一次，都是不带标志位的普通请求
+            assertThat(unite.requests).hasSize(3)
+            unite.requests.forEach { request ->
+                assertThat(request.vod.aid).isEqualTo(AID)
+                assertThat(request.vod.cid).isEqualTo(CID)
+                assertThat(request.vod.fnval).isEqualTo(4048)
             }
         }
 
@@ -430,6 +419,95 @@ class VideoPlayRepositoryUnitTest {
                     any(),
                 )
             }
+        }
+
+    @Test
+    fun `getPgcPlayData Web with requestRemaster skips the flag when not logged in`() =
+        runTest {
+            every { BiliHttpApi.sessData } returns ""
+            stubPgcPlayUrlV2(ok(fakePlayUrlV2Data()))
+
+            repository.getPgcPlayData(
+                aid = AID,
+                cid = CID,
+                epid = EPID,
+                preferApiType = ApiType.Web,
+                requestRemaster = true,
+            )
+
+            // 匿名带上标志位也拿不到可播放的修复流：直接发普通请求
+            coVerify(exactly = 1) { pgcPlayUrlCallWithFnval(4048) }
+            coVerify(exactly = 0) { pgcPlayUrlCallWithFnval(12240) }
+        }
+
+    @Test
+    fun `getPgcPlayData Web falls back to fnval 4048 after the server rejects the flag`() =
+        runTest {
+            every { BiliHttpApi.sessData } returns "test-sessdata"
+            stubPgcPlayUrlV2(BiliResponse(code = -400, message = "请求错误", data = null), ok(fakePlayUrlV2Data()))
+
+            val result =
+                repository.getPgcPlayData(
+                    aid = AID,
+                    cid = CID,
+                    epid = EPID,
+                    preferApiType = ApiType.Web,
+                    requestRemaster = true,
+                )
+
+            assertThat(result.dashVideos).hasSize(1)
+            coVerify(exactly = 1) { pgcPlayUrlCallWithFnval(12240) }
+            coVerify(exactly = 1) { pgcPlayUrlCallWithFnval(4048) }
+        }
+
+    @Test
+    fun `getPgcPlayData Web remembers the rejected flag and stops sending it`() =
+        runTest {
+            every { BiliHttpApi.sessData } returns "test-sessdata"
+            stubPgcPlayUrlV2(
+                BiliResponse(code = -400, message = "请求错误", data = null),
+                ok(fakePlayUrlV2Data()),
+                ok(fakePlayUrlV2Data()),
+            )
+
+            // 第二集仍然请求智能修复：服务端已经拒绝过，不该再发一次注定失败的请求
+            repository.getPgcPlayData(
+                aid = AID,
+                cid = CID,
+                epid = EPID,
+                preferApiType = ApiType.Web,
+                requestRemaster = true,
+            )
+            repository.getPgcPlayData(
+                aid = AID,
+                cid = CID,
+                epid = EPID + 1,
+                preferApiType = ApiType.Web,
+                requestRemaster = true,
+            )
+
+            coVerify(exactly = 1) { pgcPlayUrlCallWithFnval(12240) }
+            coVerify(exactly = 2) { pgcPlayUrlCallWithFnval(4048) }
+        }
+
+    @Test
+    fun `getPgcPlayData Web does not retry when the flagged request hits risk control`() =
+        runTest {
+            every { BiliHttpApi.sessData } returns "test-sessdata"
+            stubPgcPlayUrlV2(BiliResponse(code = -352, message = "risk control", data = null))
+
+            assertThrows<RiskControlException> {
+                repository.getPgcPlayData(
+                    aid = AID,
+                    cid = CID,
+                    epid = EPID,
+                    preferApiType = ApiType.Web,
+                    requestRemaster = true,
+                )
+            }
+
+            // 风控换成普通请求也好不了，重发只会放大风控
+            verifyPgcPlayUrlCalls(times = 1)
         }
 
     // ------------------------------------------------------------------
@@ -607,6 +685,174 @@ class VideoPlayRepositoryUnitTest {
 
             assertThat(result.dashVideos.single().baseUrl).isEqualTo("https://app.example.com/video-112.m4s")
             verifyPgcPlayUrlCalls(times = 0)
+        }
+
+    // ------------------------------------------------------------------
+    // getPgcPlayData - App（补智能修复流；gRPC 走进程内假服务）
+    // ------------------------------------------------------------------
+
+    @Test
+    fun `getPgcPlayData App supplements the remaster stream from PlayViewUnite`() =
+        withFakePlayServers(
+            // 番剧接口报了最高画质 100，却只下发 720P / 480P / 360P
+            pgcReply(topQuality = 100),
+            { request -> uniteReply(request.vod.preferCodecType) },
+        ) { channelRepository, pgc, unite ->
+            val result = requestPgcRemaster(channelRepository)
+
+            assertThat(result.remasters()).containsExactly("7:remaster-avc.m4s", "12:remaster-hevc.m4s")
+            // 普通流、音频、编码表里番剧接口给的部分都原样保留
+            assertThat(result.regularVideos.map { it.baseUrl }).containsExactlyElementsIn(pgcVideoUrls)
+            assertThat(result.dashAudios.map { it.baseUrl }).containsExactly("https://cdn.test/pgc/audio.m4s")
+            assertThat(result.codec[100]).containsExactly("avc1", "hev1")
+            assertThat(result.codec[64]).containsExactly("avc1")
+            assertThat(result.needPay).isFalse()
+            assertThat(result.urlSignedBy).isEqualTo(ApiType.App)
+            assertThat(pgc.requests).hasSize(3)
+            // 三种编码各向普通视频接口请求一次，要的是同一集，不带标志位
+            assertThat(unite.requests).hasSize(3)
+            unite.requests.forEach { request ->
+                assertThat(request.vod.aid).isEqualTo(AID)
+                assertThat(request.vod.cid).isEqualTo(CID)
+                assertThat(request.vod.fnval).isEqualTo(4048)
+            }
+        }
+
+    @Test
+    fun `getPgcPlayData App does not call PlayViewUnite when the pgc reply does not report quality 100`() =
+        withFakePlayServers(
+            pgcReply(topQuality = 64),
+            { request -> uniteReply(request.vod.preferCodecType) },
+        ) { channelRepository, _, unite ->
+            val result = requestPgcRemaster(channelRepository)
+
+            assertThat(result.remasterVideos).isEmpty()
+            assertThat(unite.requests).isEmpty()
+        }
+
+    @Test
+    fun `getPgcPlayData App does not call PlayViewUnite when the caller does not request remaster`() =
+        withFakePlayServers(
+            pgcReply(topQuality = 100),
+            { request -> uniteReply(request.vod.preferCodecType) },
+        ) { channelRepository, _, unite ->
+            fetchPgcFromApp(channelRepository)
+
+            assertThat(unite.requests).isEmpty()
+        }
+
+    @Test
+    fun `getPgcPlayData App does not call PlayViewUnite without aid or cid`() =
+        withFakePlayServers(
+            pgcReply(topQuality = 100),
+            { request -> uniteReply(request.vod.preferCodecType) },
+        ) { channelRepository, _, unite ->
+            val repository = appRepository(channelRepository)
+            repository.getPgcPlayData(
+                aid = null,
+                cid = CID,
+                epid = EPID,
+                preferApiType = ApiType.App,
+                requestRemaster = true,
+            )
+            repository.getPgcPlayData(
+                aid = AID,
+                cid = null,
+                epid = EPID,
+                preferApiType = ApiType.App,
+                requestRemaster = true,
+            )
+
+            // 普通视频接口只认 aid + cid，缺一个就没法请求
+            assertThat(unite.requests).isEmpty()
+        }
+
+    @Test
+    fun `getPgcPlayData App does not call PlayViewUnite when the pgc reply already delivers the remaster stream`() =
+        withFakePlayServers(
+            pgcReply(topQuality = 100, withRemaster = true),
+            { request -> uniteReply(request.vod.preferCodecType) },
+        ) { channelRepository, _, unite ->
+            val result = requestPgcRemaster(channelRepository)
+
+            assertThat(result.remasters()).containsExactly("7:pgc/remaster.m4s")
+            assertThat(unite.requests).isEmpty()
+        }
+
+    @Test
+    fun `getPgcPlayData App keeps the pgc result when PlayViewUnite fails`() =
+        withFakePlayServers(
+            pgcReply(topQuality = 100),
+            { throw Status.UNAVAILABLE.asException() },
+        ) { channelRepository, _, unite ->
+            val result = requestPgcRemaster(channelRepository)
+
+            // 补不到修复流不影响播放：番剧接口的结果原样返回
+            assertThat(result.dashVideos.map { it.baseUrl }).containsExactlyElementsIn(pgcVideoUrls)
+            assertThat(result.dashAudios).hasSize(1)
+            assertThat(result.urlSignedBy).isEqualTo(ApiType.App)
+            assertThat(unite.requests).hasSize(3)
+        }
+
+    @Test
+    fun `getPgcPlayData App keeps the other codecs when only some PlayViewUnite requests fail`() =
+        withFakePlayServers(
+            pgcReply(topQuality = 100),
+            { request ->
+                // 实测 HEVC 的修复流是有的；这里让 AVC 那一次失败，验证失败只少一种编码
+                if (request.vod.preferCodecType == SharedCodeType.CODE264) throw Status.UNAVAILABLE.asException()
+                uniteReply(request.vod.preferCodecType)
+            },
+        ) { channelRepository, _, unite ->
+            val result = requestPgcRemaster(channelRepository)
+
+            assertThat(result.remasters()).containsExactly("12:remaster-hevc.m4s")
+            assertThat(result.codec[100]).containsExactly("hev1")
+        }
+
+    @Test
+    fun `getPgcPlayData App ignores a remaster stream that has no address`() =
+        withFakePlayServers(
+            pgcReply(topQuality = 100),
+            { request -> uniteReply(request.vod.preferCodecType, remasterUrl = "") },
+        ) { channelRepository, _, unite ->
+            val result = requestPgcRemaster(channelRepository)
+
+            assertThat(result.remasterVideos).isEmpty()
+            // 普通视频接口的普通流不能跟着并进来
+            assertThat(result.dashVideos.map { it.baseUrl }).containsExactlyElementsIn(pgcVideoUrls)
+            assertThat(result.codec.keys).doesNotContain(100)
+        }
+
+    @Test
+    fun `getPgcPlayData App does not take the preview stream as remaster`() =
+        withFakePlayServers(
+            pgcReply(topQuality = 100),
+            { unitePreviewReply() },
+        ) { channelRepository, _, unite ->
+            val result = requestPgcRemaster(channelRepository)
+
+            // 试看流不是 DASH，不能当修复流用；试看状态仍以番剧接口的为准
+            assertThat(result.remasterVideos).isEmpty()
+            assertThat(result.needPay).isFalse()
+            assertThat(result.dashVideos.map { it.baseUrl }).containsExactlyElementsIn(pgcVideoUrls)
+        }
+
+    @Test
+    fun `getPgcPlayData App does not supplement a result borrowed from the web api`() =
+        withFakePlayServers(
+            // DRM 番剧：App 只给到 720P，借 Web 取到更高的清晰度后，结果换成 Web 签发的
+            pgcReply(topQuality = 100, drm = true),
+            { request -> uniteReply(request.vod.preferCodecType) },
+        ) { channelRepository, _, unite ->
+            every { BiliHttpApi.sessData } returns "test-sessdata"
+            stubPgcPlayUrlV2(ok(fakePlayUrlV2Data()))
+
+            val result = requestPgcRemaster(channelRepository)
+
+            assertThat(result.urlSignedBy).isEqualTo(ApiType.Web)
+            // App 签发的修复流并进 Web 签发的结果，拉流时请求头对不上，不去补
+            assertThat(unite.requests).isEmpty()
         }
 
     // ------------------------------------------------------------------
@@ -1627,6 +1873,137 @@ class VideoPlayRepositoryUnitTest {
             business = playViewBusinessInfo { isDrm = drm }
         }
 
+    /**
+     * 番剧接口（gRPC `PlayView`）的应答：`video_info.quality` 报 [topQuality]，下发 720P / 480P / 360P 的
+     * AVC 流；[withRemaster] 为 true 时多一条修复流。
+     */
+    private fun pgcReply(
+        topQuality: Int,
+        withRemaster: Boolean = false,
+        drm: Boolean = false,
+    ): PlayViewReply =
+        playViewReply {
+            videoInfo =
+                videoInfo {
+                    quality = topQuality
+                    (if (withRemaster) listOf(100, 64, 32, 16) else listOf(64, 32, 16)).forEach { q ->
+                        streamList +=
+                            stream {
+                                info = streamInfo { quality = q }
+                                dashVideo =
+                                    dashVideo {
+                                        baseUrl =
+                                            "https://cdn.test/pgc/" + (if (q == 100) "remaster" else "video-$q") +
+                                            ".m4s"
+                                        bandwidth = 1_000_000
+                                        codecid = 7
+                                        width = 1280
+                                        height = 720
+                                        frameRate = "30"
+                                    }
+                            }
+                    }
+                    dashAudio +=
+                        dashItem {
+                            id = 30280
+                            baseUrl = "https://cdn.test/pgc/audio.m4s"
+                            bandwidth = 500_000
+                        }
+                }
+            business =
+                playViewBusinessInfo {
+                    isPreview = false
+                    isDrm = drm
+                }
+        }
+
+    /** 番剧接口下发的三条普通流的地址。 */
+    private val pgcVideoUrls =
+        listOf(
+            "https://cdn.test/pgc/video-64.m4s",
+            "https://cdn.test/pgc/video-32.m4s",
+            "https://cdn.test/pgc/video-16.m4s",
+        )
+
+    /**
+     * 普通视频接口（gRPC `PlayViewUnite`）对番剧分集的应答，按实测的行为构造：
+     * 修复流在 AVC 的请求里是 AVC、在 HEVC 和 AV1 的请求里是 HEVC；普通流是请求的那一种编码。
+     */
+    private fun uniteReply(
+        codec: SharedCodeType,
+        remasterUrl: String =
+            "https://cdn.test/remaster-" +
+                (if (codec == SharedCodeType.CODE264) "avc" else "hevc") +
+                ".m4s",
+    ): PlayViewUniteReply {
+        val regularCodec =
+            when (codec) {
+                SharedCodeType.CODE264 -> 7
+                SharedCodeType.CODE265 -> 12
+                SharedCodeType.CODEAV1 -> 13
+                else -> 0
+            }
+        return playViewUniteReply {
+            vodInfo =
+                sharedVodInfo {
+                    streamList +=
+                        sharedStream {
+                            streamInfo = sharedStreamInfo { quality = 100 }
+                            dashVideo =
+                                sharedDashVideo {
+                                    baseUrl = remasterUrl
+                                    bandwidth = 900_000
+                                    codecid = if (codec == SharedCodeType.CODE264) 7 else 12
+                                    width = 720
+                                    height = 576
+                                }
+                        }
+                    streamList +=
+                        sharedStream {
+                            streamInfo = sharedStreamInfo { quality = 64 }
+                            dashVideo =
+                                sharedDashVideo {
+                                    baseUrl = "https://cdn.test/unite/video-$regularCodec.m4s"
+                                    bandwidth = 800_000
+                                    codecid = regularCodec
+                                    width = 1280
+                                    height = 720
+                                }
+                        }
+                    dashAudio +=
+                        sharedDashItem {
+                            id = 30280
+                            baseUrl = "https://cdn.test/unite/audio.m4s"
+                            bandwidth = 500_000
+                        }
+                }
+        }
+    }
+
+    /** 普通视频接口只给试看流（`segmentVideo`）时的应答：不是 DASH，不能当修复流用。 */
+    private fun unitePreviewReply(): PlayViewUniteReply =
+        playViewUniteReply {
+            vodInfo =
+                sharedVodInfo {
+                    streamList +=
+                        sharedStream {
+                            streamInfo = sharedStreamInfo { quality = 100 }
+                            segmentVideo =
+                                sharedSegmentVideo {
+                                    segment +=
+                                        sharedResponseUrl {
+                                            url = "https://cdn.test/unite/preview.mp4"
+                                            backupUrl += "https://cdn.test/unite/preview-backup.mp4"
+                                        }
+                                }
+                        }
+                }
+        }
+
+    /** 修复流一览：「编码:地址的主机之后那段」，用来同时核对编码和地址。 */
+    private fun PlayData.remasters(): List<String> =
+        remasterVideos.map { "${it.codecId}:${it.baseUrl.removePrefix("https://cdn.test/")}" }
+
     /** 进程内的 PGC PlayView 假服务：记录收到的请求，每次都返回同一个响应。 */
     private class FakePgcPlayUrlServer(
         private val reply: PlayViewReply,
@@ -1639,28 +2016,98 @@ class VideoPlayRepositoryUnitTest {
         }
     }
 
-    /** 起一个进程内的 PlayView 假服务，并把仓库的 gRPC channel 指向它。 */
+    /** 进程内的 PlayViewUnite 假服务：记录收到的请求，按请求的编码给出应答。 */
+    private class FakePlayerServer(
+        private val respond: suspend (PlayViewUniteReq) -> PlayViewUniteReply,
+    ) : PlayerGrpcKt.PlayerCoroutineImplBase() {
+        val requests = CopyOnWriteArrayList<PlayViewUniteReq>()
+
+        override suspend fun playViewUnite(request: PlayViewUniteReq): PlayViewUniteReply {
+            requests += request
+            return respond(request)
+        }
+    }
+
+    /** 起一个进程内的 gRPC 假服务，并把仓库的 gRPC channel 指向它。 */
+    private fun withFakeGrpcServer(
+        vararg services: BindableService,
+        block: suspend (ChannelRepository) -> Unit,
+    ): TestResult =
+        runTest {
+            val serverName = "play-url-${System.nanoTime()}"
+            val server =
+                InProcessServerBuilder
+                    .forName(serverName)
+                    .directExecutor()
+                    .apply { services.forEach { addService(it) } }
+                    .build()
+                    .start()
+            val channel = InProcessChannelBuilder.forName(serverName).directExecutor().build()
+            try {
+                val channelRepository = mockk<ChannelRepository>()
+                every { channelRepository.requireDefaultChannel() } returns channel
+                block(channelRepository)
+            } finally {
+                channel.shutdownNow()
+                server.shutdownNow()
+            }
+        }
+
+    /** 只起番剧 PlayView 假服务，并把仓库的 gRPC channel 指向它。 */
     private fun withFakePgcServer(
         reply: PlayViewReply,
         block: suspend (ChannelRepository, FakePgcPlayUrlServer) -> Unit,
-    ) = runTest {
-        val serverName = "pgc-play-url-${System.nanoTime()}"
+    ): TestResult {
         val service = FakePgcPlayUrlServer(reply)
-        val server =
-            InProcessServerBuilder
-                .forName(serverName)
-                .directExecutor()
-                .addService(service)
-                .build()
-                .start()
-        val channel = InProcessChannelBuilder.forName(serverName).directExecutor().build()
-        try {
-            val channelRepository = mockk<ChannelRepository>()
-            every { channelRepository.requireDefaultChannel() } returns channel
-            block(channelRepository, service)
-        } finally {
-            channel.shutdownNow()
-            server.shutdownNow()
+        return withFakeGrpcServer(service) { channelRepository -> block(channelRepository, service) }
+    }
+
+    /** 只起普通视频 PlayViewUnite 假服务，并把仓库的 gRPC channel 指向它。 */
+    private fun withFakePlayerServer(
+        respond: suspend (PlayViewUniteReq) -> PlayViewUniteReply,
+        block: suspend (ChannelRepository, FakePlayerServer) -> Unit,
+    ): TestResult {
+        val service = FakePlayerServer(respond)
+        return withFakeGrpcServer(service) { channelRepository -> block(channelRepository, service) }
+    }
+
+    /** 番剧 PlayView 与普通视频 PlayViewUnite 两个假服务一起起，并把仓库的 gRPC channel 指向它们。 */
+    private fun withFakePlayServers(
+        pgcPlayViewReply: PlayViewReply,
+        respond: suspend (PlayViewUniteReq) -> PlayViewUniteReply,
+        block: suspend (ChannelRepository, FakePgcPlayUrlServer, FakePlayerServer) -> Unit,
+    ): TestResult {
+        val pgcServer = FakePgcPlayUrlServer(pgcPlayViewReply)
+        val uniteServer = FakePlayerServer(respond)
+        return withFakeGrpcServer(pgcServer, uniteServer) { channelRepository ->
+            block(channelRepository, pgcServer, uniteServer)
         }
     }
+
+    /** 用 App 接口取一次番剧播放数据，并请求智能修复流。 */
+    private suspend fun requestPgcRemaster(channelRepository: ChannelRepository): PlayData =
+        appRepository(channelRepository).getPgcPlayData(
+            aid = AID,
+            cid = CID,
+            epid = EPID,
+            preferApiType = ApiType.App,
+            requestRemaster = true,
+        )
+
+    /** 对 `/pgc/player/web/v2/playurl` 的一次调用，除 `fnval` 外的实参全部匹配任意值。 */
+    private suspend fun MockKMatcherScope.pgcPlayUrlCallWithFnval(fnval: Int): BiliResponse<PlayUrlV2Data> =
+        BiliHttpApi.getPgcVideoPlayUrlV2(
+            any(),
+            any(),
+            any(),
+            any(),
+            any(),
+            eq(fnval),
+            any(),
+            any(),
+            any(),
+            any(),
+            any(),
+            any(),
+        )
 }
