@@ -13,7 +13,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.layout.layout
@@ -26,8 +26,12 @@ import dev.frost819.newbv.app.util.SpriteFrame
 import dev.frost819.newbv.app.util.VideoShotImageCache
 import dev.frost819.newbv.app.util.getSpriteFrame
 import dev.frost819.newbv.biliapi.entity.video.VideoShot
+import dev.frost819.newbv.core.log.Loggers
+import dev.frost819.newbv.core.util.onFailureExceptCancellation
 import kotlinx.coroutines.delay
 import kotlin.math.roundToInt
+
+private val logger = Loggers.get("VideoShot")
 
 /**
  * Seek 缩略图预览。
@@ -56,7 +60,12 @@ fun VideoShot(
     Box(modifier = modifier.fillMaxWidth()) {
         LaunchedEffect(position) {
             delay(16)
-            spriteFrame = videoShot.getSpriteFrame(position.toInt() / 1000, imageCache)
+            // 取不到帧（这张雪碧图没下载到、数据对不上）就清掉上一帧：停着一张和目标时刻对不上的图，比没有更糟。
+            // 这里跑在组合的协程里，抛出去的异常会让整个应用崩溃，所以一律落成 null
+            spriteFrame =
+                runCatching { videoShot.getSpriteFrame(position.toInt() / 1000, imageCache) }
+                    .onFailureExceptCancellation { logger.warn(it) { "resolve seek preview frame failed" } }
+                    .getOrNull()
         }
 
         spriteFrame?.let { frame ->
@@ -95,20 +104,20 @@ fun VideoShot(
 }
 
 /**
- * 渲染 sprite sheet 中的单个帧。
+ * 渲染一帧预览缩略图。
  *
- * 使用 [drawWithCache] + [drawImage] 直接从大图中绘制子区域，
- * 零像素拷贝。帧高度固定 100dp，宽度按宽高比自适应。
+ * [spriteFrame] 只带目标格的位图（见 [getSpriteFrame]），整格画出来即可。
+ * 帧高度固定 100dp，宽度按宽高比自适应。
  *
  * @param modifier 修饰符
- * @param spriteFrame 帧信息（包含 sprite sheet 和子矩形区域）
+ * @param spriteFrame 要显示的那一帧
  */
 @Composable
 fun VideoShotImage(
     modifier: Modifier = Modifier,
     spriteFrame: SpriteFrame,
 ) {
-    val aspectRatio = spriteFrame.srcRect.width.toFloat() / spriteFrame.srcRect.height
+    val aspectRatio = spriteFrame.frame.width.toFloat() / spriteFrame.frame.height
 
     Spacer(
         modifier =
@@ -117,16 +126,12 @@ fun VideoShotImage(
                 .aspectRatio(aspectRatio)
                 .shadow(4.dp, MaterialTheme.shapes.large)
                 .clip(MaterialTheme.shapes.large)
-                .drawWithCache {
-                    onDrawBehind {
-                        drawImage(
-                            image = spriteFrame.spriteSheet,
-                            srcOffset = spriteFrame.srcRect.topLeft,
-                            srcSize = spriteFrame.srcRect.size,
-                            dstSize = IntSize(size.width.roundToInt(), size.height.roundToInt()),
-                            filterQuality = FilterQuality.Low,
-                        )
-                    }
+                .drawBehind {
+                    drawImage(
+                        image = spriteFrame.frame,
+                        dstSize = IntSize(size.width.roundToInt(), size.height.roundToInt()),
+                        filterQuality = FilterQuality.Low,
+                    )
                 },
     )
 }
