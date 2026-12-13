@@ -4,6 +4,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dev.frost819.newbv.app.data.AccountRepositoryImpl
+import dev.frost819.newbv.biliapi.entity.login.QrLoginData
 import dev.frost819.newbv.biliapi.entity.login.QrLoginState
 import dev.frost819.newbv.biliapi.entity.login.WebCookies
 import dev.frost819.newbv.biliapi.repositories.LoginRepository
@@ -16,6 +17,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeout
 import javax.inject.Inject
 
 /**
@@ -57,8 +59,8 @@ class LoginViewModel
         private val _uiState = MutableStateFlow(QrLoginUiState())
         val uiState: StateFlow<QrLoginUiState> = _uiState.asStateFlow()
 
-        /** 轮询协程 Job，用于取消轮询。 */
-        private var pollingJob: Job? = null
+        /** 登录流程（请求二维码、轮询扫码状态）所在的协程；重新请求或离开页面时整个取消。 */
+        private var loginJob: Job? = null
 
         /**
          * 请求 TV QR 二维码。
@@ -66,28 +68,7 @@ class LoginViewModel
          * 调用 App 接口获取二维码 URL 和 authCode，启动轮询。
          */
         fun requestAppQrCode() {
-            cancelPolling()
-            _uiState.update { it.copy(state = QrLoginState.RequestingQRCode, errorMessage = "") }
-            viewModelScope.launch {
-                runCatching {
-                    val qrData = loginRepository.requestAppQrLogin()
-                    _uiState.update {
-                        it.copy(
-                            state = QrLoginState.WaitingForScan,
-                            qrUrl = qrData.url,
-                        )
-                    }
-                    startPolling(qrData.key, isAppQr = true)
-                }.onFailureExceptCancellation { error ->
-                    logger.error(error) { "Failed to request app QR code" }
-                    _uiState.update {
-                        it.copy(
-                            state = QrLoginState.Error,
-                            errorMessage = error.message ?: "请求二维码失败",
-                        )
-                    }
-                }
-            }
+            requestQrCode(isAppQr = true) { loginRepository.requestAppQrLogin() }
         }
 
         /**
@@ -96,86 +77,81 @@ class LoginViewModel
          * 调用 Web 接口获取二维码 URL 和 qrcodeKey，启动轮询。
          */
         fun requestWebQrCode() {
+            requestQrCode(isAppQr = false) { loginRepository.requestWebQrLogin() }
+        }
+
+        /**
+         * 请求二维码并开始轮询。
+         *
+         * 请求和随后的轮询在同一个协程里：连按两下时，上一次的请求连同它的轮询一起被取消，
+         * 不会留下两套轮询各自把登录结果写一遍。
+         *
+         * @param isAppQr 是否为 TV QR（App 接口）
+         * @param request 请求二维码
+         */
+        private fun requestQrCode(
+            isAppQr: Boolean,
+            request: suspend () -> QrLoginData,
+        ) {
             cancelPolling()
             _uiState.update { it.copy(state = QrLoginState.RequestingQRCode, errorMessage = "") }
-            viewModelScope.launch {
-                runCatching {
-                    val qrData = loginRepository.requestWebQrLogin()
+            loginJob =
+                viewModelScope.launch {
+                    val qrData =
+                        runCatching {
+                            withTimeout(REQUEST_TIMEOUT_MS) { request() }
+                        }.onFailureExceptCancellation { error ->
+                            logger.error(error) { "Failed to request QR code" }
+                            _uiState.update {
+                                it.copy(
+                                    state = QrLoginState.Error,
+                                    errorMessage = error.message ?: "请求二维码失败",
+                                )
+                            }
+                        }.getOrNull() ?: return@launch
+
                     _uiState.update {
                         it.copy(
                             state = QrLoginState.WaitingForScan,
                             qrUrl = qrData.url,
                         )
                     }
-                    startPolling(qrData.key, isAppQr = false)
-                }.onFailureExceptCancellation { error ->
-                    logger.error(error) { "Failed to request web QR code" }
-                    _uiState.update {
-                        it.copy(
-                            state = QrLoginState.Error,
-                            errorMessage = error.message ?: "请求二维码失败",
-                        )
-                    }
+                    pollLoginState(key = qrData.key, isAppQr = isAppQr)
                 }
-            }
         }
 
         /**
-         * 启动轮询检查扫码状态。
+         * 轮询扫码状态，直到成功、过期或出错。
          *
-         * 每 1 秒轮询一次，根据返回状态更新 UI。
-         * Success 时自动取消轮询并保存登录凭证。
+         * 每 [POLL_INTERVAL_MS] 查一次。网络抖一下不该让已经等了半分钟的用户从头再来：
+         * 连续失败 [MAX_POLL_FAILURES] 次才判定网络异常并停下来。
          *
-         * @param key 二维码 key（WebQR 为 qrcodeKey，AppQR 为 authCode）。
-         * @param isAppQr 是否为 TV QR（App 接口）。
+         * @param key 二维码 key（WebQR 为 qrcodeKey，AppQR 为 authCode）
+         * @param isAppQr 是否为 TV QR（App 接口）
          */
-        private fun startPolling(
+        private suspend fun pollLoginState(
             key: String,
             isAppQr: Boolean,
         ) {
-            pollingJob =
-                viewModelScope.launch {
-                    while (true) {
-                        delay(1000)
-                        runCatching {
-                            if (isAppQr) {
-                                loginRepository.checkAppQrLoginState(key)
-                            } else {
-                                loginRepository.checkWebQrLoginState(key)
+            var failures = 0
+            while (true) {
+                delay(POLL_INTERVAL_MS)
+                var gaveUp = false
+                val result =
+                    runCatching {
+                        if (isAppQr) {
+                            loginRepository.checkAppQrLoginState(key)
+                        } else {
+                            loginRepository.checkWebQrLoginState(key)
+                        }
+                    }.onFailureExceptCancellation { error ->
+                        failures++
+                        if (failures < MAX_POLL_FAILURES) {
+                            logger.warn(error) {
+                                "Failed to check QR login state ($failures/$MAX_POLL_FAILURES), will retry"
                             }
-                        }.onSuccess { result ->
-                            when (result.state) {
-                                QrLoginState.WaitingForScan,
-                                QrLoginState.WaitingForConfirm,
-                                -> {
-                                    _uiState.update { it.copy(state = result.state) }
-                                }
-
-                                QrLoginState.Expired -> {
-                                    _uiState.update { it.copy(state = QrLoginState.Expired) }
-                                    cancelPolling()
-                                }
-
-                                QrLoginState.Success -> {
-                                    handleLoginSuccess(result.cookies, result.accessToken, result.refreshToken)
-                                    cancelPolling()
-                                }
-
-                                QrLoginState.Error -> {
-                                    _uiState.update {
-                                        it.copy(
-                                            state = QrLoginState.Error,
-                                            errorMessage = result.message.ifBlank { "登录失败，请稍后重试" },
-                                        )
-                                    }
-                                    cancelPolling()
-                                }
-
-                                else -> {
-                                    logger.warn { "Unknown QR login state: ${result.state}" }
-                                }
-                            }
-                        }.onFailureExceptCancellation { error ->
+                        } else {
+                            gaveUp = true
                             logger.error(error) { "Failed to check QR login state" }
                             _uiState.update {
                                 it.copy(
@@ -183,10 +159,43 @@ class LoginViewModel
                                     errorMessage = error.message ?: "检查登录状态失败",
                                 )
                             }
-                            cancelPolling()
                         }
+                    }.getOrNull()
+                if (gaveUp) return
+                val checked = result ?: continue
+
+                when (checked.state) {
+                    QrLoginState.WaitingForScan,
+                    QrLoginState.WaitingForConfirm,
+                    -> {
+                        _uiState.update { it.copy(state = checked.state) }
+                    }
+
+                    QrLoginState.Expired -> {
+                        _uiState.update { it.copy(state = QrLoginState.Expired) }
+                        return
+                    }
+
+                    QrLoginState.Success -> {
+                        handleLoginSuccess(checked.cookies, checked.accessToken, checked.refreshToken)
+                        return
+                    }
+
+                    QrLoginState.Error -> {
+                        _uiState.update {
+                            it.copy(
+                                state = QrLoginState.Error,
+                                errorMessage = checked.message.ifBlank { "登录失败，请稍后重试" },
+                            )
+                        }
+                        return
+                    }
+
+                    else -> {
+                        logger.warn { "Unknown QR login state: ${checked.state}" }
                     }
                 }
+            }
         }
 
         /**
@@ -234,8 +243,8 @@ class LoginViewModel
          * 在页面退出或重新请求二维码时调用。
          */
         fun cancelPolling() {
-            pollingJob?.cancel()
-            pollingJob = null
+            loginJob?.cancel()
+            loginJob = null
         }
 
         /**
@@ -251,5 +260,16 @@ class LoginViewModel
         override fun onCleared() {
             super.onCleared()
             cancelPolling()
+        }
+
+        private companion object {
+            /** 请求二维码的超时（毫秒）。 */
+            const val REQUEST_TIMEOUT_MS = 10_000L
+
+            /** 轮询间隔（毫秒）。 */
+            const val POLL_INTERVAL_MS = 1_000L
+
+            /** 轮询连续失败多少次后判定网络异常。 */
+            const val MAX_POLL_FAILURES = 5
         }
     }
