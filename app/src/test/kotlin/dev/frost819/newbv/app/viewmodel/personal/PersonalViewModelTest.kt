@@ -34,6 +34,7 @@ import io.mockk.mockk
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.test.StandardTestDispatcher
@@ -42,6 +43,7 @@ import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
+import kotlinx.coroutines.withContext
 import org.junit.jupiter.api.AfterAll
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeAll
@@ -1157,6 +1159,160 @@ class PersonalViewModelTest {
             advanceUntilIdle()
 
             coVerify(exactly = 1) { historyRepo.getHistories(any(), any()) }
+        }
+
+    @Test
+    fun `switching favorite folders drops the previous folder response that still arrives after cancellation`() =
+        runTest(testDispatcher) {
+            // Given: 文件夹 1 的首屏请求在不可取消的调用段里挂着
+            coEvery { favoriteRepo.getAllFavoriteFolderMetadataList(any(), any(), any(), any()) } returns
+                listOf(fakeFolder(1), fakeFolder(2))
+            val staleFirstFolder = CompletableDeferred<FavoriteFolderData>()
+            coEvery { favoriteRepo.getFavoriteFolderData(1L, any(), any(), any()) } coAnswers {
+                withContext(NonCancellable) { staleFirstFolder.await() }
+            }
+            val items2 = listOf(fakeFavoriteItem(20), fakeFavoriteItem(21))
+            coEvery { favoriteRepo.getFavoriteFolderData(2L, any(), any(), any()) } returns
+                fakeFavoriteFolderData(items2, hasMore = true)
+            val vm = createViewModel()
+            runCurrent()
+
+            // When: 切到文件夹 2，首屏加载完
+            vm.loadFavoriteItems(2, forceRefresh = true)
+            runCurrent()
+            assertThat(vm.uiState.value.favoriteItems).containsExactlyElementsIn(items2)
+
+            // 旧请求此时才返回：取消没能拦住它
+            staleFirstFolder.complete(
+                fakeFavoriteFolderData(listOf(fakeFavoriteItem(10)), hasMore = true),
+            )
+            runCurrent()
+
+            // Then: 文件夹 1 的视频没有混进文件夹 2
+            assertThat(vm.uiState.value.currentFolderId).isEqualTo(2)
+            assertThat(vm.uiState.value.favoriteItems).containsExactlyElementsIn(items2)
+
+            // 翻页也从文件夹 2 的第 2 页接着走，没有被旧响应把页码顶到第 3 页
+            coEvery {
+                favoriteRepo.getFavoriteFolderData(
+                    mediaId = 2L,
+                    pageSize = any(),
+                    pageNumber = 2,
+                    preferApiType = any(),
+                )
+            } returns
+                fakeFavoriteFolderData(listOf(fakeFavoriteItem(22)), hasMore = false)
+            vm.loadFavoriteItems(2)
+            runCurrent()
+            coVerify(exactly = 1) {
+                favoriteRepo.getFavoriteFolderData(
+                    mediaId = 2L,
+                    pageSize = any(),
+                    pageNumber = 2,
+                    preferApiType = any(),
+                )
+            }
+            coVerify(exactly = 0) {
+                favoriteRepo.getFavoriteFolderData(
+                    mediaId = 2L,
+                    pageSize = any(),
+                    pageNumber = 3,
+                    preferApiType = any(),
+                )
+            }
+        }
+
+    @Test
+    fun `refreshFavorite drops the previous folder list response that still arrives after cancellation`() =
+        runTest(testDispatcher) {
+            // Given: 收藏夹列表请求在不可取消的调用段里挂着
+            val staleFolders = CompletableDeferred<List<FavoriteFolderMetadata>>()
+            coEvery { favoriteRepo.getAllFavoriteFolderMetadataList(any(), any(), any(), any()) } coAnswers {
+                withContext(NonCancellable) { staleFolders.await() }
+            }
+            val vm = createViewModel()
+            runCurrent()
+            assertThat(vm.uiState.value.favoriteLoading).isTrue()
+
+            // When: 刷新，新一轮立刻返回
+            val folders = listOf(fakeFolder(7))
+            val items = listOf(fakeFavoriteItem(70))
+            coEvery { favoriteRepo.getAllFavoriteFolderMetadataList(any(), any(), any(), any()) } returns folders
+            coEvery { favoriteRepo.getFavoriteFolderData(7L, any(), any(), any()) } returns
+                fakeFavoriteFolderData(items, hasMore = false)
+            vm.refreshFavorite()
+            runCurrent()
+            assertThat(vm.uiState.value.favoriteFolders).containsExactlyElementsIn(folders)
+
+            // 上一轮的收藏夹列表此时才到（换号时它属于上一个账号）
+            staleFolders.complete(listOf(fakeFolder(1)))
+            runCurrent()
+
+            // Then: 旧列表没有覆盖新一轮的结果，也没有再去加载旧收藏夹的视频
+            assertThat(vm.uiState.value.favoriteFolders).containsExactlyElementsIn(folders)
+            assertThat(vm.uiState.value.favoriteItems).containsExactlyElementsIn(items)
+            assertThat(vm.uiState.value.currentFolderId).isEqualTo(7)
+            coVerify(exactly = 0) { favoriteRepo.getFavoriteFolderData(1L, any(), any(), any()) }
+        }
+
+    @Test
+    fun `refreshHistory drops a history sync that still arrives after being superseded`() =
+        runTest(testDispatcher) {
+            // Given: 历史第一页已到，增量同步挂在第一页请求上
+            coEvery { historyRepo.getHistories(0L, any()) } returns
+                fakeHistoryData(listOf(fakeHistoryItem(1)), cursor = 100)
+            val vm = createViewModel()
+            advanceUntilIdle()
+            val staleSync = CompletableDeferred<HistoryData>()
+            coEvery { historyRepo.getHistories(0L, any()) } coAnswers {
+                withContext(NonCancellable) { staleSync.await() }
+            }
+            vm.syncHistory()
+            runCurrent()
+
+            // When: 刷新清空列表并重新拉第一页
+            coEvery { historyRepo.getHistories(0L, any()) } returns
+                fakeHistoryData(listOf(fakeHistoryItem(9)), cursor = 300)
+            vm.refreshHistory()
+            runCurrent()
+            assertThat(
+                vm.uiState.value.historyItems
+                    .map { it.oid },
+            ).containsExactly(9L)
+
+            // 旧的同步此时才返回，带的是刷新前的第一页
+            staleSync.complete(fakeHistoryData(listOf(fakeHistoryItem(1)), cursor = 100))
+            runCurrent()
+
+            // Then: 旧第一页没有合并进刷新后的列表
+            assertThat(
+                vm.uiState.value.historyItems
+                    .map { it.oid },
+            ).containsExactly(9L)
+        }
+
+    @Test
+    fun `loadFavoriteItems loads the first page of another folder even if the previous folder was exhausted`() =
+        runTest(testDispatcher) {
+            coEvery { favoriteRepo.getAllFavoriteFolderMetadataList(any(), any(), any(), any()) } returns
+                listOf(fakeFolder(1), fakeFolder(2))
+            coEvery { favoriteRepo.getFavoriteFolderData(1L, any(), any(), any()) } returns
+                fakeFavoriteFolderData(listOf(fakeFavoriteItem(10)), hasMore = false)
+            val vm = createViewModel()
+            advanceUntilIdle()
+            assertThat(vm.uiState.value.favoriteHasMore).isFalse()
+
+            val items2 = listOf(fakeFavoriteItem(20))
+            coEvery { favoriteRepo.getFavoriteFolderData(2L, any(), any(), any()) } returns
+                fakeFavoriteFolderData(items2, hasMore = false)
+
+            // When: 不带 forceRefresh 切到文件夹 2
+            vm.loadFavoriteItems(2)
+            advanceUntilIdle()
+
+            // Then: 文件夹 2 的首屏照常加载，不会被文件夹 1 的「没有更多」拦掉
+            assertThat(vm.uiState.value.currentFolderId).isEqualTo(2)
+            assertThat(vm.uiState.value.favoriteItems).containsExactlyElementsIn(items2)
         }
 
     // endregion

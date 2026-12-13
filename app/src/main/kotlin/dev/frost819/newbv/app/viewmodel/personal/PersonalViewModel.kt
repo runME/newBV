@@ -7,7 +7,6 @@ import dagger.hilt.android.lifecycle.HiltViewModel
 import dev.frost819.newbv.app.data.AccountRepositoryImpl
 import dev.frost819.newbv.app.util.stableKey
 import dev.frost819.newbv.app.viewmodel.common.LatestRequest
-import dev.frost819.newbv.biliapi.entity.FavoriteFolderData
 import dev.frost819.newbv.biliapi.entity.FavoriteFolderMetadata
 import dev.frost819.newbv.biliapi.entity.FavoriteItem
 import dev.frost819.newbv.biliapi.entity.season.FollowingSeason
@@ -22,7 +21,6 @@ import dev.frost819.newbv.biliapi.repositories.ToViewRepository
 import dev.frost819.newbv.core.log.Loggers
 import dev.frost819.newbv.core.util.onFailureExceptCancellation
 import dev.frost819.newbv.data.datastore.Prefs
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -140,10 +138,19 @@ class PersonalViewModel
         /** 当前账号：与账号仓库的状态比对，识别退出登录和换号。 */
         private var currentUid: Long = 0L
 
-        /** 四个数据源各自的「最新一轮」：刷新、换号、退出登录时作废进行中的加载（见 [LatestRequest]）。 */
+        /**
+         * 各数据源的「最新一轮」：刷新、换号、退出登录时作废进行中的加载（见 [LatestRequest]）。
+         *
+         * 必须声明在 init 之前：init 里就会触发加载，这些字段在那之前得先初始化好。
+         * 收藏夹两级请求与历史同步只取消不够——请求在不可取消的调用段里仍然可能返回，
+         * 没有代次校验，上一个夹子的视频、上一个账号的收藏夹、刷新前的历史第一页都会混进当前状态。
+         */
         private val toViewRequest = LatestRequest()
         private val historyRequest = LatestRequest()
         private val followingRequest = LatestRequest()
+        private val favoriteFolderRequest = LatestRequest()
+        private val favoriteItemRequest = LatestRequest()
+        private val historySyncRequest = LatestRequest()
 
         init {
             _uiState.update { it.copy(isLogin = Prefs.isLogin) }
@@ -301,9 +308,6 @@ class PersonalViewModel
             }
         }
 
-        /** 历史增量同步任务，用于防重入。 */
-        private var historySyncJob: Job? = null
-
         /**
          * 刷新历史记录。
          *
@@ -311,7 +315,7 @@ class PersonalViewModel
          */
         fun refreshHistory() {
             // 进行中的翻页属于旧的一轮：不取消的话，它会带着旧游标回来，把刚重置的游标改回去
-            historySyncJob?.cancel()
+            historySyncRequest.cancel()
             historyCursor = 0L
             _uiState.update {
                 it.copy(historyItems = emptyList(), historyHasMore = true, historyError = false)
@@ -329,53 +333,49 @@ class PersonalViewModel
          * 同步进行中或历史正在翻页时忽略本次调用；失败静默处理，不打扰当前浏览。
          */
         fun syncHistory() {
-            if (historySyncJob?.isActive == true || _uiState.value.historyLoading) return
-            historySyncJob =
-                viewModelScope.launch {
-                    val firstPage =
-                        runCatching {
-                            withTimeout(LOAD_TIMEOUT_MS) {
-                                historyRepository.getHistories(
-                                    cursor = 0L,
-                                    preferApiType = prefApiType(),
-                                )
-                            }
-                        }.onFailureExceptCancellation { error ->
-                            logger.warn(error) { "Failed to sync history" }
-                        }.getOrNull() ?: return@launch
+            if (historySyncRequest.isActive || _uiState.value.historyLoading) return
+            historySyncRequest.restart(viewModelScope) { generation ->
+                val firstPage =
+                    runCatching {
+                        withTimeout(LOAD_TIMEOUT_MS) {
+                            historyRepository.getHistories(
+                                cursor = 0L,
+                                preferApiType = prefApiType(),
+                            )
+                        }
+                    }.onFailureExceptCancellation { error ->
+                        logger.warn(error) { "Failed to sync history" }
+                    }.getOrNull() ?: return@restart
 
-                    val current = _uiState.value
-                    val merged = mergeHistory(current.historyItems, firstPage.data)
-                    if (merged == current.historyItems) return@launch
+                // 刷新、换号、退出登录会作废这次同步：旧的第一页不能合并进刚清空或换了账号的列表
+                if (!historySyncRequest.isCurrent(generation)) return@restart
 
-                    // 列表原本为空（首次加载失败或当时还没有记录）：以第一页为准建立分页游标
-                    val startsFromFirstPage = current.historyItems.isEmpty()
-                    if (startsFromFirstPage) {
-                        historyCursor = firstPage.cursor
-                    }
-                    _uiState.update {
-                        it.copy(
-                            historyItems = merged,
-                            historyHasMore =
-                                if (startsFromFirstPage) {
-                                    firstPage.cursor != 0L
-                                } else {
-                                    it.historyHasMore
-                                },
-                        )
-                    }
+                val current = _uiState.value
+                val merged = mergeHistory(current.historyItems, firstPage.data)
+                if (merged == current.historyItems) return@restart
+
+                // 列表原本为空（首次加载失败或当时还没有记录）：以第一页为准建立分页游标
+                val startsFromFirstPage = current.historyItems.isEmpty()
+                if (startsFromFirstPage) {
+                    historyCursor = firstPage.cursor
                 }
+                _uiState.update {
+                    it.copy(
+                        historyItems = merged,
+                        historyHasMore =
+                            if (startsFromFirstPage) {
+                                firstPage.cursor != 0L
+                            } else {
+                                it.historyHasMore
+                            },
+                    )
+                }
+            }
         }
 
         // endregion
 
         // region Favorite
-
-        /** 收藏夹列表加载任务，用于防重入；刷新时取消旧请求。 */
-        private var favoriteFolderJob: Job? = null
-
-        /** 收藏夹视频列表加载任务；切换收藏夹或刷新时取消旧请求。 */
-        private var favoriteItemJob: Job? = null
 
         /**
          * 加载收藏夹列表。
@@ -384,47 +384,50 @@ class PersonalViewModel
          * 加载过程中重复调用会被忽略；需要重新加载请用 [refreshFavorite]。
          */
         fun loadFavoriteFolders() {
-            if (favoriteFolderJob?.isActive == true) return
-            favoriteFolderJob =
-                viewModelScope.launch {
-                    _uiState.update { it.copy(favoriteLoading = true, favoriteError = false) }
+            if (favoriteFolderRequest.isActive) return
+            favoriteFolderRequest.restart(viewModelScope) { generation ->
+                _uiState.update { it.copy(favoriteLoading = true, favoriteError = false) }
 
-                    val folders =
-                        runCatching {
-                            withTimeout(LOAD_TIMEOUT_MS) {
-                                val mid = Prefs.uid
-                                favoriteRepository.getAllFavoriteFolderMetadataList(
-                                    mid = mid,
-                                    preferApiType = prefApiType(),
-                                )
-                            }
-                        }.onFailureExceptCancellation { error ->
-                            logger.error(error) { "Failed to load favorite folders" }
-                            _uiState.update { it.copy(favoriteError = true) }
-                        }.getOrNull()
-
-                    if (folders != null) {
-                        _uiState.update {
-                            it.copy(
-                                favoriteFolders = folders,
-                                currentFolderId = folders.firstOrNull()?.id ?: it.currentFolderId,
+                val folders =
+                    runCatching {
+                        withTimeout(LOAD_TIMEOUT_MS) {
+                            val mid = Prefs.uid
+                            favoriteRepository.getAllFavoriteFolderMetadataList(
+                                mid = mid,
+                                preferApiType = prefApiType(),
                             )
                         }
-                    }
-                    _uiState.update { it.copy(favoriteLoading = false) }
+                    }.onFailureExceptCancellation { error ->
+                        logger.error(error) { "Failed to load favorite folders" }
+                        if (favoriteFolderRequest.isCurrent(generation)) {
+                            _uiState.update { it.copy(favoriteError = true) }
+                        }
+                    }.getOrNull()
 
-                    // 必须先清掉 loading 标志再加载列表：生产环境 viewModelScope 基于 Main.immediate，
-                    // 收藏夹请求返回后协程经主线程消息队列恢复，这一步里 launch 出的嵌套协程会内联
-                    // 执行到第一个挂起点，标志未清时列表加载会被防重入判断直接拦掉，收藏页一直停在空白
-                    folders?.firstOrNull()?.let { loadFavoriteItems(it.id, forceRefresh = true) }
+                // 刷新、换号、退出登录会开始新一轮：上一个账号的收藏夹不能再落回来
+                if (!favoriteFolderRequest.isCurrent(generation)) return@restart
+                if (folders != null) {
+                    _uiState.update {
+                        it.copy(
+                            favoriteFolders = folders,
+                            currentFolderId = folders.firstOrNull()?.id ?: it.currentFolderId,
+                        )
+                    }
                 }
+                _uiState.update { it.copy(favoriteLoading = false) }
+
+                // 必须先清掉 loading 标志再加载列表：生产环境 viewModelScope 基于 Main.immediate，
+                // 收藏夹请求返回后协程经主线程消息队列恢复，这一步里 launch 出的嵌套协程会内联
+                // 执行到第一个挂起点，标志未清时列表加载会被防重入判断直接拦掉，收藏页一直停在空白
+                folders?.firstOrNull()?.let { loadFavoriteItems(it.id, forceRefresh = true) }
+            }
         }
 
         /**
          * 加载收藏夹视频列表。
          *
          * 同一收藏夹正在加载时忽略重复触发；切换到其他收藏夹则取消进行中的请求，
-         * 旧收藏夹的响应不会覆盖新收藏夹的内容。
+         * 并按代次核对（见 [favoriteItemRequest]），旧收藏夹的响应不会混进新收藏夹的内容。
          *
          * @param folderId 收藏夹 ID。
          * @param forceRefresh 是否强制刷新（切换收藏夹时为 true）。
@@ -433,68 +436,75 @@ class PersonalViewModel
             folderId: Long,
             forceRefresh: Boolean = false,
         ) {
-            if (favoriteItemJob?.isActive == true) {
-                if (folderId == _uiState.value.currentFolderId && !forceRefresh) return
-                favoriteItemJob?.cancel()
-            }
-            favoriteItemJob =
-                viewModelScope.launch {
-                    val current = _uiState.value
+            if (favoriteItemRequest.isActive && folderId == _uiState.value.currentFolderId && !forceRefresh) return
+            favoriteItemRequest.restart(viewModelScope) { generation ->
+                val current = _uiState.value
 
-                    if (forceRefresh || folderId != current.currentFolderId) {
-                        favoritePageNumber = 1
-                        _uiState.update {
-                            it.copy(
-                                favoriteItems = emptyList(),
-                                favoriteHasMore = true,
-                                favoriteError = false,
-                                currentFolderId = folderId,
-                            )
-                        }
+                // 这是新收藏夹的首屏：清掉上一个夹子的内容，页码从头数
+                val startsFromFirstPage = forceRefresh || folderId != current.currentFolderId
+                if (startsFromFirstPage) {
+                    favoritePageNumber = 1
+                    _uiState.update {
+                        it.copy(
+                            favoriteItems = emptyList(),
+                            favoriteHasMore = true,
+                            favoriteError = false,
+                            currentFolderId = folderId,
+                        )
                     }
+                }
 
-                    if (!current.favoriteHasMore && !forceRefresh) return@launch
+                // 不是首屏且已经到底：没有下一页可加载（首屏不受上一个夹子的 hasMore 影响）
+                if (!startsFromFirstPage && !current.favoriteHasMore) return@restart
 
-                    _uiState.update { it.copy(favoriteLoading = true, favoriteError = false) }
+                _uiState.update { it.copy(favoriteLoading = true, favoriteError = false) }
 
+                // 页码在发请求时记下：切到别的收藏夹时它会被重置，回来时不能再按新夹子的页码递增
+                val pageNumber = favoritePageNumber
+                val result =
                     runCatching {
                         withTimeout(LOAD_TIMEOUT_MS) {
-                            val data: FavoriteFolderData =
-                                favoriteRepository.getFavoriteFolderData(
-                                    mediaId = folderId,
-                                    pageNumber = favoritePageNumber,
-                                    preferApiType = prefApiType(),
-                                )
-                            favoritePageNumber++
-                            val videoItems =
-                                data.medias.filter {
-                                    it.type ==
-                                        dev.frost819.newbv.biliapi.entity.FavoriteItemType.Video
-                                }
-                            _uiState.update {
-                                it.copy(
-                                    favoriteItems = it.favoriteItems + videoItems,
-                                    favoriteHasMore = data.hasMore,
-                                )
-                            }
+                            favoriteRepository.getFavoriteFolderData(
+                                mediaId = folderId,
+                                pageNumber = pageNumber,
+                                preferApiType = prefApiType(),
+                            )
                         }
                     }.onFailureExceptCancellation { error ->
                         logger.error(error) { "Failed to load favorite items for folder $folderId" }
-                        _uiState.update { it.copy(favoriteError = true) }
+                        if (favoriteItemRequest.isCurrent(generation)) {
+                            _uiState.update { it.copy(favoriteError = true) }
+                        }
                     }
 
-                    _uiState.update { it.copy(favoriteLoading = false) }
+                // 切换收藏夹、刷新、换号、退出登录会开始新一轮：上一个夹子的视频不能混进当前夹子
+                if (!favoriteItemRequest.isCurrent(generation)) return@restart
+                result.getOrNull()?.let { data ->
+                    favoritePageNumber = pageNumber + 1
+                    val videoItems =
+                        data.medias.filter {
+                            it.type ==
+                                dev.frost819.newbv.biliapi.entity.FavoriteItemType.Video
+                        }
+                    _uiState.update {
+                        it.copy(
+                            favoriteItems = it.favoriteItems + videoItems,
+                            favoriteHasMore = data.hasMore,
+                        )
+                    }
                 }
+                _uiState.update { it.copy(favoriteLoading = false) }
+            }
         }
 
         /**
          * 刷新收藏：清空数据并重新加载收藏夹列表。
          *
-         * 进行中的加载会被取消，避免其响应写回已清空的状态。
+         * 进行中的加载会被取消并作废，避免其响应写回已清空的状态。
          */
         fun refreshFavorite() {
-            favoriteItemJob?.cancel()
-            favoriteFolderJob?.cancel()
+            favoriteItemRequest.cancel()
+            favoriteFolderRequest.cancel()
             _uiState.update {
                 it.copy(
                     favoriteFolders = emptyList(),
@@ -656,9 +666,9 @@ class PersonalViewModel
             toViewRequest.cancel()
             historyRequest.cancel()
             followingRequest.cancel()
-            historySyncJob?.cancel()
-            favoriteFolderJob?.cancel()
-            favoriteItemJob?.cancel()
+            historySyncRequest.cancel()
+            favoriteFolderRequest.cancel()
+            favoriteItemRequest.cancel()
             historyCursor = 0L
             favoritePageNumber = 1
             followingPageNumber = 1
