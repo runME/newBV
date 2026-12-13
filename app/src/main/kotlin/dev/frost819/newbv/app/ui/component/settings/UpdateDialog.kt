@@ -28,6 +28,9 @@ import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.FileProvider
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.tv.material3.Button
 import androidx.tv.material3.OutlinedButton
 import androidx.tv.material3.Text
@@ -37,6 +40,7 @@ import dev.frost819.newbv.app.network.entity.GithubRelease
 import dev.frost819.newbv.app.network.releaseApk
 import dev.frost819.newbv.app.network.releaseApkVersionCode
 import dev.frost819.newbv.app.ui.component.ScrollableText
+import dev.frost819.newbv.app.ui.component.rememberDoublePressExit
 import dev.frost819.newbv.app.util.CacheManager
 import dev.frost819.newbv.core.focus.touchClickable
 import dev.frost819.newbv.core.log.Loggers
@@ -57,6 +61,11 @@ import java.io.File
  * 弹窗会停在「安装中」造成假死。因此调起安装前先检查该权限，未授权时明确
  * 提示用户自行到系统设置中授权后重试，不再展示无限等待状态。
  *
+ * 安装器本身是另一个 Activity：装成功时本应用进程会被系统替换掉，不会再回到这里；
+ * 从安装器回到本应用说明它被取消或失败了，此时不再停在「安装中」，而是给出重试入口。
+ *
+ * 下载中误按返回键不会直接把下了半天的包丢掉：和播放页一样，再按一次才真的关闭。
+ *
  * 有可用更新时展示的更新日志可能很长，放在 [ScrollableText] 中并限制高度，
  * 遥控器可用方向上下键滚动，按到边界后焦点继续移动到下方按钮。
  *
@@ -72,6 +81,7 @@ fun UpdateDialog(
     latestReleaseProvider: suspend () -> GithubRelease = GithubApi::getLatestBuild,
 ) {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
     val logger = Loggers.get("UpdateDialog")
 
@@ -100,6 +110,23 @@ fun UpdateDialog(
             downloadJob?.cancel()
         }
     }
+
+    // 调起安装器后应用会退到后台；再回到前台时应用没被替换，说明安装器被取消或安装失败。
+    // 不处理的话弹窗会一直停在「请坐和放宽」，既没有重试入口也不能关闭。
+    DisposableEffect(lifecycleOwner) {
+        val observer =
+            LifecycleEventObserver { _, event ->
+                if (event == Lifecycle.Event.ON_RESUME) {
+                    updateStatus = updateStatus.afterInstallerClosed()
+                }
+            }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    // 下载可能要好几分钟，遥控器返回键又特别容易误触：再按一次才真的关闭（关闭即取消下载）
+    val handleDismissRequest =
+        rememberDoublePressExit(onExit = onHideDialog, message = "再按一次取消下载并关闭")
 
     val checkUpdate: () -> Unit = {
         updateStatus = UpdateStatus.UpdatingInfo
@@ -159,11 +186,16 @@ fun UpdateDialog(
         }
     }
 
-    /** 用户自行在系统设置中授权后，点击重试再次安装。 */
+    /**
+     * 重试安装已下载的 APK：用户到系统设置授权后回来，或安装器被取消之后再试一次。
+     * 权限中途被收回时回到要权限的提示，而不是点了没反应。
+     */
     val retryInstall: () -> Unit = {
         val file = pendingInstallFile
-        if (file != null && context.canRequestPackageInstallPermission()) {
-            launchInstaller(file)
+        when {
+            file == null -> Unit
+            context.canRequestPackageInstallPermission() -> launchInstaller(file)
+            else -> updateStatus = UpdateStatus.InstallPermissionRequired
         }
     }
 
@@ -214,7 +246,14 @@ fun UpdateDialog(
     if (show) {
         AlertDialog(
             modifier = modifier.width(400.dp),
-            onDismissRequest = onHideDialog,
+            // 「关闭」按钮在下载中是禁用的，返回键不能绕过它把下载悄悄取消（见 [UpdateStatus.dismissAction]）
+            onDismissRequest = {
+                if (updateStatus.dismissAction() == UpdateDismissAction.ConfirmClose) {
+                    handleDismissRequest()
+                } else {
+                    onHideDialog()
+                }
+            },
             title = {
                 Text(
                     text =
@@ -228,6 +267,7 @@ fun UpdateDialog(
                             UpdateStatus.DownloadError -> "下载失败"
                             UpdateStatus.InstallError -> "安装失败"
                             UpdateStatus.InstallPermissionRequired -> "需要安装权限"
+                            UpdateStatus.InstallCancelled -> "安装未完成"
                         },
                 )
             },
@@ -282,6 +322,12 @@ fun UpdateDialog(
                         )
                     }
 
+                    UpdateStatus.InstallCancelled -> {
+                        Text(
+                            text = "安装器已关闭，应用没有更新。可以重试安装，或稍后再试。",
+                        )
+                    }
+
                     UpdateStatus.CheckError -> {
                         Text(text = "获取更新信息失败")
                     }
@@ -306,7 +352,7 @@ fun UpdateDialog(
                         }
                     }
 
-                    UpdateStatus.InstallPermissionRequired -> {
+                    UpdateStatus.InstallPermissionRequired, UpdateStatus.InstallCancelled -> {
                         Button(
                             onClick = retryInstall,
                             modifier = Modifier.touchClickable(onClick = retryInstall),
@@ -354,6 +400,7 @@ fun UpdateDialog(
                                 UpdateStatus.NoAvailableUpdate -> "走了走了"
                                 UpdateStatus.CheckError, UpdateStatus.DownloadError,
                                 UpdateStatus.InstallError, UpdateStatus.InstallPermissionRequired,
+                                UpdateStatus.InstallCancelled,
                                 -> "算了算了"
                                 UpdateStatus.Downloading, UpdateStatus.Installing -> "你已经无路可逃！"
                             },
@@ -386,6 +433,13 @@ enum class UpdateStatus {
 
     /** 缺少「安装未知应用」权限，需用户自行到系统设置授权后重试。 */
     InstallPermissionRequired,
+
+    /**
+     * 调起过安装器，但从它回到本应用时应用没有被替换：安装器被取消，或系统装不上（签名不符、空间不足）。
+     *
+     * APK 还在，见 [afterInstallerClosed]；用户可以重试安装或关掉弹窗。
+     */
+    InstallCancelled,
 }
 
 /**

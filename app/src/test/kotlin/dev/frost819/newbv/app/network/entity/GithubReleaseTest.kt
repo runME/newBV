@@ -414,4 +414,63 @@ class GithubReleaseTest {
         assertThat(asset.state).isEqualTo("uploaded")
         assertThat(asset.url).isEqualTo("https://api.github.com/assets/555")
     }
+
+    @Test
+    fun `Asset digest maps from JSON when GitHub provides it`() {
+        // GitHub 自 2025-06 起在附件上返回 digest；镜像站下载的包要靠它校验
+        val releaseJson =
+            """
+            {
+                "assets": [
+                    {
+                        "browser_download_url": "https://example.com/a.apk",
+                        "content_type": "application/vnd.android.package-archive",
+                        "download_count": 2748,
+                        "id": 845248603,
+                        "name": "newBV_244_release.apk",
+                        "size": 7525428,
+                        "state": "uploaded",
+                        "digest": "sha256:80703e2c902ccb886a3f972259d538f92b8c239eec94cb152789912d17573054",
+                        "url": "https://api.github.com/assets/845248603"
+                    }
+                ],
+                "assets_url": "", "body": "", "created_at": "", "draft": false,
+                "html_url": "", "id": 1, "name": "", "prerelease": false,
+                "published_at": "", "tag_name": "", "tarball_url": "",
+                "target_commitish": "", "upload_url": "", "url": "", "zipball_url": ""
+            }
+            """.trimIndent()
+
+        val asset = json.decodeFromString<GithubRelease>(releaseJson).assets[0]
+
+        assertThat(asset.size).isEqualTo(7525428)
+        assertThat(asset.digest).isEqualTo("sha256:80703e2c902ccb886a3f972259d538f92b8c239eec94cb152789912d17573054")
+    }
+
+    @Test
+    fun `Asset digest is null for assets uploaded before GitHub exposed digests`() {
+        val releaseJson =
+            """
+            {
+                "assets": [
+                    {
+                        "browser_download_url": "https://example.com/a.apk",
+                        "content_type": "application/vnd.android.package-archive",
+                        "download_count": 0,
+                        "id": 1,
+                        "name": "a.apk",
+                        "size": 1024,
+                        "state": "uploaded",
+                        "url": "https://api.github.com/assets/1"
+                    }
+                ],
+                "assets_url": "", "body": "", "created_at": "", "draft": false,
+                "html_url": "", "id": 1, "name": "", "prerelease": false,
+                "published_at": "", "tag_name": "", "tarball_url": "",
+                "target_commitish": "", "upload_url": "", "url": "", "zipball_url": ""
+            }
+            """.trimIndent()
+
+        assertThat(json.decodeFromString<GithubRelease>(releaseJson).assets[0].digest).isNull()
+    }
 }

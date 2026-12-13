@@ -29,6 +29,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import java.io.File
+import java.security.MessageDigest
 
 /**
  * 更新包下载源前缀，按顺序尝试；空字符串表示 GitHub 直连（放最后，仅海外网络/代理下可用）。
@@ -66,6 +67,75 @@ internal fun File.isApkLike(): Boolean =
                 header[3] == 0x04.toByte()
         }
     }.getOrDefault(false)
+
+/**
+ * Release 附件的可信校验信息。
+ *
+ * 下载走的是第三方镜像站，镜像能返回任意内容（错误页、被替换的 APK）；
+ * 而长度与摘要来自 GitHub API 本身（直连 `api.github.com`），镜像改不了它们。
+ *
+ * @property expectedSize 附件字节数，取自 API 的 `size`；0 表示未知。
+ * @property expectedSha256 附件的 SHA-256（小写十六进制）；附件没有 `digest` 字段时为 null。
+ */
+internal data class ApkIntegrity(
+    val expectedSize: Long,
+    val expectedSha256: String?,
+)
+
+/**
+ * 从 GitHub 的 `digest` 字段取 SHA-256 十六进制值。
+ *
+ * @return 形如 `sha256:<64 位十六进制>` 时返回小写十六进制；缺失、算法不是 sha256 或格式不对时为 null
+ */
+internal fun parseSha256Digest(digest: String?): String? {
+    val algorithm = digest?.substringBefore(':', "") ?: return null
+    if (!algorithm.equals("sha256", ignoreCase = true)) return null
+    val hex = digest.substringAfter(':', "")
+    val isSha256Hex = hex.length == 64 && hex.all { it in SHA256_HEX_DIGITS }
+    return if (isSha256Hex) hex.lowercase() else null
+}
+
+private const val SHA256_HEX_DIGITS = "0123456789abcdefABCDEF"
+
+/** 取附件的可信校验信息，见 [ApkIntegrity]。 */
+internal fun GithubRelease.Asset.apkIntegrity(): ApkIntegrity =
+    ApkIntegrity(
+        expectedSize = size.toLong(),
+        expectedSha256 = parseSha256Digest(digest),
+    )
+
+/**
+ * 校验已下载的更新包与 Release 附件信息是否一致。
+ *
+ * @param integrity 取自 GitHub API 的长度与摘要
+ * @return 不一致的原因；通过时为 null
+ */
+internal fun File.verifyApkIntegrity(integrity: ApkIntegrity): String? {
+    if (!isApkLike()) return "内容不是 APK"
+    if (integrity.expectedSize > 0 && length() != integrity.expectedSize) {
+        return "长度不符：实际 ${length()} 字节，应为 ${integrity.expectedSize} 字节"
+    }
+    val expected = integrity.expectedSha256 ?: return null
+    val actual = sha256Hex()
+    return if (actual == expected) null else "SHA-256 不符：实际 $actual"
+}
+
+private fun File.sha256Hex(): String {
+    val digest = MessageDigest.getInstance("SHA-256")
+    inputStream().use { input ->
+        val buffer = ByteArray(64 * 1024)
+        while (true) {
+            val read = input.read(buffer)
+            if (read < 0) break
+            digest.update(buffer, 0, read)
+        }
+    }
+    return digest.digest().joinToString("") { byte ->
+        HEX_DIGITS[(byte.toInt() shr 4) and 0xF].toString() + HEX_DIGITS[byte.toInt() and 0xF]
+    }
+}
+
+private const val HEX_DIGITS = "0123456789abcdef"
 
 /**
  * GitHub Releases API 封装。
@@ -150,12 +220,13 @@ object GithubApi {
      * 下载 Release 中的 APK 附件。
      *
      * 按 [buildDownloadUrls] 的顺序依次尝试镜像，单个源失败（超时、HTTP 错误、
-     * 内容不是 APK、下载不完整）时自动切换下一个源。换源对用户不可见：界面上只有
-     * 连续进度，切换过程只写入日志，便于事后排查镜像可用性。
+     * 内容不是 APK、下载不完整、与 GitHub API 给的长度或 SHA-256 不符）时自动切换下一个源。
+     * 换源对用户不可见：界面上只有连续进度，切换过程只写入日志，便于事后排查镜像可用性。
      *
      * @param release Release 信息。
      * @param file 目标文件路径。
      * @param onProgress 下载进度回调（已下载字节, 总字节）。
+     * @throws IllegalStateException 所有下载源都失败，或没有可用的 APK 附件
      */
     suspend fun downloadUpdate(
         release: GithubRelease,
@@ -163,15 +234,22 @@ object GithubApi {
         onProgress: (downloaded: Long, total: Long) -> Unit = { _, _ -> },
     ) {
         // 与版本检查取同一个附件，保证下载的就是检查时比较过的那个包
-        val downloadUrl =
-            release.releaseApk()?.browserDownloadUrl
+        val asset =
+            release.releaseApk()
                 ?: throw IllegalStateException("Didn't find download url")
+        val integrity = asset.apkIntegrity()
 
         var lastError: Throwable? = null
-        for (url in buildDownloadUrls(downloadUrl)) {
+        for (url in buildDownloadUrls(asset.browserDownloadUrl)) {
             logger.info { "下载更新：${downloadSourceLabel(url)} $url" }
             try {
                 downloadFrom(url, file, onProgress)
+                // 镜像站能返回任意内容：长度和摘要都只信 GitHub API 给的
+                file.verifyApkIntegrity(integrity)?.let { reason ->
+                    error("更新包校验未通过：$reason")
+                }
+                val digestNote = if (integrity.expectedSha256 != null) "SHA-256 一致" else "无摘要，只核对了长度"
+                logger.info { "更新包校验通过：${file.length()} 字节，$digestNote" }
                 return
             } catch (error: CancellationException) {
                 throw error
@@ -183,7 +261,7 @@ object GithubApi {
         throw IllegalStateException("所有下载源均下载失败，请稍后重试", lastError)
     }
 
-    /** 从单个地址下载到 [file]；HTTP 错误、长度不符或内容不是 APK 时抛出异常交由上层换源。 */
+    /** 从单个地址下载到 [file]；HTTP 错误或长度不符时抛出异常交由上层换源。内容校验见 [verifyApkIntegrity]。 */
     private suspend fun downloadFrom(
         url: String,
         file: File,
@@ -213,7 +291,6 @@ object GithubApi {
                     error("下载不完整：$written/$expected")
                 }
             }
-        check(file.isApkLike()) { "下载内容不是 APK" }
     }
 
     private fun checkErrorMessage(data: String) {

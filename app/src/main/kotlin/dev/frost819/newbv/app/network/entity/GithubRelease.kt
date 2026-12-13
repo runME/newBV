@@ -59,6 +59,8 @@ data class GithubRelease(
      * @property name 文件名。
      * @property size 文件大小（字节）。
      * @property contentType MIME 类型。
+     * @property digest 附件摘要，形如 `sha256:<hex>`。GitHub 自 2025-06 起在附件上传时计算并随 API 返回，
+     *   2025-06 之前上传的附件或字段缺失时为 null。
      */
     @Serializable
     data class Asset(
@@ -68,6 +70,7 @@ data class GithubRelease(
         val contentType: String,
         @SerialName("download_count")
         val downloadCount: Int,
+        val digest: String? = null,
         val id: Int,
         val name: String,
         val size: Int,
