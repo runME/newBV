@@ -793,6 +793,18 @@ item(span = { GridItemSpan(maxLineSpan) }) {
   - `VideoListViewModel`（分集列表）
 - ViewModel 间通过 `SharedFlow` 通信
 
+#### 6.4.5 可重触发的请求：用 `LatestRequest`
+
+§6.4.3 的两步——取消上一个 `Job`、按代次核对——有现成的 `LatestRequest`（`app/viewmodel/common/LatestRequest.kt`）。`restart(scope) { generation -> … }` 取消上一轮并给出新代次；写状态的三处先 `isCurrent(generation)`；`cancel()` 取消当前这一轮，并让在途的结果作废。首页、个人页、番剧详情、UP 主页都是这么用的，不要各自再手写一遍 `Job` 加计数器。
+
+- 它只表达「只要最新一轮」。几次请求之间没有先后关系、结果都要保留的，另起协程、各用各的 `Job`。
+- `restart` 用的是普通 `launch`，协程体要到下一次调度才运行。必须在调用线程上立刻生效的状态（如防重入的 `loading = true`）写在 `restart` 之前。
+
+#### 6.4.6 播放意图
+
+点播与直播的 ViewModel 都自己维护 `playbackWanted`（§11.10.11），不从 `player.isPlaying` 反推。加载期间按过暂停，流就绪后只能停在首帧；出错之后按播放键是「重新来一次」，不是没有反应。
+
+
 ---
 
 ## 7. Git 规范
@@ -906,6 +918,11 @@ items(detail.tags) { tag ->
 ### 8.4 播放器状态机
 
 参考原版 `bv/app/.../ui/state/PlayerUiState.kt` 的 sealed class 设计。
+
+### 8.5 图片加载
+
+封面、头像一律用 `BiliImage`（`app/ui/component/BiliImage.kt`），它按显示区域的像素尺寸向 CDN 要缩放后的图，规则与注意事项见 §11.17.1。新写的界面不要直接拿 `AsyncImage` 加载 B 站的封面。
+
 
 ---
 
@@ -1283,6 +1300,42 @@ Prefs 是全局单例，测试时需注意：
 - `verify` 只写一部分具名实参时，**其余形参按函数的默认值去匹配**。给带默认值的接口加参数后，原来的 `verify { api(av = eq(1)) }` 悄悄变成「`av == 1` 且其余参数全为 null」，`exactly = 0` 这类否定断言空转成立。断言调用次数时给每个形参都写匹配器。
 - 匹配器不能和字面量混用：`repo.load(10L, any(), any())` 要写成 `repo.load(eq(10L), any(), any())`，否则运行时抛匹配器异常。
 
+#### 11.5.13 `StandardTestDispatcher` 在 1.10 里只是个工厂函数
+
+声明字段时类型要写 `TestDispatcher`。`kotlinx-coroutines-test` 1.10 起不再公开 `StandardTestDispatcher` 这个类（实现类是 internal），`StandardTestDispatcher()` 是返回 `TestDispatcher` 的顶层函数；把它当类型用会报 Unresolved reference。
+
+#### 11.5.14 纯 JVM 测试里造不出 `PlaybackException`
+
+它的构造函数要读 `SystemClock.elapsedRealtime()`，android.jar 的桩直接抛 not mocked，MockK 也桩不了它的属性。按错误码分支的逻辑写成吃 `(errorCode, isNetworkError)` 的纯函数（如直播的 `isRecoverableLiveError`），用例直接传错误码；不依赖错误码的分支传普通异常。
+
+#### 11.5.15 两层守卫，变异要一起去掉
+
+「取消上一轮 + 代次核对」是两层：只改坏一层时另一层仍兜住，用例照样通过。验证这类用例时把两层一起改坏再跑（§11.5.7 列的第一种情形）；只有一层的守卫各写各的变异。
+
+#### 11.5.16 模拟「读盘失败」时文件要先存在
+
+DataStore 对不存在的文件直接按空偏好处理，根本不读盘，会抛异常的序列化器不会被调到。要触发读错误，先往那个路径写任意字节，再用自定义序列化器打开：`PreferenceDataStoreFactory.create(storage = OkioStorage(FileSystem.SYSTEM, serializer) { path })`。
+
+#### 11.5.17 读源码文件的单测不是任务的输入
+
+`BackupRulesTest` 直接读 `res/xml` 下的规则文件和清单。只改了这些文件时，Gradle 认为单测任务没变、不会重跑它，本地要加 `--rerun`（CI 每次都是全新运行，不受影响）。
+
+#### 11.5.18 跑在真实 IO 线程上的加载，测试里换成测试调度器
+
+**问题**：`PlayerViewModel` 的首次加载用 `viewModelScope.launch(Dispatchers.IO)`，测试调度器管不到它。用例只能用 `awaitOnMain { … }` 轮询真实线程，`./gradlew test` 偶发失败（报 `Verification failed: … playUrl(…) was not called`，重跑又通过）。
+
+**原因**：轮询等的是中间状态（「可用画质已写入」）。IO 线程写完状态、把后半段（起播）排到主线程上，这两步之间有空隙：条件一成立就返回，起播可能还排在队列里。只把等待条件改成断言的那件事不够——实测同一个测试类 20 次里仍失败 1 次。只要有真实线程参与，用例就控制不了先后。
+
+**解决方案**：
+- 给被测类留一个可替换的调度器（`internal var ioDispatcher: CoroutineDispatcher = Dispatchers.IO`），测试在 `setUp` 里换成测试调度器。生产代码不直接写死 `Dispatchers.IO`（§11.5.1 本来就有这条）。不做成构造参数：Dagger 不认 Kotlin 的默认参数值，带默认值的构造参数它照样要求提供依赖。
+- 换完之后加载的每一步都在 `runCurrent()` 里完成，原有用例一个都不用改写；同一个测试类单独反复跑 10 次、逐个提交跑全量检查，0 失败。
+- 仍在真实线程上的工作才用 `awaitOnMain`，条件写成后面断言的那件事（如 `playUrl` 已经调用），不写它之前的中间状态；`awaitOnMain` 在判条件之前、条件成立之后各跑一遍 `runCurrent()`。这只是把窗口压到最小，关不掉。
+
+**排查时留意**：
+- 结果 XML 里自闭合的 `<testcase/>` 后面没有 `</testcase>`，「从起始标签向后找 `</testcase>`」的解析会把失败记到前一个用例头上。要从 `<failure>` 往前找最近的 `<testcase` 起始标签。
+- 给这类用例做变异验证时，守卫被改坏的用例失败得很正常，整轮却可能卡死：失败的是另一个用裸 `runTest` 的用例，断言一失败，「同时观看」的轮询任务还活着（§11.5.4、§11.5.12）。会启动 ViewModel 生命周期的用例一律走带 `finally` 的封装（`runPlayerTest`）。
+
+
 ### 11.6 构建与部署
 
 #### 11.6.1 ADB 安装降级
@@ -1356,6 +1409,17 @@ adb shell input keyevent KEYCODE_BACK
 - **不产生测试任务**：`beforeVariants` 里关掉了这个变体的单元测试和插桩测试，`./gradlew test` 不会把它们再跑一遍
 - **测试包的桌面名是「new BV Dev」**：走 manifest placeholder（`${appLabel}`），在电视上和正式包一眼能分开
 
+#### 11.6.7 备份规则不带走登录凭证
+
+偏好文件里有 SESSDATA、access_token，账号表里有各账号的完整凭证，都不该进云备份或随「换机迁移」带到别的设备上。`res/xml/data_extraction_rules.xml`（Android 12 及以上的云备份与设备迁移）和 `res/xml/backup_rules.xml`（Android 11 及以下）把 `file` 域的 `datastore/Settings.preferences_pb`、整个 `database` 域和 `crash_logs` 目录排除在外。两份文件要一起改；`BackupRulesTest` 核对每一类备份里都有这三条排除，并且清单引用了这两份文件。
+
+#### 11.6.8 崩溃日志要轮转
+
+崩溃日志每份带一万行 logcat，同前缀下还有 `.json` 上传队列；默认不开上传时队列文件没人消费。崩溃循环时它们会把内部存储写满。新建日志一律经 `createRotatedLog`（`core/log/CrashHandler.kt`）：写完之后（写入中途失败也算）这一类只留 `MAX_LOGS_PER_KIND` 份，`.log` 与 `.json` 合并计数。
+
+收集 logcat 时优先加 `--pid` 只取本进程的输出（API 24 起可用），否则盒子上其它应用刷出来的日志会把这一万行的名额占满；个别系统不认 `--pid`，输出为空时退回不过滤的命令。
+
+
 ### 11.7 Prefs 与 DataStore
 
 #### 11.7.1 不要用 `dataStore.data.collect` 监听变化
@@ -1409,6 +1473,21 @@ val progress = if (nextExp > currentMin) {
 **解决方案**：`MappedStateFlow`（`data/datastore/MappedStateFlow.kt`）——直接映射 PrefDelegate 的内存缓存，`value` 同步换算，`collect` 复用源流，不启动协程。派生 Flow 一律声明成只创建一次的 `val`。
 
 测试清理：DataStore 的写入是异步的，删临时目录之前先 `Prefs.awaitPendingWrites()`，否则写入失败会以未捕获异常报到后面的测试里。
+
+#### 11.7.5 偏好文件读不出、写不进都不能崩
+
+盒子经常被直接断电，写了一半的偏好文件下次启动读不出来。三处各管一段，缺一不可：
+
+- `createPrefsDataStore`（`data/datastore/PrefsDataStore.kt`）带 `ReplaceFileCorruptionHandler`：损坏的文件按空偏好替换。没有它，DataStore 会一直停在出错状态，设置永远存不上，用户只能清数据。
+- `Prefs.init` 用 `onFailureExceptCancellation` 兜住首帧读取：别的读错误也按默认值继续启动。这里抛异常等于每次启动都崩。
+- `Prefs` 的写入作用域带 `CoroutineExceptionHandler`：存储写满、文件系统只读时，写偏好抛出的 IOException 记一条警告，而不是作为未捕获异常让应用闪退。
+
+用例在 `PrefsTest` 的「损坏与读写失败」一组。
+
+#### 11.7.6 App 接口的 gRPC 通道不在主线程上建
+
+`AccountRepositoryImpl.initFromPrefs` 跑在 Application 启动的主线程上，而建通道要加载 gRPC 的网络栈。冷启动由 `BVApplication` 在 IO 线程上建；登录、换号之后由 `AccountRepositoryImpl.connectChannel` 在 IO 线程上建，并且先建通道再更新账号状态——界面看到新账号时，通道已经换成新账号的。`syncToAuthRepository` 只写内存，不建通道。
+
 
 ### 11.8 B 站接口与风控
 
@@ -1854,6 +1933,35 @@ suspend fun loadVideoDetail(aid: Long, bvid: String = "") {
 - **计时任务到点后先把引用置空再换线**：换线重播会取消「上一个计时任务」，不先摘掉会把自己取消
 - 暂停时取消计时，恢复时若仍在缓冲要重新起算（播放器不会重发 `onBuffering`）
 
+#### 11.10.13 取流不等详情：路由带着 cid 进来时并发起播
+
+**问题**：起播前先等详情、历史、字幕、弹幕接口一个个返回，等于每看一个视频都白等几个网络往返。
+
+**解决方案**：路由带着 cid（从详情页、历史、选集进来）时，`PlayerScreens` 先 `startVideoDetailLoad(…, playbackAlreadyRequested = true)` 再 `initVideoPlayer`，随后不等详情直接 `loadVideoWithResources()`：取流与详情并发。详情页两分钟内刚加载过的视频（`VideoInfoRepository.isDetailFresh`）直接复用，不再请求。cid 为 0 的入口（推荐卡片直进）没有 cid 可用，仍然先等详情。
+
+#### 11.10.14 详情比取流晚到：补上断点进度，身份变了就重取
+
+详情可能改变取流的身份：经普通视频入口进来的番剧分集（`redirect_url` 指出分集 ID，§11.8.8），或者列表项没带 cid。`loadVideoDetail(playbackAlreadyRequested = true)` 算出 `streamIdentityChanged`，为真就按新身份重取一次：
+
+- 画面已经出来了一会儿、又没有历史进度：按当前位置重取，不退回开头（已播位置写进 `lastPlayed`）。
+- 按旧身份取流已经失败：失败会收起播放意图（`failPlayback`），那不是用户暂停，重取前把意图接回来。
+- 身份没变：只补断点进度（`applyLateResume`）。观众已经看了超过 5 秒就不再往回跳。
+
+**测试**：`PlayerViewModelTest` 的「起播链路：取流不等详情」一组。
+
+#### 11.10.15 进度上报只认已经装进播放器的那个视频
+
+切到新视频之后、它装进播放器之前，`player.currentPosition` 还是上一个视频的位置。`loadedVideo` 记下最近一次 `playUrl` 的 (aid, cid)，`syncProgress` 先核对它等于当前状态的 (aid, cid)，不等就直接返回，不把上一个视频的进度记到新视频名下。
+
+#### 11.10.16 换 CDN 兜底不受「自动选源」开关限制
+
+`Prefs.autoSelectCdn` 只决定候选地址要不要测速排序。`officialCdnCandidates`（过滤 mcdn、szbdyd、IP 直连，全被过滤则保留原列表）产出的候选始终留给报错回退与缓冲换线（§11.10.12）用，关掉开关不等于放弃兜底。视频、音频两路并发测速；测速期间换过档的结果一个字段都不能落，否则之后的换线会拿旧候选重播。
+
+#### 11.10.17 自动连播的倒计时里预取下一集
+
+`prefetchNextPlayData` 只在连播倒计时期间给马上要播的那一集多打一次取流接口，切换过去时不必再等。预取结果按 (aid, cid, epid, 接口类型) 匹配当前请求才复用，换视频时清空。给每个看过的视频都预取只会白白增加风控的机会。
+
+
 ### 11.11 TV Material3 触屏适配
 
 #### 11.11.1 tvClickable/tvSelectable 不处理触屏事件
@@ -2064,6 +2172,36 @@ wsClient.newWebSocket(request, listener)
 5. **6 秒 auth 超时**：发送 auth 包后设 6 秒超时，超时关闭连接触发重连
 6. **正确断连信号**：用 `CompletableDeferred` 替代 `while(delay)` 循环，`onClosed`/`onFailure` 回调完成 signal，重连循环 `await()` 后执行退避重连
 
+#### 11.12.7 断流自动恢复
+
+直播的连接经常被 CDN 掐断（签名地址过期、节点抖动、主播推流中断重连），以前一断就进错误态，要用户自己按重试。
+
+**哪些情况重连**：播放器报的网络类错误与「落后于直播窗口」（`isRecoverableLiveError`），以及流结束（`onEnd`——直播流不会正常播完，不是被掐了连接就是主播下播了）。解码、音频管线的错误换地址没用，照旧直接报错。
+
+**怎么重连**（`LivePlayerViewModel.scheduleRecovery`）：按 `RECOVERY_DELAYS_MS`（1、2、4 秒）退避后重新进房，次数用完才报「连接中断，请检查网络或切换线路」。
+
+- 重连前先查一次房间状态：主播已经下播（`liveStatus == 0`）就直接说明，不再重连。
+- 房间在播却拿不到流：抛给失败分支接着退避重试，不能停在这里（第一版就漏了这一处，被用例逮到）。
+- 重新起播后稳定播放 30 秒才把次数清零，连着断的流不会无限重连。
+- 用户动手（刷新、换画质、换线路）或离开直播间，次数从头算。
+- 暂停着的重连只载入、不起播（播放意图同样生效）。
+- 重连期间 `reconnectAttempt` 大于 0，界面把转圈旁的文案换成「连接中断，正在重连（n/3）」；报错时清零。
+
+**测试**：`LivePlayerRecoveryTest` 的「断流自动恢复」一组。
+
+#### 11.12.8 进房时房间信息不挡起播
+
+`getRoomInit` 之后，房间信息（标题、分区、在线人数、主播入口）与流地址都只依赖真实房间号：`loadRoomInfo` 另起协程去取，主流程直接取流起播。房间信息拿不到不影响看直播——记一条警告，界面继续用进房时带进来的标题和封面。结果回来时核对整轮加载的代次（取消 + 代次两层），被刷新取代的那一轮直接丢弃。
+
+#### 11.12.9 拿不到流地址时按房间状态说明原因
+
+一律报「获取直播流地址失败」的话，主播没开播和出了故障分不开。`noStreamMessage(roomInit)` 依次看：封禁（`isLocked`）、隐藏（`isHidden`）、需要房主密码（`encrypted` 且未验证），再是未开播（`liveStatus == 0` →「主播暂时离开了，稍后再来看看」），其余才报拿不到流地址。
+
+#### 11.12.10 直播画质跨直播间记住
+
+`Prefs.liveQuality` 存档位标识（`LiveQuality.key`，qn * 100 + hdrType * 10 + eotf）。这一场选过就用这一场的（`currentQuality`），否则沿用上次在别的直播间选的；对方没有这一档时服务端给最接近的，`resolveCurrentKey` 保证选中态对应实际下发的档位。
+
+
 ### 11.13 弹幕分段加载与引擎收编
 
 #### 11.13.1 akdanmaku `updateData` 是增量追加而非全量替换
@@ -2110,6 +2248,23 @@ wsClient.newWebSocket(request, listener)
 2. 引擎从 1.0.1 → 1.5.0 后全项目暴露 ~8700 条存量违规（danmaku-engine ~4900 条中 4093 条是上游 2 空格缩进），经决策执行全库 `ktlintFormat` 一次性修复（独立格式化提交，368 文件）
 3. `ktlintFormat` 遇 `cannot be auto-corrected` 会中断：需手动修复"双 KDoc/KDoc 后接注释"（文件级 KDoc 转普通块注释 `/* */` 即可）与超长行，再重跑
 4. 升级注意：detekt 与 ktlint 配置互相独立；`.editorconfig` 需要为新引擎规则（如 `standard:no-consecutive-comments`）复核既有代码
+
+#### 11.13.6 弹幕引擎暂停时停掉帧循环
+
+**问题**：视频暂停（或缓冲）时 `DanmakuPlayer.pause()` 只冻结引擎时钟，帧循环照旧每帧跑一遍 `engine.act()` 并重绘静止的画面，白耗 CPU 与 GPU。暂停着没关播放器、或者线路卡在缓冲时，一直如此。
+
+**解决方案**：`FrameLoop`（`danmaku-engine/.../ui/FrameLoop.kt`）登记「有没有一帧排出去还没执行」。`updateFrame` 里按 `paused` 决定还排不排下一帧：暂停就停在当前这一帧，`start()` 再接上。
+
+- 恢复播放时循环可能还没走到「发现暂停」的那一帧，排着的帧不能重复排，否则一条循环变成两条、越恢复越多。
+- 暂停时设置或尺寸变了，`requestFrame()` 主动跑一帧（更新实体 + 重绘一遍），画面才会更新；`updateConfig` 与尺寸变化的通知里已经带上。
+- `stop()` 同样停循环。`FrameLoop` 只在跑帧回调的线程（ActionThread）上读写，不加锁。
+
+**测试**：帧循环依赖 Choreographer 与工作线程，JVM 单测覆盖不到 `DanmakuPlayer` 的接线，只有 `FrameLoop` 有单测（`FrameLoopTest`）。接线改动要在盒子上实测：暂停时进程的 CPU 占用应明显下降。
+
+#### 11.13.7 Web 分段的下载与解析在 IO 线程
+
+`VideoPlayRepository.getDanmakuSegment` 的 Web 分支原先直接在调用方线程上下载并解析 protobuf，而调用方是 `viewModelScope`（主线程），一段弹幕多的有上万条。现在与 App 分支一样包在 `withContext(Dispatchers.IO)` 里；过滤与转换另在 `DanmakuViewModel.filterDispatcher` 上做。
+
 
 ### 11.14 主题与背景
 
@@ -2163,3 +2318,19 @@ BVTheme(themeMode = ThemeMode.Dark, density = ..., surfaceColor = Color.Black) {
 #### 11.16.4 playurl 的修复标志不能无条件带
 
 `fnval |= 8192`（智能修复，`qn=100`）只在已登录时带：匿名请求带上直接 `-400`。被拒后回退到 4048 并在进程内记住（`VideoPlayRepository.remasterFlagRejected`）；其它错误码（风控、未登录）不回退，照常报错。
+
+### 11.17 图片：按显示尺寸向 CDN 请求
+
+#### 11.17.1 封面与头像一律走 `BiliImage`
+
+**问题**：接口返回的封面是原图，直接交给 `AsyncImage` 会把整张原图下载下来再缩小。实测同一张图原图 570 KB，首页卡片大小的封面只需要 15 KB。
+
+**解决方案**：`BiliImage`（`app/ui/component/BiliImage.kt`）按显示区域的像素尺寸换成 CDN 缩放后的地址，规则在 `util/BiliImageUrls.kt`。
+
+- 固定尺寸的元素直接给 `minWidth` / `minHeight`，首帧就能发出请求；尺寸未知时不发请求，避免先下一张原图。
+- 实测尺寸比请求时大（首次布局、调过界面缩放）会换成更大的图。
+- `ContentScale.Crop` 时默认让 CDN 居中裁剪（`crop`），画面相同而传输更少；等比显示时不裁剪。
+- 高度由图片自己决定的（铺满宽度的头图）用 `intrinsicHeight = true`，只按宽度缩放，此时不看实测高度。
+- 只处理 B 站图片 CDN 上的地址，其它地址原样加载。
+
+**测试**：`BiliImageUrlsTest`。
