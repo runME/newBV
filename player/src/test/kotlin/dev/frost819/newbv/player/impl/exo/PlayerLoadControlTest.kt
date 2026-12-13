@@ -100,9 +100,21 @@ class PlayerLoadControlTest {
     }
 
     @Test
-    fun `back buffer is disabled`() {
-        // Then: 不回看缓冲，避免高码率流长期持有已播样本
-        assertThat(loadControl.getBackBufferDurationUs(playerId)).isEqualTo(0L)
+    fun `back buffer keeps half a minute for seeking backwards`() {
+        // 往回退 30 秒以内不碰网络：遥控器上退几秒重看是最常见的操作，原先每次都要重新下载、再等起播缓冲。
+        // 它与向前缓冲共用同一份字节预算，堆占用不因此变大
+        // 写死数值：两边都用常量的话，把常量改成 0 用例照样通过
+        assertThat(loadControl.getBackBufferDurationUs(playerId)).isEqualTo(30_000_000L)
+        // 换视频（重置）时不保留上一个视频的数据
+        assertThat(loadControl.retainBackBufferFromKeyframe(playerId)).isFalse()
+    }
+
+    @Test
+    fun `back buffer is part of the policy for every heap size`() {
+        listOf(64L * MIB, 256L * MIB, 1024L * MIB).forEach { heap ->
+            val policy = PlayerLoadControl.policyFor(heap)
+            assertThat(policy.backBufferMs).isEqualTo(30_000)
+        }
     }
 
     /** 构造 media3 的加载参数：除缓冲时长外全部取固定值（非直播、1 倍速、未卡顿）。 */

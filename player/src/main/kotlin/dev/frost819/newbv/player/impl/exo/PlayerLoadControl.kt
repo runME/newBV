@@ -20,6 +20,11 @@ import androidx.media3.exoplayer.DefaultLoadControl
  * 保证字节预算生效（否则时间窗未满足时会继续加载、继续占内存）。
  * 直播同样走该策略：缓冲越小越贴近直播边缘，也降低 `BEHIND_LIVE_WINDOW` 概率。
  *
+ * 另外保留 30 秒回看缓冲：播放点之前这一段已经下好的媒体不丢。遥控器上往回退几秒是最常见的操作，
+ * 没有它每次退后都要重新向 CDN 取一段、再等起播缓冲；有了它退回 30 秒以内不碰网络。
+ * 回看缓冲与向前缓冲共用同一份字节预算（ExoPlayer 按分配器总量计），所以堆占用不会因此变大，
+ * 只是向前能缓冲的时长相应变短。
+ *
  * Media3 的 `UnstableApi` 不是 Kotlin 的 `RequiresOptIn` 注解，`kotlin.OptIn` 对它无效
  * （编译器会告警、lint 的 `UnsafeOptInUsageError` 也不会放行），必须使用 `androidx.annotation.OptIn`。
  */
@@ -35,6 +40,9 @@ internal object PlayerLoadControl {
 
     /** 缓冲时间上限（毫秒）：只负责吸收 CDN 的间歇性停顿，不再按堆分档。 */
     private const val MAX_BUFFER_MS = 60_000
+
+    /** 回看缓冲时长（毫秒）：往回退这么多以内不必重新下载。 */
+    const val BACK_BUFFER_MS = 30_000
 
     /**
      * 按堆上限推导缓冲参数。
@@ -67,8 +75,8 @@ internal object PlayerLoadControl {
                 policy.bufferForPlaybackAfterRebufferMs,
             ).setTargetBufferBytes(policy.targetBufferBytes)
             .setPrioritizeTimeOverSizeThresholds(false)
-            // 不保留回看缓冲：4K 关键帧体积大，留在堆里不划算
-            .setBackBuffer(0, false)
+            // 回看缓冲计入同一份字节预算；换视频（重置）时不保留上一个视频的数据
+            .setBackBuffer(policy.backBufferMs, false)
             .build()
     }
 }
@@ -80,6 +88,7 @@ internal object PlayerLoadControl {
  *
  * @property targetBufferBytes 分配器可占用的字节上限（视频 + 音频）。
  * @property maxBufferMs 缓冲上限时长（毫秒），达到后停止加载。
+ * @property backBufferMs 回看缓冲时长（毫秒），播放点之前保留这么多已下载的媒体。
  * @property minBufferMs 常驻缓冲目标时长（毫秒）：不足该值时继续加载。
  * @property bufferForPlaybackMs 起播 / seek 后开始播放所需的最小时长（毫秒）。
  * @property bufferForPlaybackAfterRebufferMs 卡顿恢复后重新起播所需的最小时长（毫秒）。
@@ -87,6 +96,7 @@ internal object PlayerLoadControl {
 internal data class PlayerBufferPolicy(
     val targetBufferBytes: Int,
     val maxBufferMs: Int,
+    val backBufferMs: Int = PlayerLoadControl.BACK_BUFFER_MS,
     val minBufferMs: Int = 5_000,
     val bufferForPlaybackMs: Int = 1_000,
     val bufferForPlaybackAfterRebufferMs: Int = 3_000,

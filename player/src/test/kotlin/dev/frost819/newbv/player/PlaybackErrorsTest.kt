@@ -79,6 +79,21 @@ class PlaybackErrorsTest {
     }
 
     @Test
+    fun `corrupted media data is retryable on another cdn`() {
+        // CDN 节点返回残缺的数据时，media3 报的是解析错误；换一个节点往往就好了（上游 #348）
+        listOf(
+            PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED,
+            PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED,
+            PlaybackException.ERROR_CODE_PARSING_MANIFEST_MALFORMED,
+        ).forEach { code ->
+            assertThat(isNetworkError(errorCode = code, throwable = null)).isTrue()
+        }
+        // 解码失败与源地址无关，仍然不走换线
+        assertThat(isNetworkError(errorCode = PlaybackException.ERROR_CODE_DECODING_FAILED, throwable = null))
+            .isFalse()
+    }
+
+    @Test
     fun `io exception without error code is treated as network error`() {
         assertThat(IOException("HTTP 403").isNetworkError()).isTrue()
         // 被包装的 IO 异常同样识别

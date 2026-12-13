@@ -22,10 +22,14 @@ private val AUDIO_ERROR_CODES =
     )
 
 /**
- * 换 CDN 重试可能有帮助的错误码（网络 / HTTP / 拉流超时）。
+ * 换 CDN 重试可能有帮助的错误码（网络 / HTTP / 拉流超时 / 源数据损坏）。
  *
  * 只收「换一个源地址可能自愈」的错误：权限与明文流量限制属客户端配置问题，
  * 解码与音频管线错误与源地址无关，都不在此列。
+ *
+ * 容器与清单解析失败也算：CDN 节点返回残缺的数据、或者把错误页当媒体数据回来，
+ * media3 报的是解析错误，但换一个节点往往就好了（上游 #348 的日志就是坏数据导致的
+ * `Unexpected start code prefix`），以前这类错误直接进错误态。
  */
 private val NETWORK_ERROR_CODES =
     setOf(
@@ -37,6 +41,9 @@ private val NETWORK_ERROR_CODES =
         PlaybackException.ERROR_CODE_IO_FILE_NOT_FOUND,
         PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE,
         PlaybackException.ERROR_CODE_TIMEOUT,
+        PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED,
+        PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED,
+        PlaybackException.ERROR_CODE_PARSING_MANIFEST_MALFORMED,
     )
 
 /**
