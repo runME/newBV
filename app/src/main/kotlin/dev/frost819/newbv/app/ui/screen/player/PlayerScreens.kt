@@ -12,6 +12,9 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.hilt.navigation.compose.hiltViewModel
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.navigation.NavController
 import androidx.navigation.NavGraphBuilder
 import androidx.navigation.compose.composable
@@ -155,6 +158,24 @@ fun NavGraphBuilder.livePlayerScreen(navController: NavController) {
             onDispose {
                 viewModel.detachPlayer()
                 danmakuViewModel.release()
+            }
+        }
+
+        // 切到后台（HOME 等）：停掉声音与弹幕连接，否则直播间在后台照常出声、弹幕 WebSocket 白耗流量；
+        // 回到前台只把弹幕接回来，起播留给用户按播放（与点播页一致）
+        val lifecycleOwner = LocalLifecycleOwner.current
+        DisposableEffect(lifecycleOwner) {
+            val observer =
+                LifecycleEventObserver { _, event ->
+                    when (event) {
+                        Lifecycle.Event.ON_PAUSE -> viewModel.onPlayerPageInactive()
+                        Lifecycle.Event.ON_RESUME -> viewModel.onPlayerPageActive()
+                        else -> {}
+                    }
+                }
+            lifecycleOwner.lifecycle.addObserver(observer)
+            onDispose {
+                lifecycleOwner.lifecycle.removeObserver(observer)
             }
         }
 

@@ -127,6 +127,14 @@ class LivePlayerViewModel
          */
         private var playbackWanted = true
 
+        /**
+         * 播放是在直播页失去前台时停下的，还没重新起播。
+         *
+         * 直播流没有「进度」：停一会儿播放器里的数据就落到直播窗口后面了，接着 start() 只会报错再重连。
+         * 回到前台按播放时据此直接重新进房，见 [togglePlayPause]。
+         */
+        private var staleAfterBackground = false
+
         /** 这一轮断流已经重连过几次；稳定播放一段时间后清零。 */
         private var recoveryAttempts = 0
         private var recoveryJob: Job? = null
@@ -215,6 +223,11 @@ class LivePlayerViewModel
          *
          * 不创建弹幕播放器，弹幕播放器由 [DanmakuViewModel] 管理，
          * 在 [loadLive] 时传入。
+         *
+         * 这里不再调 [dev.frost819.newbv.player.AbstractVideoPlayer.initPlayer]：
+         * `ExoMediaPlayer` 构造时已经建好了底层播放器，再调一次会建出第二个并把它顶掉，
+         * 第一个从未释放（经单例 BandwidthMeter 一直可达），每进一次直播间就漏掉一个
+         * ExoPlayer 连同挂在它上面的监听器与这个 ViewModel。
          */
         fun initVideoPlayer(context: Context) {
             val options =
@@ -224,7 +237,6 @@ class LivePlayerViewModel
                 )
             videoPlayer = exoPlayerFactory.create(context, options)
             videoPlayer?.setPlayerEventListener(videoPlayerListener)
-            videoPlayer?.initPlayer()
             videoPlayer?.setOptions()
         }
 
@@ -332,7 +344,15 @@ class LivePlayerViewModel
             }
         }
 
-        private fun connectDanmaku(realRoomId: Int) {
+        /**
+         * 接上直播弹幕：WebSocket 收实时弹幕，顺手拉一段历史弹幕铺底。
+         *
+         * @param withHistory 回到前台重连时传 `false`：进房时已经铺过一次，再铺一遍旧弹幕只是刷屏
+         */
+        private fun connectDanmaku(
+            realRoomId: Int,
+            withHistory: Boolean = true,
+        ) {
             wsJob?.cancel()
             wsJob =
                 viewModelScope.launch(Dispatchers.IO) {
@@ -347,6 +367,7 @@ class LivePlayerViewModel
                     }
                 }
 
+            if (!withHistory) return
             viewModelScope.launch {
                 runCatching {
                     dev.frost819.newbv.biliapi.http.BiliLiveHttpApi
@@ -552,8 +573,44 @@ class LivePlayerViewModel
                 }
             } else {
                 playbackWanted = true
+                if (staleAfterBackground) {
+                    // 后台停过的流已经落到直播窗口后面，接着播只会报错再重连：直接重新进房接到最新的流上
+                    staleAfterBackground = false
+                    refresh()
+                    return
+                }
                 player.start()
             }
+        }
+
+        /**
+         * 直播页失去前台（切到后台、被别的页面盖住）时调用。
+         *
+         * 暂停播放并断开弹幕 WebSocket：不然声音在后台照常出、弹幕连接白耗流量，还会被服务端按空闲踢掉。
+         * 回到前台后由用户按播放，见 [onPlayerPageActive] 与 [togglePlayPause]。
+         */
+        fun onPlayerPageInactive() {
+            playbackWanted = false
+            // 播放器里装着的流离开窗口后再按播放就接不上了，不管离开前是暂停着还是在播
+            if (_uiState.value.playerState !is LivePlayerState.Error) staleAfterBackground = true
+            // 后台不再自动重连：重连成功的流没人看，只会白耗流量
+            recoveryJob?.cancel()
+            videoPlayer?.pause()
+            if (_uiState.value.playerState !is LivePlayerState.Error) {
+                _uiState.update { it.copy(playerState = LivePlayerState.Paused, isBuffering = false) }
+            }
+            wsJob?.cancel()
+        }
+
+        /**
+         * 直播页回到前台时调用：先把弹幕接回来，起播留给用户按播放。
+         *
+         * 不在这里直接起播，和点播页的行为一致（AGENTS.md §11.10.11）：人回来了不等于要继续看。
+         */
+        fun onPlayerPageActive() {
+            val realRoomId = _uiState.value.realRoomId
+            if (realRoomId == 0 || _uiState.value.playerState is LivePlayerState.Error) return
+            connectDanmaku(realRoomId, withHistory = false)
         }
 
         /**
@@ -781,6 +838,7 @@ class LivePlayerViewModel
          */
         fun detachPlayer() {
             resetRecovery()
+            staleAfterBackground = false
             roomInfoJob?.cancel()
             loadJob?.cancel()
             reloadJob?.cancel()

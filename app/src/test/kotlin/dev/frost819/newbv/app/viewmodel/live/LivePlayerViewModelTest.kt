@@ -1,5 +1,6 @@
 package dev.frost819.newbv.app.viewmodel.live
 
+import android.content.Context
 import androidx.compose.runtime.MutableState
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
@@ -12,20 +13,26 @@ import dev.frost819.newbv.app.data.danmaku.DanmakuFilterRepository
 import dev.frost819.newbv.app.ui.state.live.LivePlayerState
 import dev.frost819.newbv.app.ui.state.live.LivePlayerUiState
 import dev.frost819.newbv.app.util.VideoCapabilityProvider
+import dev.frost819.newbv.biliapi.http.BiliLiveHttpApi
 import dev.frost819.newbv.biliapi.http.entity.live.DanmakuEvent
 import dev.frost819.newbv.biliapi.http.entity.live.RoomInfoData
 import dev.frost819.newbv.biliapi.repositories.LivePlayInfo
 import dev.frost819.newbv.biliapi.repositories.LivePlayLine
 import dev.frost819.newbv.biliapi.repositories.LiveQuality
 import dev.frost819.newbv.biliapi.repositories.LiveRepository
+import dev.frost819.newbv.biliapi.websocket.LiveDataWebSocket
 import dev.frost819.newbv.data.datastore.Prefs
 import dev.frost819.newbv.player.AbstractVideoPlayer
 import dev.frost819.newbv.player.VideoPlayerListener
+import dev.frost819.newbv.player.impl.exo.ExoMediaPlayer
 import dev.frost819.newbv.player.impl.exo.ExoPlayerFactory
+import io.mockk.clearMocks
 import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
+import io.mockk.mockkObject
+import io.mockk.unmockkObject
 import io.mockk.verify
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -34,6 +41,7 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
@@ -48,6 +56,7 @@ import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.TestInstance
 import java.io.File
+import java.io.IOException
 
 /**
  * [LivePlayerViewModel] 的单元测试。
@@ -100,11 +109,15 @@ class LivePlayerViewModelTest {
                 danmakuFilterRepository,
             )
         setVideoPlayer(mockPlayer)
+        // 弹幕 WebSocket 不能在单测里真连：换成空流，用例按需核对 connectLiveEvent 的调用
+        mockkObject(LiveDataWebSocket)
+        every { LiveDataWebSocket.connectLiveEvent(any()) } returns emptyFlow()
     }
 
     @AfterEach
     fun tearDown() {
         runCatching { viewModel.viewModelScope.cancel() }
+        unmockkObject(LiveDataWebSocket)
         Dispatchers.resetMain()
     }
 
@@ -502,6 +515,22 @@ class LivePlayerViewModelTest {
         verify { danmakuFilterRepository.prefetch() }
     }
 
+    @Test
+    fun `initVideoPlayer does not build a second underlying player`() {
+        // Given: 工厂交出的 ExoMediaPlayer 在构造时已经建好了底层播放器
+        val context = mockk<Context>(relaxed = true)
+        val player = mockk<ExoMediaPlayer>(relaxed = true)
+        every { exoPlayerFactory.create(context, any()) } returns player
+
+        // When
+        viewModel.initVideoPlayer(context)
+
+        // Then: 再调一次 initPlayer 会建出第二个 ExoPlayer 把第一个顶掉，第一个永远不释放
+        verify(exactly = 0) { player.initPlayer() }
+        verify(exactly = 1) { player.setPlayerEventListener(any()) }
+        verify(exactly = 1) { player.setOptions() }
+    }
+
     // ── Helpers ──────────────────────────────────────────────
 
     /** 读取 `videoPlayerListener` 字段（播放器事件匿名对象）。 */
@@ -531,5 +560,66 @@ class LivePlayerViewModelTest {
         @Suppress("UNCHECKED_CAST")
         val state = field.get(viewModel) as MutableStateFlow<LivePlayerUiState>
         state.value = transform(state.value)
+    }
+
+    // ── 失去前台 / 回到前台 ─────────────────────────────────
+
+    @Test
+    fun `leaving the foreground pauses playback and the play key re-enters the room`() =
+        runTest(testDispatcher) {
+            // Given: 正在播放
+            updateUiState { it.copy(roomId = 777L, realRoomId = 777, playerState = LivePlayerState.Playing) }
+            clearMocks(mockPlayer, answers = false, recordedCalls = true)
+            coEvery { liveRepository.getRoomInit(777) } throws IOException("offline")
+
+            // When: 切到后台
+            viewModel.onPlayerPageInactive()
+
+            // Then: 声音停了，状态是暂停
+            verify { mockPlayer.pause() }
+            assertThat(viewModel.uiState.value.playerState).isEqualTo(LivePlayerState.Paused)
+
+            // When: 回到前台按播放
+            viewModel.onPlayerPageActive()
+            clearMocks(mockPlayer, answers = false, recordedCalls = true)
+            viewModel.togglePlayPause()
+            advanceUntilIdle()
+
+            // Then: 不是 start() 停过的旧流，而是重新进房接到最新的流上
+            verify(exactly = 0) { mockPlayer.start() }
+            coVerify(exactly = 1) { liveRepository.getRoomInit(777) }
+        }
+
+    @Test
+    fun `returning to the foreground reconnects danmaku without resuming playback`() =
+        runTest(testDispatcher) {
+            // Given: 后台停着的直播间
+            updateUiState { it.copy(roomId = 777L, realRoomId = 777, playerState = LivePlayerState.Paused) }
+            mockkObject(BiliLiveHttpApi)
+            try {
+                clearMocks(mockPlayer, answers = false, recordedCalls = true)
+
+                // When
+                viewModel.onPlayerPageActive()
+
+                // Then: 只把弹幕接回来，起播留给用户按播放
+                verify(exactly = 0) { mockPlayer.start() }
+                verify(exactly = 1) { LiveDataWebSocket.connectLiveEvent(777) }
+                // 进房时已经铺过一次历史弹幕，回来不再铺一遍
+                coVerify(exactly = 0) { BiliLiveHttpApi.getLiveDanmuHistory(any()) }
+                assertThat(viewModel.uiState.value.playerState).isEqualTo(LivePlayerState.Paused)
+            } finally {
+                unmockkObject(BiliLiveHttpApi)
+            }
+        }
+
+    @Test
+    fun `leaving the foreground while errored keeps the error state`() {
+        updateUiState { it.copy(roomId = 777L, playerState = LivePlayerState.Error("线路异常")) }
+
+        viewModel.onPlayerPageInactive()
+
+        // 错误态上按播放本来就是「重新进房」，不能被暂停态盖掉
+        assertThat(viewModel.uiState.value.playerState).isEqualTo(LivePlayerState.Error("线路异常"))
     }
 }
