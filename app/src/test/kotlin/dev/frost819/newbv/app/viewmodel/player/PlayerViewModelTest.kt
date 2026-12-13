@@ -2574,14 +2574,19 @@ class PlayerViewModelTest {
 
     // ── loadVideoDetail cid tests ────────────────────────────
 
-    private fun fakeVideoDetail(cid: Long): VideoDetail {
+    private fun fakeVideoDetail(
+        cid: Long,
+        pages: List<VideoPage> = emptyList(),
+    ): VideoDetail {
         val detail = mockk<VideoDetail>()
         every { detail.aid } returns 10L
         every { detail.cid } returns cid
+        every { detail.title } returns "详情标题"
         every { detail.author } returns Author(mid = 42L, name = "UP", face = "face")
         // 普通视频：不重定向到番剧分集
         every { detail.redirectToEp } returns false
         every { detail.epid } returns null
+        every { detail.pages } returns pages
         return detail
     }
 
@@ -3787,54 +3792,95 @@ class PlayerViewModelTest {
             coVerify(exactly = 0) { videoPlayRepository.getPgcPlayData(any(), any(), any(), any(), any(), any()) }
         }
 
-    // ── init 与播放列表 ─────────────────────────────────────────
+    // ── ensureVideoList（直进播放兜底分集列表）────────────────────
 
-    @Test
-    fun `init keeps the playlist the detail page filled for the current video`() {
-        // 视频详情页、番剧详情页在跳转播放器前填好了 UGC 合集或整季分集，不能被换成单个视频。
-        // init 的状态更新是同步的：不进 runTest，免得它启动的周期任务拖垮调度器
-        val playlist = MutableStateFlow(listOf(VideoListItem(aid = 100L, cid = 200L, title = "合集里的当前视频")))
-        every { videoInfoRepository.videoList } returns playlist
+    private val seededVideoList = MutableStateFlow<List<VideoListItem>>(emptyList())
 
-        viewModel.init(
-            aid = 100L,
-            cid = 200L,
-            epid = 62780,
-            title = "Test",
-            lastPlayed = 0,
-            fromSeason = false,
-            subType = 0,
-            seasonId = 0,
-            authorName = "UP",
-        )
-
-        verify(exactly = 0) { videoInfoRepository.updateVideoList(any()) }
-    }
-
-    @Test
-    fun `init replaces a playlist left over by another video with the current video`() {
-        // 播放列表是进程级共享的：从历史、搜索直进播放器时没有详情页来填，留着的是上一个视频的选集
-        val playlist = MutableStateFlow(listOf(VideoListItem(aid = 1L, cid = 2L, title = "上一个视频")))
-        every { videoInfoRepository.videoList } returns playlist
-
-        viewModel.init(
-            aid = 100L,
-            cid = 200L,
-            epid = null,
-            title = "当前视频",
-            lastPlayed = 0,
-            fromSeason = false,
-            subType = 0,
-            seasonId = 0,
-            authorName = "UP",
-        )
-
-        verify(exactly = 1) {
-            videoInfoRepository.updateVideoList(
-                listOf(VideoListItem(aid = 100L, cid = 200L, title = "当前视频")),
-            )
+    /** 让 repository 的 videoList 真实可写，便于断言兜底写入结果。 */
+    private fun stubWritableVideoList() {
+        seededVideoList.value = emptyList()
+        every { videoInfoRepository.videoList } returns seededVideoList
+        every { videoInfoRepository.updateVideoList(any()) } answers {
+            seededVideoList.value = firstArg()
         }
     }
+
+    @Test
+    fun `loadVideoDetail seeds video list for direct play`() =
+        runPlayerTest {
+            // 回归：不经过详情页直进播放时列表为空，方向键上的分集面板空白
+            stubWritableVideoList()
+            every { videoInfoRepository.videoDetail } returns MutableStateFlow(fakeVideoDetail(cid = 111L))
+            initSession(aid = 10, cid = 0L)
+
+            viewModel.loadVideoDetail(aid = 10)
+            runCurrent()
+
+            val list = seededVideoList.value
+            assertThat(list).hasSize(1)
+            assertThat(list[0].aid).isEqualTo(10L)
+            assertThat(list[0].cid).isEqualTo(111L)
+            assertThat(list[0].title).isEqualTo("详情标题")
+        }
+
+    @Test
+    fun `loadVideoDetail seeds video list with detail pages for multi part video`() =
+        runPlayerTest {
+            stubWritableVideoList()
+            val pages =
+                listOf(
+                    VideoPage(cid = 111L, index = 1, title = "P1", duration = 60, dimension = Dimension(1920, 1080)),
+                    VideoPage(cid = 222L, index = 2, title = "P2", duration = 60, dimension = Dimension(1920, 1080)),
+                )
+            every { videoInfoRepository.videoDetail } returns
+                MutableStateFlow(fakeVideoDetail(cid = 111L, pages = pages))
+            initSession(aid = 10, cid = 0L)
+
+            viewModel.loadVideoDetail(aid = 10)
+            runCurrent()
+
+            val list = seededVideoList.value
+            assertThat(list).hasSize(1)
+            assertThat(list[0].ugcPages).hasSize(2)
+        }
+
+    @Test
+    fun `loadVideoDetail keeps existing list prepared by detail page`() =
+        runPlayerTest {
+            // 详情页已写入的合集/单视频列表不得被兜底覆盖
+            val prepared =
+                listOf(
+                    VideoListItem(aid = 10, cid = 111, title = "合集第一集"),
+                    VideoListItem(aid = 20, cid = 222, title = "合集第二集"),
+                )
+            seededVideoList.value = prepared
+            every { videoInfoRepository.videoList } returns seededVideoList
+            every { videoInfoRepository.videoDetail } returns MutableStateFlow(fakeVideoDetail(cid = 111L))
+            initSession(aid = 10, cid = 111L)
+
+            viewModel.loadVideoDetail(aid = 10)
+            runCurrent()
+
+            assertThat(seededVideoList.value).isEqualTo(prepared)
+            verify(exactly = 0) { videoInfoRepository.updateVideoList(any()) }
+        }
+
+    @Test
+    fun `loadVideoDetail seeds video list even when detail load failed`() =
+        runPlayerTest {
+            // 详情失败时也要有单项兜底，保证选集入口存在
+            stubWritableVideoList()
+            every { videoInfoRepository.videoDetail } returns MutableStateFlow(null)
+            initSession(aid = 10, cid = 222L)
+
+            viewModel.loadVideoDetail(aid = 10)
+            runCurrent()
+
+            val list = seededVideoList.value
+            assertThat(list).hasSize(1)
+            assertThat(list[0].cid).isEqualTo(222L)
+            assertThat(list[0].title).isEqualTo("Video")
+        }
 
     // ── 番剧分集的选集列表 ───────────────────────────────────────
 

@@ -453,19 +453,14 @@ class PlayerViewModel
             startClockUpdater()
             // 同时观看人数观察者：监听 cid 变化即时拉取，就绪后周期刷新
             startOnlineWatchingObserver()
-
-            // 共享的播放列表是进程级的。列表里没有当前视频，说明它是上一个视频留下的
-            // （直进播放器没有详情页来填充），先只放当前视频，选集面板才不会列出别的视频；
-            // 列表里有当前视频则是详情页刚填好的（UGC 合集、番剧分集），保持不动
-            if (videoInfoRepository.videoList.value.none { it.aid == aid }) {
-                videoInfoRepository.updateVideoList(listOf(VideoListItem(aid = aid, cid = cid, title = title)))
-            }
         }
 
         /**
          * 加载视频详情（分 P、历史进度、作者、番剧分集身份）。
          *
-         * 视频列表由详情页在导航前通过 [VideoInfoRepository] 填充；播放器直接打开时由 [init] 兜底。
+         * 视频列表优先使用详情页在导航前通过 [VideoInfoRepository] 填充的数据；
+         * 若播放器直接打开（无详情页上下文）则由 [ensureVideoList] 以详情兜底填充，
+         * 保证播放器内选集列表可用。
          *
          * 详情页刚加载过的同一个视频直接复用，不再请求：从详情页点「播放」时，这些请求几秒前刚发过
          * 一遍，而它们排在取播放地址之前，等于每看一个视频都白等一个网络往返。
@@ -528,6 +523,9 @@ class PlayerViewModel
                 )
             }
 
+            // 详情就绪后再兜底播放列表，保证直进播放时方向键上的分集面板可用
+            ensureVideoList(detail = detail)
+
             if (streamIdentityChanged) {
                 // 按旧身份取的那一次可能已经失败，并顺手收起了播放意图（见 failPlayback）。
                 // 那不是用户暂停：重取时把意图接回来，否则新地址到了也只是停在首帧
@@ -550,6 +548,39 @@ class PlayerViewModel
 
             // 分集 ID 此时就位（路由给的，或从详情的重定向地址补的），选集列表可以补整季分集了
             loadPgcEpisodes()
+        }
+
+        /**
+         * 确保当前播放视频存在于播放列表中。
+         *
+         * 从详情页进入时，列表已由详情页在跳转前写入（单视频或所选合集分集），
+         * 此处不得覆盖。直进播放（`showVideoInfo` 关闭时从首页、推荐、搜索等卡片
+         * 直接进入）没有详情页上下文，列表为空，导致方向键上打开的分集面板空白，
+         * 且因找不到当前 cid 无法定位焦点。
+         *
+         * 兜底策略：标题取详情标题，分 P 直接取详情已返回的 pages（无需再等
+         * `updateUgcPages` 额外请求）；详情加载失败时也至少以当前播放状态生成单项，
+         * 保证选集入口始终可用。
+         *
+         * @param detail 属于当前视频的详情，null 表示详情未加载成功
+         */
+        private fun ensureVideoList(detail: VideoDetail?) {
+            val state = _uiState.value
+            if (state.aid <= 0L) return
+            // 列表已包含当前视频（详情页已准备）时保持原样
+            if (videoInfoRepository.videoList.value.any { it.aid == state.aid }) return
+
+            videoInfoRepository.updateVideoList(
+                listOf(
+                    VideoListItem(
+                        aid = state.aid,
+                        cid = state.cid,
+                        title = detail?.title?.takeIf { it.isNotBlank() } ?: state.title,
+                        ugcPages = detail?.pages?.takeIf { it.size > 1 },
+                    ),
+                ),
+            )
+            logger.info { "Seed video list for direct play: aid=${state.aid}, cid=${state.cid}" }
         }
 
         /**

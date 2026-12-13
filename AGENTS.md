@@ -1642,7 +1642,7 @@ if (sessData.isEmpty()) {
   - **切换视频时取消在途请求，写入前核对还是当前视频**：两步都要做（§6.4.3）。`playNewVideo` 开头取消在途的请求；请求若在不可取消的调用段里返回，取消拦不住它，所以写入前还要核对 `epid` 和 `aid`。
   - **同一个分集正在取时不重复请求**：`playNewVideo` 末尾和详情协程各触发一次。用 `Job.isActive` 判断，不要用「正在加载的分集 ID」这类标记——被取消的任务清标记的时机不可控。
   - **取不到就保持原列表**：失败、超时（10 秒）、空列表都返回 null，不影响播放。
-- **直进时清掉遗留列表**：`PlayerViewModel.init()` 发现列表里没有当前视频，就先只放当前视频。有当前视频说明是详情页刚填的（UGC 合集、番剧分集），不动。
+- **直进时清掉遗留列表**：用上游的 `PlayerViewModel.ensureVideoList()`（a38c1b0），在详情加载之后兜底。列表里没有当前视频时只放当前视频（标题取详情标题，分 P 取详情里的 pages；详情失败时用播放状态里的标题）；有当前视频说明是详情页刚填的（UGC 合集、番剧分集），不动。详情回来之前列表还是上一个视频留下的，本分支原先在 `init()` 里提前替换的做法已去掉（上游维护者为先，见 §7.4）。
 - **上下集的定位只有一个入口**：`PlayerViewModel.playingPosition()` 返回「列表项下标 + 分 P 下标」，`findNextPlayTarget()` / `findPreviousPlayTarget()` 都从它出发，不要各写一套查找。
   - **先按 cid 找，分 P 优先于视频自身**：多 P 视频第 1 个分 P 的 cid 就是视频的 cid，先认分 P，上下集才是在分 P 之间走；认成分 P 后，下一个是它的下一个分 P，最后一个分 P 之后才是列表的后一项。
   - **播的是视频本身、不在它的任何分 P 上时**（分 P 下标为 -1，或者分 P 列表里没有这个 cid），下一个是列表的后一项，不是第一个分 P。
@@ -1650,7 +1650,7 @@ if (sessData.isEmpty()) {
   - **当前视频不在列表里就没有上下集目标**：不要把下标钳到 0 去读列表的第一项，那是别的视频。
 - **番剧分集项不挂分 P**：`VideoInfoRepository.updateUgcPages()` 给列表里的视频补分 P 时跳过 `epid != null` 的项。合集稿件与第 1 集共用 aid，播到第 1 集时能查到合集稿件的全部 13 个分 P，挂上去会让选集面板里第 1 集下面多出一份与整季分集重复的列表。
 
-**测试**：`EpisodeDisplayTitleTest`；`VideoListItemTest` 的 `toVideoListItems` 一组；`VideoInfoRepositoryTest` 的 `getPgcEpisodes` 一组和 `updateUgcPages does not hang the pages of a collection upload under its first episode`；`SeasonDetailViewModelTest` 的标题用例；`PlayerViewModelTest` 的「init 与播放列表」「番剧分集的选集列表」「上下集的定位」三组。
+**测试**：`EpisodeDisplayTitleTest`；`VideoListItemTest` 的 `toVideoListItems` 一组；`VideoInfoRepositoryTest` 的 `getPgcEpisodes` 一组和 `updateUgcPages does not hang the pages of a collection upload under its first episode`；`SeasonDetailViewModelTest` 的标题用例；`PlayerViewModelTest` 的「ensureVideoList（直进播放兜底分集列表）」「番剧分集的选集列表」「上下集的定位」三组。
 
 **没有实测的部分**：gRPC 历史里 `CARD_OGV` 的 `oid` 是否为 aid、`uri` 的格式都没实测，所以没有去解析 `uri` 来补分集 ID，App 接口下的番剧历史条目仍是直进播放器，靠播放器补整季分集。Web 历史接口的两种条目已在盒子上用真实条目确认（见上面的「原因」）。
 
