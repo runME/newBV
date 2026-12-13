@@ -1945,7 +1945,7 @@ suspend fun loadVideoDetail(aid: Long, bvid: String = "") {
 - `navigateToVideoDetailFromPlayer(aid)` — 播放器内打开详情
 - `navigateToVideoPlayer(route)` — 所有「进入点播播放器」的导航都必须经过这里（见上）
 - `navigateFromVideoCard(data, forceDetail)` — 视频卡统一导航：番剧（有 EP ID）→ 番剧详情；否则按 `showVideoInfo` 进详情，或经 `navigateToVideoPlayer` 直进播放器；`forceDetail=true` 用于卡片“详情”操作
-- `navigateFromSearch(keyword)` — 搜索提交入口：关键词是 BV 号时直接打开对应视频（遵循 `showVideoInfo`），否则进搜索结果页
+- `navigateToVideoById(input)` — 搜索提交入口（上游的写法）：输入是 BV 号、AV 号或视频链接时直接打开视频详情页并返回 true，不看 `showVideoInfo`；否则返回 false、不发生导航，由调用方进搜索结果页
 
 #### 11.10.9 断点续播/切集后弹幕引擎时钟不对齐（长时间无弹幕）
 

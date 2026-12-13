@@ -37,7 +37,7 @@ import androidx.tv.material3.rememberDrawerState
 import dev.frost819.newbv.app.ui.component.rememberDoublePressExit
 import dev.frost819.newbv.app.ui.component.rememberFocusSaver
 import dev.frost819.newbv.app.ui.component.user.UserPanel
-import dev.frost819.newbv.app.ui.navigation.navigateFromSearch
+import dev.frost819.newbv.app.ui.navigation.navigateToVideoById
 import dev.frost819.newbv.app.ui.screen.home.HomeContent
 import dev.frost819.newbv.app.viewmodel.user.UserViewModel
 import dev.frost819.newbv.data.datastore.LeftNaviItem
@@ -158,8 +158,15 @@ fun MainScreen(
                             focusRequester = homeFocusRequester,
                             focusSaver = focusSaver,
                             onSearch = { keyword ->
-                                searchInputViewModel.commitSearch(keyword) {
-                                    navController.navigateFromSearch(keyword)
+                                // 输入是 BV 号 / AV 号 / 视频链接时直接打开详情页，
+                                // 其余情况走普通搜索
+                                if (!navController.navigateToVideoById(keyword)) {
+                                    searchInputViewModel.commitSearch(keyword) {
+                                        navController.navigate(
+                                            dev.frost819.newbv.app.ui.navigation
+                                                .SearchResultRoute(keyword = keyword),
+                                        )
+                                    }
                                 }
                             },
                         )
