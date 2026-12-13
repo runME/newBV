@@ -2,6 +2,7 @@ package dev.frost819.newbv.player.impl.exo
 
 import android.content.Context
 import androidx.annotation.OptIn
+import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.ColorInfo
 import androidx.media3.common.Effect
@@ -25,7 +26,6 @@ import androidx.media3.exoplayer.hls.playlist.HlsMediaPlaylist
 import androidx.media3.exoplayer.hls.playlist.HlsMultivariantPlaylist
 import androidx.media3.exoplayer.hls.playlist.HlsPlaylist
 import androidx.media3.exoplayer.hls.playlist.HlsPlaylistParserFactory
-import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.mediacodec.MediaCodecUtil
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.MediaSource
@@ -40,6 +40,7 @@ import dev.frost819.newbv.player.VideoEnhanceState
 import dev.frost819.newbv.player.VideoPlayerOptions
 import dev.frost819.newbv.player.decideVideoEnhance
 import dev.frost819.newbv.player.formatBitrateKbps
+import dev.frost819.newbv.player.formatBytesPerSecond
 import dev.frost819.newbv.player.formatMinSec
 import dev.frost819.newbv.player.impl.exo.effect.VideoEnhanceEffects
 import dev.frost819.newbv.player.isAudioRenderError
@@ -54,9 +55,10 @@ import java.util.Locale
  * 基于 Media3 (ExoPlayer) 的播放器实现。
  *
  * 支持：
- * - DASH 视频流（视频+音频分离，使用 [MergingMediaSource] 合并）
- * - HLS / FLV 直播流（使用 [ProgressiveMediaSource]）
- * - 软件解码 / 硬件解码切换
+ * - B 站 DASH 视频流：视频与音频各是一个独立的媒体文件，用 [MergingMediaSource] 合并播放
+ * - HLS 直播流（[HlsMediaSource]，见 [createMediaSource]）；FLV / 其它渐进式流由
+ *   [DefaultMediaSourceFactory] 按内容探测处理
+ * - 软件解码 / 硬件解码切换；解码器初始化失败时自动退到下一优先级的解码器
  * - 端侧画质增强（GPU 锐化 + 放大，见 [setVideoEnhance]）
  *
  * @param context Android Context
@@ -77,6 +79,17 @@ class ExoMediaPlayer(
         private const val BEHIND_LIVE_WINDOW_RECOVER_WINDOW_MS = 15_000L
         private const val BEHIND_LIVE_WINDOW_RECOVER_MIN_INTERVAL_MS = 1_200L
         private const val BEHIND_LIVE_WINDOW_MAX_RECOVERS = 2
+
+        /**
+         * 媒体类音频属性：系统按「影片 / 媒体」的音量曲线选输出设备与音量，
+         * 也是申请音频焦点时登记的用途。
+         */
+        private val MEDIA_AUDIO_ATTRIBUTES =
+            AudioAttributes
+                .Builder()
+                .setUsage(C.USAGE_MEDIA)
+                .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
+                .build()
     }
 
     /** ExoPlayer 实例，在 [initPlayer] 中创建 */
@@ -163,7 +176,11 @@ class ExoMediaPlayer(
             options.userAgent?.let { setUserAgent(it) }
         }
 
-    private val dataSourceFactory = DefaultDataSource.Factory(context, httpDataSourceFactory)
+    /** 网络吞吐计：挂在数据源上，按最近 3 秒的传输量算「字节 / 秒」，供 [tcpSpeed] 读。 */
+    private val throughputMeter = SlidingWindowThroughput()
+
+    private val dataSourceFactory =
+        DefaultDataSource.Factory(context, httpDataSourceFactory).setTransferListener(throughputMeter)
 
     init {
         initPlayer()
@@ -172,8 +189,11 @@ class ExoMediaPlayer(
     override fun initPlayer() {
         val renderersFactory =
             DefaultRenderersFactory(context).apply {
+                // media3 默认只试优先级最高的那个解码器，初始化失败就直接报错；打开回退后它会接着试
+                // 优先级次之的（硬解失败 → 软解），用户看不到报错，上层也不必重建播放器再试一轮
+                setEnableDecoderFallback(true)
                 if (options.enableSoftwareVideoDecoder) {
-                    // 强制软件解码：只选择 OMX.google.* / c2.android.* 开头的解码器
+                    // 强制软件解码：只保留 media3 标记为 softwareOnly 的解码器（OMX.google.* / c2.android.*）
                     setMediaCodecSelector { mimeType, requiresSecureDecoder, requiresTunnelingDecoder ->
                         val allDecoders =
                             MediaCodecUtil.getDecoderInfos(
@@ -181,21 +201,20 @@ class ExoMediaPlayer(
                                 requiresSecureDecoder,
                                 requiresTunnelingDecoder,
                             )
-                        val softwareDecoders =
-                            allDecoders.filter {
-                                it.name.startsWith("OMX.google.") || it.name.startsWith("c2.android.")
-                            }
                         // 兜底回退到硬解
-                        softwareDecoders.ifEmpty { allDecoders }
+                        allDecoders.filter { it.softwareOnly }.ifEmpty { allDecoders }
                     }
-                } else {
-                    setMediaCodecSelector(MediaCodecSelector.DEFAULT)
                 }
+                // 不强制软解时不改选择器：media3 的默认顺序已经把纯软件解码器排在最后
+                // （MediaCodecUtil.getDecoderInfosSortedBySoftwareOnly），配合上面的解码器回退，
+                // 硬解起不来时自然落到软解
             }
         mPlayer =
             ExoPlayer
                 .Builder(context)
                 .setRenderersFactory(renderersFactory)
+                // 起播时申请音频焦点：系统里同一时刻只让一个应用出声，被别的应用抢走焦点时自动暂停
+                .setAudioAttributes(MEDIA_AUDIO_ATTRIBUTES, true) // handleAudioFocus
                 // 限制缓冲时长与字节数：默认 50 秒窗在 4K 高码率流上会占满低内存电视的堆
                 .setLoadControl(PlayerLoadControl.create())
                 .setSeekForwardIncrementMs(1000 * 10)
@@ -308,10 +327,6 @@ class ExoMediaPlayer(
 
     override fun stop() {
         mPlayer?.stop()
-    }
-
-    override fun reset() {
-        TODO("Not yet implemented")
     }
 
     override val isPlaying: Boolean
@@ -449,8 +464,9 @@ class ExoMediaPlayer(
             mPlayer?.setPlaybackSpeed(value)
         }
 
+    /** 最近 3 秒的网络吞吐（字节 / 秒），只算网络传输；没有流量时为 0。 */
     override val tcpSpeed: Long
-        get() = 0L
+        get() = throughputMeter.bytesPerSecond()
 
     override fun onPlaybackStateChanged(playbackState: Int) {
         when (playbackState) {
@@ -535,6 +551,7 @@ class ExoMediaPlayer(
                 audio: ${(mPlayer?.audioFormat?.bitrate ?: 0).formatBitrateKbps()}
                 video codec: ${mPlayer?.videoFormat?.sampleMimeType ?: "null"}
                 audio codec: ${mPlayer?.audioFormat?.sampleMimeType ?: "null"} ($audioRendererName)
+                net: ${tcpSpeed.formatBytesPerSecond()}
                 enhance: $videoEnhanceState ${appliedEnhanceEffects.size} effect(s) view=${surfaceWidth}x$surfaceHeight
                 """.trimIndent()
         }
@@ -544,9 +561,9 @@ class ExoMediaPlayer(
         get() = findAudioRendererName()
 
     private fun findAudioRendererName(): String {
-        val rendererCount = mPlayer?.rendererCount ?: return "UnknownRenderer"
-        for (i in 0 until rendererCount) {
-            val renderer = mPlayer!!.getRenderer(i)
+        val player = mPlayer ?: return "UnknownRenderer"
+        for (i in 0 until player.rendererCount) {
+            val renderer = player.getRenderer(i)
             if (renderer.trackType == C.TRACK_TYPE_AUDIO && renderer.state == Renderer.STATE_STARTED) {
                 return renderer.name
             }
@@ -691,5 +708,6 @@ private class ExtXStartStrippingParser(
  *
  * [Format.colorInfo] 在码流没标注时可能为空，所以杜比视界另按 MIME 类型判断。
  */
+@OptIn(UnstableApi::class)
 private fun Format.isHdrFormat(): Boolean =
     ColorInfo.isTransferHdr(colorInfo) || sampleMimeType == MimeTypes.VIDEO_DOLBY_VISION

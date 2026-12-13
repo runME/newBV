@@ -40,8 +40,6 @@ class AbstractVideoPlayerTest {
 
         override fun stop() {}
 
-        override fun reset() {}
-
         override val isPlaying: Boolean = false
 
         override fun seekTo(time: Long) {}
@@ -191,13 +189,6 @@ class AbstractVideoPlayerTest {
         override fun stop() {
             calls.add("stop")
             _isPlaying = false
-        }
-
-        override fun reset() {
-            calls.add("reset")
-            _isPlaying = false
-            _currentPosition = 0
-            _duration = 0
         }
 
         override val isPlaying: Boolean get() = _isPlaying
@@ -662,7 +653,6 @@ class AbstractVideoPlayerTest {
         player.seekTo(30000L)
         player.start()
         player.stop()
-        player.reset()
         player.release()
 
         assertThat(player.calls)
@@ -676,7 +666,6 @@ class AbstractVideoPlayerTest {
                 "seekTo",
                 "start",
                 "stop",
-                "reset",
                 "release",
             ).inOrder()
     }
@@ -794,16 +783,6 @@ class AbstractVideoPlayerTest {
         player.start()
 
         player.stop()
-
-        assertThat(player.isPlaying).isFalse()
-    }
-
-    @Test
-    fun `isPlaying is false after reset`() {
-        val player = SpyVideoPlayer()
-        player.start()
-
-        player.reset()
 
         assertThat(player.isPlaying).isFalse()
     }
@@ -1037,21 +1016,6 @@ class AbstractVideoPlayerTest {
                 "onPlay",
                 "onEnd",
             ).inOrder()
-    }
-
-    @Test
-    fun `reset clears playback state`() {
-        val player = SpyVideoPlayer()
-
-        player.start()
-        player.seekTo(60000L)
-        player.setTestDuration(120000L)
-
-        player.reset()
-
-        assertThat(player.isPlaying).isFalse()
-        assertThat(player.currentPosition).isEqualTo(0L)
-        assertThat(player.duration).isEqualTo(0L)
     }
 
     @Test

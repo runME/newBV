@@ -32,8 +32,6 @@ class PlayerFactoryTest {
 
         override fun stop() {}
 
-        override fun reset() {}
-
         override val isPlaying: Boolean = false
 
         override fun seekTo(time: Long) {}

@@ -1,5 +1,6 @@
 package dev.frost819.newbv.player
 
+import com.google.common.truth.Truth.assertThat
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Test
 
@@ -34,5 +35,16 @@ class ExtendsTest {
     fun `formatBitrateKbps returns unknown for missing value`() {
         assertEquals("未知", 0.formatBitrateKbps())
         assertEquals("未知", (-1).formatBitrateKbps())
+    }
+
+    @Test
+    fun `formatBytesPerSecond switches to MB per second above 1024 KB`() {
+        assertThat(0L.formatBytesPerSecond()).isEqualTo("0 KB/s")
+        assertThat(1_024L.formatBytesPerSecond()).isEqualTo("1 KB/s")
+        // 356000 / 1024 = 347.66，不带小数
+        assertThat(356_000L.formatBytesPerSecond()).isEqualTo("348 KB/s")
+        // 1200000 / 1024 / 1024 = 1.14
+        assertThat(1_200_000L.formatBytesPerSecond()).isEqualTo("1.1 MB/s")
+        assertThat((5L * 1024 * 1024).formatBytesPerSecond()).isEqualTo("5.0 MB/s")
     }
 }

@@ -1,8 +1,12 @@
+@file:OptIn(UnstableApi::class)
+
 package dev.frost819.newbv.player
 
+import androidx.annotation.OptIn
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.VideoFrameProcessingException
 import androidx.media3.common.util.GlUtil
+import androidx.media3.common.util.UnstableApi
 import java.io.IOException
 
 /*
@@ -10,6 +14,9 @@ import java.io.IOException
  *
  * 播放器实现用它判断是否需要切换音轨 / 编码，ViewModel 用它给出面向用户的文案，
  * 避免把 media3 的错误码散落到各处。
+ *
+ * 这里的错误码与异常类型里有 media3 标了 [UnstableApi] 的，整文件统一 [OptIn]：
+ * 标在顶层属性声明上 lint 不认（`UnsafeOptInUsageError` 照报），标在文件上才生效。
  */
 
 /** media3 明确标记的音频管线错误码（AudioTrack 初始化 / 写入 / 直通失败）。 */

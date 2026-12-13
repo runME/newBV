@@ -128,7 +128,7 @@ class ExoMediaPlayerTest {
     }
 
     @Test
-    fun tcpSpeed_returnsZero() {
+    fun tcpSpeed_isZeroBeforeAnyNetworkTransfer() {
         val speed = runOnMain { player.tcpSpeed }
         assertThat(speed).isEqualTo(0L)
     }
@@ -141,6 +141,18 @@ class ExoMediaPlayerTest {
         assertThat(info).contains("resolution:")
         assertThat(info).contains("video codec:")
         assertThat(info).contains("audio codec:")
+        assertThat(info).contains("net:")
+    }
+
+    @Test
+    fun play_claimsAudioFocusAndKeepsPlayWhenReady() {
+        // 申请焦点失败时 media3 会把 playWhenReady 置回 false；这里确认起播意图不被音频焦点改写
+        runOnMainVoid {
+            player.setOptions()
+            player.start()
+        }
+        val playWhenReady = runOnMain { player.mPlayer?.playWhenReady }
+        assertThat(playWhenReady).isTrue()
     }
 
     @Test

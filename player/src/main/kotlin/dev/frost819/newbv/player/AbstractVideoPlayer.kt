@@ -45,9 +45,6 @@ abstract class AbstractVideoPlayer {
     /** 停止播放 */
     abstract fun stop()
 
-    /** 重置播放器状态 */
-    abstract fun reset()
-
     /** 是否正在播放 */
     abstract val isPlaying: Boolean
 
@@ -72,7 +69,11 @@ abstract class AbstractVideoPlayer {
     /** 播放速度（1.0 = 正常速度） */
     abstract var speed: Float
 
-    /** 当前缓冲的网速（字节/秒），部分实现可能返回 0 */
+    /**
+     * 最近的网络吞吐（字节 / 秒），统计的是媒体数据的下载速度。
+     *
+     * 不经过网络的传输（本地文件、asset）不计入；没有流量时返回 0。
+     */
     abstract val tcpSpeed: Long
 
     /** 调试信息字符串 */

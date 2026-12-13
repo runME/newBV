@@ -39,3 +39,19 @@ fun Int.formatBitrateKbps(): String =
     } else {
         "${this / 1000} kbps"
     }
+
+/**
+ * 将吞吐（字节 / 秒）格式化为带单位的文本。
+ *
+ * 换算按 1024 进制，与系统工具显示文件大小的习惯一致；1 MB/s 以内不带小数，
+ * 以上的保留一位——调试面板上要的是量级，不是精确到个位数的数字。
+ *
+ * @return 形如 `356 KB/s`、`1.2 MB/s` 的文本；没有流量时返回 `0 KB/s`
+ */
+fun Long.formatBytesPerSecond(): String {
+    val kibPerSecond = this / 1024.0
+    if (kibPerSecond < 1024) {
+        return String.format(Locale.ROOT, "%.0f KB/s", kibPerSecond)
+    }
+    return String.format(Locale.ROOT, "%.1f MB/s", kibPerSecond / 1024)
+}
