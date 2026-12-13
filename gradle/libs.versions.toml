@@ -9,27 +9,40 @@ detekt = "1.23.7"
 versions-plugin = "0.52.0"
 
 # === AndroidX ===
-activity = "1.10.1"
-core = "1.16.0"
-core-splashscreen = "1.0.1"
-lifecycle = "2.9.0"
-navigation = "2.9.0"
+# AndroidX 自 2025.12 起的新版本普遍把 minSdk 提到 23（Compose 1.10+/DataStore 1.3/navigation 2.10
+# 提到 24），本项目锁定 minSdk 21（AGENTS.md §1.3），下面每一项都是仍支持 API 21 的最新版本。
+# 想跟进更新的 AndroidX 必须先决定是否放弃 Android 5/6 设备；lint 的 GradleDependency 告警
+# 对这些库是预期内的，不要照着它升。
+activity = "1.11.0"
+core = "1.17.0"
+core-splashscreen = "1.2.0"
+lifecycle = "2.9.4"
+navigation = "2.9.8"
+# 1.2.0 起 minSdk 23
 datastore = "1.1.7"
-room = "2.7.1"
+# 2.8.0 起 minSdk 23
+room = "2.7.2"
+# 安装 APK 内的 Baseline Profile；与 Compose 传递带入的版本保持一致
+profileinstaller = "1.4.1"
 
 # === Compose ===
 # Compose 核心库（ui/foundation/animation/material/material-icons）由 BOM 统一版本，
 # 需单独锁版本的库（material3、tv-*）保留显式 version。
-compose-bom = "2025.06.00"
-compose-material3 = "1.4.0-alpha15"
+# BOM 2025.12.00（Compose 1.10.0）起 minSdk 23；2025.11.01 对应 Compose 1.9.5
+compose-bom = "2025.11.01"
+# 1.5.0 起 minSdk 24
+compose-material3 = "1.4.0"
+# 以下两个库的 1.1.0-beta01 / 1.0.0-beta01 起 minSdk 23，正式版同样如此，只能停在 alpha
 compose-tv = "1.1.0-alpha01"
 compose-tv-foundation = "1.0.0-alpha12"
 
 # === Media3 ===
-media3 = "1.8.0"
+# 1.9.0 起 minSdk 23
+media3 = "1.8.1"
 
 # === Hilt ===
 hilt = "2.60.1"
+# 1.3.0 起 minSdk 23
 hilt-navigation-compose = "1.2.0"
 
 # === Networking ===
@@ -37,7 +50,7 @@ ktor = "3.1.3"
 # 不低于 1.76.0：grpc-java 的 protoc 插件在 1.75 及之前，其 osx-aarch_64 产物与 x86_64 二进制
 # 逐字节相同，Apple Silicon 上必须依赖 Rosetta 2 才能构建；1.76.0 起才是 x86_64 + arm64 通用二进制。
 # 代码生成插件与此处同版本（见 bili-api-grpc/build.gradle.kts）。
-grpc = "1.76.3"
+grpc = "1.86.0"
 grpc-kotlin = "1.4.1"
 protobuf = "4.31.0"
 # 与 ktor-client-okhttp / media3-datasource-okhttp / coil-network-okhttp 的传递版本保持一致
@@ -59,7 +72,9 @@ ashley = "1.7.4"
 androidsvg = "1.4"
 brotli = "0.1.2"
 qrcode = "3.3.0"
-material = "1.12.0"
+# 1.14.0 起该库 minSdk 提到 23，与本项目锁定的 minSdk 21（AGENTS.md §1.3）冲突；
+# 1.13.0 是仍支持 API 21 的最新稳定版，项目里只用它当 Theme.NewBV 的父主题。
+material = "1.13.0"
 
 # === Testing ===
 junit-jupiter = "5.10.2"
@@ -70,10 +85,10 @@ turbine = "1.1.0"
 truth = "1.4.2"
 kotlinx-coroutines-test = "1.10.2"
 robolectric = "4.12.2"
-androidx-test-core = "1.6.1"
-androidx-test-junit = "1.2.1"
-androidx-test-runner = "1.6.1"
-androidx-test-rules = "1.6.1"
+androidx-test-core = "1.7.0"
+androidx-test-junit = "1.3.0"
+androidx-test-runner = "1.7.0"
+androidx-test-rules = "1.7.0"
 leakcanary = "2.14"
 
 [libraries]
@@ -95,6 +110,7 @@ androidx-navigation-compose = { group = "androidx.navigation", name = "navigatio
 # === AndroidX - DataStore ===
 androidx-datastore-preferences = { group = "androidx.datastore", name = "datastore-preferences", version.ref = "datastore" }
 androidx-datastore = { group = "androidx.datastore", name = "datastore", version.ref = "datastore" }
+androidx-profileinstaller = { group = "androidx.profileinstaller", name = "profileinstaller", version.ref = "profileinstaller" }
 
 # === AndroidX - Room ===
 androidx-room-runtime = { group = "androidx.room", name = "room-runtime", version.ref = "room" }
@@ -140,6 +156,7 @@ ktor-client-okhttp = { group = "io.ktor", name = "ktor-client-okhttp", version.r
 ktor-client-content-negotiation = { group = "io.ktor", name = "ktor-client-content-negotiation", version.ref = "ktor" }
 ktor-client-encoding = { group = "io.ktor", name = "ktor-client-encoding", version.ref = "ktor" }
 ktor-client-serialization-kotlinx = { group = "io.ktor", name = "ktor-serialization-kotlinx-json", version.ref = "ktor" }
+ktor-client-mock = { group = "io.ktor", name = "ktor-client-mock", version.ref = "ktor" }
 ktor-server-core = { group = "io.ktor", name = "ktor-server-core", version.ref = "ktor" }
 ktor-server-cio = { group = "io.ktor", name = "ktor-server-cio", version.ref = "ktor" }
 okhttp = { group = "com.squareup.okhttp3", name = "okhttp", version.ref = "okhttp" }
@@ -177,6 +194,7 @@ junit-vintage-engine = { group = "org.junit.vintage", name = "junit-vintage-engi
 junit-platform-launcher = { group = "org.junit.platform", name = "junit-platform-launcher", version.ref = "junit-platform-launcher" }
 kotlin-test = { group = "org.jetbrains.kotlin", name = "kotlin-test" }
 mockk = { group = "io.mockk", name = "mockk", version.ref = "mockk" }
+mockk-android = { group = "io.mockk", name = "mockk-android", version.ref = "mockk" }
 turbine = { group = "app.cash.turbine", name = "turbine", version.ref = "turbine" }
 truth = { group = "com.google.truth", name = "truth", version.ref = "truth" }
 kotlinx-coroutines-test = { group = "org.jetbrains.kotlinx", name = "kotlinx-coroutines-test", version.ref = "kotlinx-coroutines-test" }

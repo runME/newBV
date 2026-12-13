@@ -169,6 +169,12 @@ dependencies {
     implementation(libs.androidx.room.ktx)
     ksp(libs.androidx.room.compiler)
 
+    // === Baseline Profile ===
+    // 把 APK 里的 baseline.prof（由 app/src/main/baseline-prof.txt 编译而来）装进 ART 的参考剖面：
+    // Android 12+ 安装时就按它编译，Android 9–11 及更早要等它写入后再由系统后台编译。
+    // 此前只是经 Compose 间接带入，显式声明，免得上游调整依赖后悄悄丢掉。
+    implementation(libs.androidx.profileinstaller)
+
     // === Compose ===
     implementation(platform(libs.androidx.compose.bom))
     implementation(libs.androidx.compose.ui)
@@ -234,6 +240,11 @@ dependencies {
     androidTestImplementation(libs.androidx.test.runner)
     androidTestImplementation(libs.androidx.test.rules)
     androidTestImplementation(libs.truth)
+    // mockk 把 JUnit Jupiter 带成编译期依赖：插桩测试用 JUnit4 runner，设备上用不到它，
+    // 多份 META-INF/LICENSE.md 还会让测试 APK 的资源合并失败
+    androidTestImplementation(libs.mockk.android) {
+        exclude(group = "org.junit.jupiter")
+    }
     androidTestImplementation(platform(libs.androidx.compose.bom))
     androidTestImplementation(libs.androidx.compose.ui.test.junit4)
     androidTestImplementation(libs.hilt.android.testing)

@@ -154,6 +154,16 @@ apply(plugin = "jacoco")
 val jacocoAggregatedReport = tasks.register<JacocoReport>("jacocoAggregatedReport") {
     group = "verification"
     description = "Generates aggregated JaCoCo coverage report for all modules."
+    // 只跑这一个任务时也要先跑完各模块的单元测试，否则报告的是上一次留下的执行数据。
+    // 用 matching 而不是 named：根脚本执行时子项目还没配置，test 任务尚未注册
+    dependsOn(subprojects.map { it.tasks.matching { it.name == "test" } })
+
+    reports {
+        // html 给人看，xml 给 CI 按模块核对覆盖率目标
+        xml.required.set(true)
+        html.required.set(true)
+        csv.required.set(false)
+    }
 
     sourceDirectories.setFrom(files(subprojects.mapNotNull { sub ->
         sub.extensions.findByType<org.gradle.api.plugins.JavaPluginExtension>()
@@ -222,10 +232,11 @@ val jacocoAggregatedReport = tasks.register<JacocoReport>("jacocoAggregatedRepor
     })
 }
 
-// 确保聚合报告在所有测试任务完成后运行
-subprojects {
-    tasks.matching { it.name in listOf("test", "testDebugUnitTest") }
-        .configureEach {
-            jacocoAggregatedReport.get().mustRunAfter(this)
-        }
+// 聚合报告靠 fileTree 读各模块 build 目录里的 class 与 exec 文件，Gradle 推断不出它与
+// 产出这些文件的任务之间的先后关系：与测试类任务同批调用没问题，但和构建类任务同批调用
+// （如 `./gradlew test jacocoAggregatedReport assembleDebug`）会因「未声明依赖」校验直接失败。
+// 让它排在所有其它任务之后；只在它被调度时生效，不影响别的任务之间的顺序。
+// 这里传入的是各项目尚未展开的任务容器，任务图建立时才解析，晚注册的任务也算得进来。
+jacocoAggregatedReport.configure {
+    mustRunAfter(subprojects.map { it.tasks })
 }
