@@ -22,10 +22,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.FileProvider
@@ -37,7 +36,7 @@ import dev.frost819.newbv.app.network.GithubApi
 import dev.frost819.newbv.app.network.entity.GithubRelease
 import dev.frost819.newbv.app.network.releaseApk
 import dev.frost819.newbv.app.network.releaseApkVersionCode
-import dev.frost819.newbv.app.ui.component.dialog.InitialFocusRequest
+import dev.frost819.newbv.app.ui.component.ScrollableText
 import dev.frost819.newbv.app.util.CacheManager
 import dev.frost819.newbv.core.focus.touchClickable
 import dev.frost819.newbv.core.log.Loggers
@@ -58,6 +57,9 @@ import java.io.File
  * 弹窗会停在「安装中」造成假死。因此调起安装前先检查该权限，未授权时明确
  * 提示用户自行到系统设置中授权后重试，不再展示无限等待状态。
  *
+ * 有可用更新时展示的更新日志可能很长，放在 [ScrollableText] 中并限制高度，
+ * 遥控器可用方向上下键滚动，按到边界后焦点继续移动到下方按钮。
+ *
  * @param show 是否显示弹窗。
  * @param onHideDialog 关闭弹窗回调。
  * @param latestReleaseProvider 最新 Release 的数据源，默认访问 GitHub；测试时替换成固定数据。
@@ -72,6 +74,13 @@ fun UpdateDialog(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val logger = Loggers.get("UpdateDialog")
+
+    // 在弹窗内部读 LocalWindowInfo 拿到的是弹窗自身的窗口尺寸，会随内容变化；
+    // 因此在这里（Activity 的 composition）先算出高度上限再传给弹窗内容。
+    val windowInfo = LocalWindowInfo.current
+    val density = LocalDensity.current
+    val releaseNotesMaxHeight =
+        with(density) { (windowInfo.containerSize.height * RELEASE_NOTES_HEIGHT_RATIO).toDp() }
 
     var updateStatus by remember { mutableStateOf(UpdateStatus.UpdatingInfo) }
     var bytesSentTotal by remember { mutableLongStateOf(0L) }
@@ -158,14 +167,6 @@ fun UpdateDialog(
         }
     }
 
-    // 更新日志逐行可聚焦，排在按钮前面，成了对话框里的第一个可聚焦元素。打开弹窗、以及状态切换
-    // 让原来聚焦的按钮消失时，仍把焦点放在关闭按钮上（与更新日志不可聚焦时一致）；
-    // 需要阅读更新日志时按上键进入，读完按向下回到「立即更新」
-    val updateButtonFocusRequester = remember { FocusRequester() }
-    val dismissButtonFocusRequester = remember { FocusRequester() }
-    val dismissButtonInitialFocus =
-        remember(show, updateStatus) { InitialFocusRequest(dismissButtonFocusRequester) }
-
     /** 下载 Release 的 APK 并调起安装。 */
     fun startUpdate() {
         val release = latestRelease ?: return
@@ -212,8 +213,7 @@ fun UpdateDialog(
 
     if (show) {
         AlertDialog(
-            // 更新日志逐行可聚焦，加宽后每条更新内容折行更少，读起来更省事
-            modifier = modifier.width(560.dp),
+            modifier = modifier.width(400.dp),
             onDismissRequest = onHideDialog,
             title = {
                 Text(
@@ -238,10 +238,10 @@ fun UpdateDialog(
                     }
 
                     UpdateStatus.Ready -> {
-                        ReleaseNotes(
-                            body = latestRelease?.body ?: "",
-                            // 读完更新日志往下走，直接回到「立即更新」而不是旁边的关闭按钮
-                            downFromLastLine = updateButtonFocusRequester,
+                        // 更新日志可能有几十行，长文本需要能滚动查看
+                        ScrollableText(
+                            text = latestRelease?.body ?: "Empty content",
+                            maxHeight = releaseNotesMaxHeight,
                         )
                     }
 
@@ -300,10 +300,7 @@ fun UpdateDialog(
                     UpdateStatus.Ready -> {
                         Button(
                             onClick = { startUpdate() },
-                            modifier =
-                                Modifier
-                                    .focusRequester(updateButtonFocusRequester)
-                                    .touchClickable(onClick = { startUpdate() }),
+                            modifier = Modifier.touchClickable(onClick = { startUpdate() }),
                         ) {
                             Text(text = "立即更新")
                         }
@@ -338,19 +335,16 @@ fun UpdateDialog(
                             ),
                     onClick = onHideDialog,
                     modifier =
-                        Modifier
-                            .focusRequester(dismissButtonFocusRequester)
-                            .onGloballyPositioned(dismissButtonInitialFocus)
-                            .touchClickable(onClick = {
-                                if (updateStatus !in
-                                    setOf(
-                                        UpdateStatus.Downloading,
-                                        UpdateStatus.Installing,
-                                    )
-                                ) {
-                                    onHideDialog()
-                                }
-                            }),
+                        Modifier.touchClickable(onClick = {
+                            if (updateStatus !in
+                                setOf(
+                                    UpdateStatus.Downloading,
+                                    UpdateStatus.Installing,
+                                )
+                            ) {
+                                onHideDialog()
+                            }
+                        }),
                 ) {
                     Text(
                         text =
@@ -370,6 +364,14 @@ fun UpdateDialog(
         )
     }
 }
+
+/**
+ * 更新日志区域占屏幕高度的比例。
+ *
+ * 留出标题、版本号和底部按钮的空间，保证弹窗整体不超出一屏；
+ * 剩余高度用方向键滚动查看。
+ */
+private const val RELEASE_NOTES_HEIGHT_RATIO = 0.5f
 
 /** 更新状态。 */
 enum class UpdateStatus {
