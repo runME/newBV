@@ -209,6 +209,37 @@ class AccountRepositoryImplTest {
         }
 
     @Test
+    fun `refreshUserInfo ignores a response that arrives after the account changed`() =
+        runTest {
+            Prefs.isLogin = true
+            Prefs.uid = 100L
+            coEvery { userDao.findUserByUid(100L) } returns userWithUid(100L)
+            val late = mockk<MyInfoData>(relaxed = true)
+            every { late.mid } returns 100L
+            every { late.name } returns "user-100"
+            every { late.face } returns "http://example.com/100.png"
+            every { late.levelExp } returns
+                LevelInfo(
+                    currentLevel = 6,
+                    currentMin = 50,
+                    currentExp = 100,
+                    nextExp = 200,
+                )
+            // 100 的资料还在路上时切到了 200，接口回来的是 100 的名字和头像
+            coEvery { BiliHttpApi.getUserSelfInfo() } coAnswers {
+                Prefs.uid = 200L
+                BiliResponse(code = 0, message = "ok", data = late)
+            }
+
+            repository.refreshUserInfo()
+
+            // 不能查 200 的行，更不能把 100 的资料写进去
+            coVerify(exactly = 0) { userDao.findUserByUid(200L) }
+            coVerify(exactly = 0) { userDao.update(any()) }
+            assertThat(repository.uiState.value.username).isEmpty()
+        }
+
+    @Test
     fun `deleteUser delegates to userDao`() =
         runTest {
             val user = UserEntity(uid = 100L, username = "test", avatar = "", auth = "{}")

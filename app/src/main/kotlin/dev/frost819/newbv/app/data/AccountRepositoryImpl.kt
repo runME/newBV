@@ -227,12 +227,17 @@ class AccountRepositoryImpl
          * 从网络刷新当前用户信息（用户名、头像）。
          *
          * 调用 BiliHttpApi 获取用户自身信息，更新 Room 和 [uiState]。
+         *
+         * 请求发出去时是哪个账号，回来就只能写进哪个账号：等响应的这段时间里用户可能已经
+         * 切换了账号，这时再去读 `Prefs.uid` 会把上一个账号的名字、头像写到新账号的行上。
          */
         suspend fun refreshUserInfo() {
             if (!Prefs.isLogin) return
+            val requestedUid = Prefs.uid
             runCatching {
                 val response: MyInfoData = BiliHttpApi.getUserSelfInfo().getResponseData()
-                val user = userDao.findUserByUid(Prefs.uid) ?: return
+                if (Prefs.uid != requestedUid) return
+                val user = userDao.findUserByUid(requestedUid) ?: return
                 user.username = response.name
                 user.avatar = response.face
                 userDao.update(user)
