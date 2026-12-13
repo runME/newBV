@@ -215,6 +215,11 @@ class PrefsTest {
     }
 
     @Test
+    fun `default hdrQualityEnabled is true`() {
+        assertThat(Prefs.hdrQualityEnabled).isTrue()
+    }
+
+    @Test
     fun `default playerCustomShortcuts is empty`() {
         assertThat(Prefs.playerCustomShortcuts).isEmpty()
     }
@@ -256,6 +261,16 @@ class PrefsTest {
             assertThat(Prefs.incognitoMode).isTrue()
             assertThat(Prefs.density).isEqualTo(2.5f)
             assertThat(Prefs.cacheThreshold).isEqualTo(1000)
+        }
+
+    @Test
+    fun `write and read hdrQualityEnabled`() =
+        runBlocking {
+            Prefs.hdrQualityEnabled = false
+
+            awaitAsyncWrite()
+
+            assertThat(Prefs.hdrQualityEnabled).isFalse()
         }
 
     @Test

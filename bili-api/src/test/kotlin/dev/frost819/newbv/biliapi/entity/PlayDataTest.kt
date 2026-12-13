@@ -1886,4 +1886,54 @@ class PlayDataTest {
     }
 
     // endregion
+
+    // region ---- HDR 档过滤 ----
+
+    @Test
+    fun `withoutHdr drops hdr and dolby vision tracks and keeps the rest in order`() {
+        val data =
+            PlayData(
+                dashVideos = listOf(track(127), track(126), track(125), track(120), track(80)),
+                dashAudios = emptyList(),
+            )
+
+        // 8K（127）不是 HDR 档：qn 只标分辨率，照常保留
+        val filtered = data.withoutHdr()
+
+        assertThat(filtered.dashVideos.map { it.quality }).containsExactly(127, 120, 80).inOrder()
+    }
+
+    @Test
+    fun `withoutHdr drops the codec table entries of hdr qualities and leaves audio alone`() {
+        val audio =
+            DashAudio(
+                baseUrl = "http://cdn.test/audio.m4s",
+                bandwidth = 1,
+                codecId = 30280,
+                backUrl = emptyList(),
+            )
+        val data =
+            PlayData(
+                dashVideos = listOf(track(125), track(80)),
+                dashAudios = listOf(audio),
+                codec = mapOf(125 to listOf("hev1.1.6.L120.90"), 80 to listOf("avc1.640028")),
+            )
+
+        val filtered = data.withoutHdr()
+
+        assertThat(filtered.codec.keys).containsExactly(80)
+        assertThat(filtered.dashAudios).containsExactly(audio)
+    }
+
+    @Test
+    fun `withoutHdr keeps remaster tracks and data without hdr tracks as is`() {
+        val data = PlayData(dashVideos = listOf(track(100), track(80), track(64)), dashAudios = emptyList())
+
+        val filtered = data.withoutHdr()
+
+        assertThat(filtered.dashVideos.map { it.quality }).containsExactly(100, 80, 64).inOrder()
+        assertThat(filtered.remasterVideos.map { it.quality }).containsExactly(100)
+    }
+
+    // endregion
 }

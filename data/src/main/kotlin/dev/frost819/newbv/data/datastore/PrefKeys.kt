@@ -46,6 +46,7 @@ internal object PrefKeys {
     val liveQuality = intPreferencesKey("live_quality")
     val defaultVideoCodec = intPreferencesKey("dvc")
     val preferRemaster = booleanPreferencesKey("prefer_remaster")
+    val hdrQualityEnabled = booleanPreferencesKey("hdr_quality_enabled")
     val videoEnhanceMode = intPreferencesKey("video_enhance_mode")
     val enableSoftwareVideoDecoder = booleanPreferencesKey("enable_software_video_decoder")
     val actionAfterPlay = intPreferencesKey("action_after_play")

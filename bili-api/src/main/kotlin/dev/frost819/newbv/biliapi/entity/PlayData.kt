@@ -46,6 +46,19 @@ data class PlayData(
      */
     fun videosOnly(remaster: Boolean): PlayData = copy(dashVideos = if (remaster) remasterVideos else regularVideos)
 
+    /**
+     * 去掉 HDR 档（HDR 真彩、杜比视界）的视频流，用户关闭「HDR 画质」时用。
+     *
+     * 在取流结果入口过滤一次：后面的分辨率列表、默认选流、手动切换、解码回退拿到的就是同一份
+     * 没有 HDR 的列表，默认画质自然落到「默认分辨率」下最好的 SDR 档。编码表里对应的条目一并去掉，
+     * 免得按 qn 查编码时查到一条已经没有流的档。音频与其余数据不变。
+     */
+    fun withoutHdr(): PlayData =
+        copy(
+            dashVideos = dashVideos.filterNot { it.quality in PlayUrlFlags.HDR_QUALITIES },
+            codec = codec.filterKeys { it !in PlayUrlFlags.HDR_QUALITIES },
+        )
+
     companion object {
         fun fromPlayViewUniteReply(playViewUniteReply: PlayViewUniteReply): PlayData {
             val vodInfo = playViewUniteReply.vodInfo

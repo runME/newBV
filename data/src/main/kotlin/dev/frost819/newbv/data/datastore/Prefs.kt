@@ -318,6 +318,16 @@ object Prefs {
     var preferRemaster by pref(PrefKeys.preferRemaster, false)
 
     /**
+     * 是否启用 HDR 画质（默认开启）。
+     *
+     * 关闭后 HDR 真彩（qn=125）与杜比视界（qn=126）不进分辨率列表，也不参与自动选流与解码回退，
+     * 默认画质取「默认分辨率」下最好的 SDR 档。有的电视、盒子走不了 HDR 通路：HDR 流在 SDR 通路上
+     * 直接显示会发灰发暗，还不如 1080P，所以留给用户关。只管点播；直播的档位由服务端按
+     * （qn, hdrType, eotf）给，见 [liveQuality]。
+     */
+    var hdrQualityEnabled by pref(PrefKeys.hdrQualityEnabled, true)
+
+    /**
      * 端侧画质增强模式（默认关闭）。
      *
      * 默认关闭是有意的：开启后视频从硬件视频通路改走 GPU 合成，部分电视/盒子的

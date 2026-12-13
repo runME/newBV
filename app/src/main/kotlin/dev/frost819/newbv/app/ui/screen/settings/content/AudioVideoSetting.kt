@@ -49,6 +49,7 @@ fun AudioVideoSetting(modifier: Modifier = Modifier) {
     var showPlayerCustomShortcutsDialog by remember { mutableStateOf(false) }
 
     var selectedResolution by remember { mutableStateOf(Prefs.defaultQuality) }
+    var hdrQualityEnabled by remember { mutableStateOf(Prefs.hdrQualityEnabled) }
     var selectedVideoCodec by remember { mutableStateOf(Prefs.defaultVideoCodec) }
     var selectedAudioCodec by remember { mutableStateOf(Prefs.defaultAudio) }
     var selectedPlaySpeed by remember { mutableStateOf(Prefs.defaultPlaySpeed) }
@@ -81,6 +82,15 @@ fun AudioVideoSetting(modifier: Modifier = Modifier) {
             title = "默认分辨率",
             supportText = "当前：${selectedResolution.displayName}",
             onClick = { showResolutionDialog = true },
+        )
+        SettingSwitchListItem(
+            title = "HDR 画质",
+            supportText = "关闭后不使用 HDR 与杜比视界档位，默认画质取默认分辨率下最好的 SDR 档",
+            checked = hdrQualityEnabled,
+            onCheckedChange = {
+                hdrQualityEnabled = it
+                Prefs.hdrQualityEnabled = it
+            },
         )
         SettingListItem(
             title = "默认视频编码",

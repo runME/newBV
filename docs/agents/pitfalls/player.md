@@ -219,6 +219,12 @@ suspend fun loadVideoDetail(aid: Long, bvid: String = "") {
 
 `prefetchNextPlayData` 只在连播倒计时期间给马上要播的那一集多打一次取流接口，切换过去时不必再等。预取结果按 (aid, cid, epid, 接口类型) 匹配当前请求才复用，换视频时清空。给每个看过的视频都预取只会白白增加风控的机会。
 
+#### 11.10.18 「HDR 画质」开关在取流入口过滤，不在选流处过滤
+
+有的电视、盒子走不了 HDR 通路：HDR 流在 SDR 通路上直接显示会发灰发暗，还不如 1080P。`Prefs.hdrQualityEnabled`（默认开）关掉后，`loadPlaybackConfig` 拿到取流结果就调 `PlayData.withoutHdr()`，把 qn=125（HDR 真彩）与 qn=126（杜比视界）的视频流连同编码表条目一起去掉。之后分辨率列表、默认选流、手动切换、解码回退用的都是这同一份 `playData`，默认画质自然落到「默认分辨率」下最好的 SDR 档，也不会弹「设备不支持」的降档提示（那是用户自己关的）。
+
+不要只在 `pickDecodableProfile` 里过滤：菜单、`codecForQuality`、`resolveMediaUrls` 的池内兜底各自读 `playData`，漏一处就会出现「菜单没有 HDR、状态里却记着 qn=125、实际播的是别的流」这种对不上的状态。8K（qn=127）不算 HDR 档——qn 只标分辨率，是不是 HDR 看内容。直播不归这条开关管：直播档位是 (qn, hdrType, eotf) 三元组、由服务端按请求给，原画本身可能就是 HDR（§11.12.10）。
+
 ---
 
 ### 11.12 直播播放器与弹幕 WebSocket

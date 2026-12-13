@@ -138,6 +138,7 @@ class PlayerViewModelTest {
         every { Prefs.enableSoftwareVideoDecoder } returns false
         every { Prefs.autoSelectCdn } returns false
         every { Prefs.videoEnhanceMode } returns VideoEnhanceMode.Off
+        every { Prefs.hdrQualityEnabled } returns true
 
         mockPlayer = mockk(relaxed = true)
 
@@ -4892,5 +4893,92 @@ class PlayerViewModelTest {
 
             assertThat(viewModel.seekerState.value.currentTime).isEqualTo(0L)
             assertThat(viewModel.seekerState.value.totalDuration).isEqualTo(0L)
+        }
+
+    // ── HDR 画质开关 ─────────────────────────────────────────────
+
+    /** HDR 真彩（qn=125，HEVC）+ 1080P（qn=80，AVC）两条流。 */
+    private fun hdrPlayData() =
+        PlayData(
+            dashVideos =
+                listOf(
+                    dashVideo(125, 12, "hev1.1.6.L120.90"),
+                    dashVideo(80, 7, "avc1.640028"),
+                ),
+            dashAudios = listOf(dashAudio(30280)),
+        )
+
+    @Test
+    fun `loadPlaybackConfig keeps hdr qualities when the user left hdr on`() =
+        runTest(testDispatcher) {
+            every { Prefs.hdrQualityEnabled } returns true
+            // 默认分辨率 8K：不高于它的最高档就是 HDR（qn=125），和用户反馈的现象一致
+            every { Prefs.defaultQuality } returns Resolution.R8K
+            coEvery { videoPlayRepository.getPlayData(any(), any(), any()) } returns hdrPlayData()
+
+            loadPlaybackConfigForTest(aid = 1L, cid = 2L)
+            advanceUntilIdle()
+
+            val state = viewModel.uiState.value
+            assertThat(state.availableQuality.keys).containsExactly(125, 80)
+            assertThat(state.mediaProfileState.qualityId).isEqualTo(125)
+            assertThat(state.mediaProfileState.videoCodec).isEqualTo(VideoCodec.HEVC)
+        }
+
+    @Test
+    fun `loadPlaybackConfig drops hdr qualities and picks the best sdr when hdr is off`() =
+        runTest(testDispatcher) {
+            every { Prefs.hdrQualityEnabled } returns false
+            every { Prefs.defaultQuality } returns Resolution.R8K
+            coEvery { videoPlayRepository.getPlayData(any(), any(), any()) } returns hdrPlayData()
+
+            loadPlaybackConfigForTest(aid = 1L, cid = 2L)
+            advanceUntilIdle()
+
+            val state = viewModel.uiState.value
+            // HDR 档不进分辨率列表；默认画质落到默认分辨率下最好的 SDR 档
+            assertThat(state.availableQuality.keys).containsExactly(80)
+            assertThat(state.mediaProfileState.qualityId).isEqualTo(80)
+            assertThat(state.mediaProfileState.videoCodec).isEqualTo(VideoCodec.AVC)
+        }
+
+    @Test
+    fun `loadPlaybackConfig drops dolby vision along with hdr when hdr is off`() =
+        runTest(testDispatcher) {
+            every { Prefs.hdrQualityEnabled } returns false
+            every { Prefs.defaultQuality } returns Resolution.R8K
+            coEvery { videoPlayRepository.getPlayData(any(), any(), any()) } returns
+                PlayData(
+                    dashVideos =
+                        listOf(
+                            dashVideo(126, 12, "dvhe.05.01"),
+                            dashVideo(116, 12, "hev1.1.6.L120.90"),
+                            dashVideo(80, 7, "avc1.640028"),
+                        ),
+                    dashAudios = listOf(dashAudio(30280)),
+                )
+
+            loadPlaybackConfigForTest(aid = 1L, cid = 2L)
+            advanceUntilIdle()
+
+            val state = viewModel.uiState.value
+            assertThat(state.availableQuality.keys).containsExactly(116, 80)
+            assertThat(state.mediaProfileState.qualityId).isEqualTo(116)
+        }
+
+    @Test
+    fun `loadPlaybackConfig with hdr off does not announce a decode fallback`() =
+        runTest(testDispatcher) {
+            // 用户自己关的 HDR 不是设备降档，不该弹「当前设备不支持 HDR」之类的提示
+            every { Prefs.hdrQualityEnabled } returns false
+            every { Prefs.defaultQuality } returns Resolution.R8K
+            coEvery { videoPlayRepository.getPlayData(any(), any(), any()) } returns hdrPlayData()
+
+            viewModel.uiEffect.test {
+                loadPlaybackConfigForTest(aid = 1L, cid = 2L)
+                advanceUntilIdle()
+
+                expectNoEvents()
+            }
         }
 }

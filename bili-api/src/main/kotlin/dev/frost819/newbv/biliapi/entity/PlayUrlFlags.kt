@@ -50,4 +50,18 @@ object PlayUrlFlags {
 
     /** 智能修复流在界面上的显示名称。 */
     const val REMASTER_LABEL = "智能修复"
+
+    /** HDR 真彩的清晰度 ID（qn）。 */
+    const val HDR_QUALITY = 125
+
+    /** 杜比视界的清晰度 ID（qn）。 */
+    const val DOLBY_VISION_QUALITY = 126
+
+    /**
+     * HDR 档的清晰度 ID：HDR 真彩与杜比视界。
+     *
+     * 两者都是 HDR，选流与界面按同一条「HDR 画质」开关处理（[PlayData.withoutHdr]）。
+     * 8K（qn=127）不在此列：qn 只标分辨率，是不是 HDR 看内容。
+     */
+    val HDR_QUALITIES: Set<Int> = setOf(HDR_QUALITY, DOLBY_VISION_QUALITY)
 }

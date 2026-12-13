@@ -1621,7 +1621,12 @@ class PlayerViewModel
             epid: Int = 0,
         ): PlaybackConfig {
             val apiType = getApiType()
-            val playData = fetchPlayData(aid, cid, epid, apiType)
+            // 关掉「HDR 画质」：在取流结果入口就把 HDR / 杜比视界档去掉，后面的分辨率列表、
+            // 默认选流、手动切换、解码回退拿到的都是同一份没有 HDR 的列表
+            val playData =
+                fetchPlayData(aid, cid, epid, apiType).let {
+                    if (Prefs.hdrQualityEnabled) it else it.withoutHdr()
+                }
             this.playData = playData
 
             // 智能修复流（qn=100）单列：它不是分辨率档位，混进画质表会被当成 1080P~1080P+ 之间的档位
