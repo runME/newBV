@@ -163,6 +163,8 @@ class LoginViewModel
                     }.getOrNull()
                 if (gaveUp) return
                 val checked = result ?: continue
+                // 只数「连续」失败：查成功一次就清零，隔一次好一次的抖动不该攒到上限
+                failures = 0
 
                 when (checked.state) {
                     QrLoginState.WaitingForScan,

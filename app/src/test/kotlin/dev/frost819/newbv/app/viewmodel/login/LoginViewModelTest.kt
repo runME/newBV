@@ -296,6 +296,32 @@ class LoginViewModelTest {
         }
 
     @Test
+    fun `scattered polling failures do not add up to the limit`() =
+        runTest(testDispatcher) {
+            // 上限数的是「连续」失败：隔一次好一次的抖动，五次加起来也不该判定网络异常
+            coEvery { loginRepository.requestAppQrLogin() } returns fakeQrData
+            var calls = 0
+            coEvery { loginRepository.checkAppQrLoginState(any()) } coAnswers {
+                calls++
+                if (calls % 2 == 0) throw RuntimeException("blip")
+                QrLoginResult(state = QrLoginState.WaitingForScan)
+            }
+
+            try {
+                viewModel.requestAppQrCode()
+                // 10 次轮询里 5 次失败，但从来没有连续失败过
+                advanceTimeBy(10_500)
+                runCurrent()
+
+                assertThat(viewModel.uiState.value.state).isEqualTo(QrLoginState.WaitingForScan)
+                assertThat(viewModel.uiState.value.errorMessage).isEmpty()
+                coVerify(exactly = 10) { loginRepository.checkAppQrLoginState(any()) }
+            } finally {
+                viewModel.cancelPolling()
+            }
+        }
+
+    @Test
     fun `account not supported shows server message and stops polling`() =
         runTest(testDispatcher) {
             coEvery { loginRepository.requestAppQrLogin() } returns fakeQrData
