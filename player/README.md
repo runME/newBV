@@ -7,9 +7,12 @@
 
 **不是公开能力，也没有独立的接口。** 它是服务端离线转码出来的一个**独立清晰度档位**，客户端只是在 playurl 里多要一个档：
 
-- 请求 `playurl` 时在 `fnval` 里带上 **8192** 这一位（`4048 | 8192 = 12240`），已登录且是大会员时返回里会多出 `qn=100`（标注「智能修复」，`need_login` / `need_vip` 为 true）。
-- 实测《葫芦兄弟》ep62781（`/pgc/player/web/playurl`）：`fnval=16` → `accept_quality [64,32,16]`；`fnval=8208` → `[100,64,32,16]`，100 标注「智能修复」。
-- 匿名带这一位会被拒（UGC `/x/player/playurl` 返回 `-400`）。所以请求策略是：**已登录才带，被拒一次就回退到 4048 并在进程内记住**（`VideoPlayRepository.fetchWithRemasterFallback`）。
+- 四个取流接口对它的处理各不相同（2026-12-13 实测，匿名和已登录的大会员账号各测了一轮，详见 `AGENTS.md` §11.8.11）：
+  - **Web 番剧接口** `/pgc/player/web/v2/playurl`：请求 `playurl` 时在 `fnval` 里带上 **8192** 这一位（`4048 | 8192 = 12240`）才下发 `qn=100`（标注「智能修复」，`need_login` / `need_vip` 为 true）。实测《葫芦兄弟》ep62781：`fnval=16` → `accept_quality [64,32,16]`；`fnval=8208` → `[100,64,32,16]`，100 标注「智能修复」。
+  - **Web 普通视频接口** `/x/player/playurl`：带上这一位一律 `-400`，登录不登录、是不是大会员都一样。
+  - **App 普通视频接口**（gRPC `PlayViewUnite`）：`fnval=4048` 的默认请求就下发，不需要标志位。
+  - **App 番剧接口**（gRPC `PlayView`）：从不下发，只在 `video_info.quality` 里把 100 报成最高画质。
+- 所以请求策略是：**Web 番剧接口已登录才带，被拒一次就回退到 4048 并在进程内记住**（`VideoPlayRepository.fetchWithRemasterFallback`）；Web 普通视频接口不带；App 番剧接口报了 100 却没给流时，按同一集的 aid + cid 向普通视频接口补（`fetchRemasterFromUnite`）。
 - 修复本身由 B 站的画质补完计划完成：画质评估 + 策略决策，画面修复（卷积 + REPB、人脸单独用 GAN）、插帧，产出一个独立的清晰度。客户端不做任何计算。
 
 文档依据是社区维护的 bilibili-API-collect（原仓库已于 2026-01-28 停止维护，下文事实来自镜像分支与实测）。
@@ -106,7 +109,7 @@
 | `impl/exo/effect/` | `SharpenEffect`、`BicubicUpscaleEffect` 与着色器骨架 `BaseEnhanceShaderProgram` |
 | `impl/exo/ExoMediaPlayer.kt` | 接线：时机、状态回调、失败恢复 |
 | [`PlayUrlFlags.kt`](../bili-api/src/main/kotlin/dev/frost819/newbv/biliapi/entity/PlayUrlFlags.kt)、[`PlayData.kt`](../bili-api/src/main/kotlin/dev/frost819/newbv/biliapi/entity/PlayData.kt) | 智能修复的请求标志与流池拆分（`videosOnly(remaster = …)`） |
-| [`VideoPlayRepository.kt`](../bili-api/src/main/kotlin/dev/frost819/newbv/biliapi/repositories/VideoPlayRepository.kt) | 带修复标志的请求与 `-400` 回退 |
+| [`VideoPlayRepository.kt`](../bili-api/src/main/kotlin/dev/frost819/newbv/biliapi/repositories/VideoPlayRepository.kt) | 智能修复的取法：Web 番剧接口带标志位（被拒即回退），App 番剧接口向普通视频接口补流 |
 | [`VideoEnhanceSelection.kt`](../app/src/main/kotlin/dev/frost819/newbv/app/util/VideoEnhanceSelection.kt) | 用户设置 → `VideoEnhanceOptions`，状态 → 提示文案 |
 | [`PlayerViewModel.kt`](../app/src/main/kotlin/dev/frost819/newbv/app/viewmodel/player/PlayerViewModel.kt) | 解析地址时算出配置，随 `MediaUrls` 带到主线程下发 |
 
@@ -116,14 +119,15 @@
 
 **已验证**
 
-- 单元测试覆盖了策略、决策、看门狗、输出尺寸、效果列表、流池隔离、`-400` 回退、主线程下发；回归测试做过变异验证（逐个改坏守卫，确认对应用例失败）。
+- 单元测试覆盖了策略、决策、看门狗、输出尺寸、效果列表、流池隔离、`-400` 回退、主线程下发；回归测试做过变异验证（逐个改坏守卫，确认对应用例失败）。取流的 App 分支用进程内的 gRPC 假服务覆盖（`AGENTS.md` §11.5.19）。
+- 大会员账号下修复流的完整响应、四个取流接口对 `fnval` 标志位的处理：2026-12-13 在登录着大会员账号的盒子上实测（`AGENTS.md` §11.8.11）。App 接口模式下清晰度列表出现「智能修复」、起播选中它、切到 720P 再切回来都能播，是在上游 PR #375 的分支（基于上游 main）上验证的。
 - 模拟器（Pixel 8, API 34）上实跑：1080P 片源走「只锐化」、852×480 片源走「锐化 + 放大」，两种管线均无 GL 错误，画面几何与颜色正常。
 
 **未验证**
 
 - 真实电视盒子的 GPU 性能（只有模拟器数据），看门狗的阈值需要在真机上校准。
 - 同一帧开 / 关增强的截图对比：模拟器上暂停 / 定位不稳定，没有拿到逐帧一致的 A/B。
-- 大会员账号下修复流的完整响应、App gRPC 接口对 `fnval` 的处理（gRPC 路径固定用 4048）。
+- 智能修复：已登录但不是大会员的账号（Web 番剧接口会不会被拒、App 接口会不会下发）；带修复流的普通视频（扫了 98 个「入站必刷」的视频都没有）；带修复流的 DRM 番剧。本分支的这版移植只有单测，没有装包上机。
 - Media3 1.8 在效果管线生效时不上报 `videoSize`（恒为 0×0），`ExoMediaPlayer.videoWidth / videoHeight` 已回退到轨道尺寸；升级 Media3 后需要复核。
 
 ## 7. 已知限制

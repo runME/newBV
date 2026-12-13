@@ -1335,6 +1335,17 @@ DataStore 对不存在的文件直接按空偏好处理，根本不读盘，会�
 - 结果 XML 里自闭合的 `<testcase/>` 后面没有 `</testcase>`，「从起始标签向后找 `</testcase>`」的解析会把失败记到前一个用例头上。要从 `<failure>` 往前找最近的 `<testcase` 起始标签。
 - 给这类用例做变异验证时，守卫被改坏的用例失败得很正常，整轮却可能卡死：失败的是另一个用裸 `runTest` 的用例，断言一失败，「同时观看」的轮询任务还活着（§11.5.4、§11.5.12）。会启动 ViewModel 生命周期的用例一律走带 `finally` 的封装（`runPlayerTest`）。
 
+#### 11.5.19 测 gRPC 分支：用进程内的假服务
+
+仓库层的 gRPC 分支（`VideoPlayRepository` 的 App 接口取流）只靠「通道为 null」的用例，测不到「请求了什么、合并了什么」。`VideoPlayRepositoryUnitTest` 里用 `io.grpc.inprocess` 起一个进程内的服务来覆盖（`withFakeGrpcServer`）：
+
+- `InProcessServerBuilder.forName(唯一名字).directExecutor()` 上挂一个继承 `PlayerGrpcKt.PlayerCoroutineImplBase`（或 `PlayURLGrpcKt.PlayURLCoroutineImplBase`）的类，重写对应的 `suspend fun`，把请求记进 `CopyOnWriteArrayList`，再按请求给出应答；客户端用 `InProcessChannelBuilder.forName(同一个名字)` 连上
+- 仓库经 `channelRepository.requireDefaultChannel()` 取通道：用 MockK 造一个 `ChannelRepository`，让这个方法返回上述通道。直接 `new` 出来的仓库没有通道，走的是 stub 为 null 的分支
+- 要测两个接口的配合时（番剧接口报了最高画质却没给流 → 去普通视频接口补），两个假服务挂到同一个 server 上
+- 模拟某个编码失败：在假服务里按请求的 `preferCodecType` 抛 `Status.XXX.asException()`，客户端拿到的状态码相同
+- 两边都用 `directExecutor()`，仓库函数返回时请求已经记下了，断言前不用等
+
+夹具要让「改坏」产生看得见的不同结果：修复流在 AVC 的请求里是 AVC、在 HEVC 和 AV1 的请求里都是 HEVC，验证「部分请求失败只少一种编码」时得让 **AVC** 那一次失败（让 HEVC 失败的话，AV1 的请求照样拿得到 HEVC 那条，结果和没失败一样）。
 
 ### 11.6 构建与部署
 
@@ -1664,6 +1675,39 @@ if (sessData.isEmpty()) {
 **登录态下调试要当心**：番剧详情页上焦点可能落在「上次播放到」的分集卡片上，按确认键就直接开播并上报进度。只想看页面时不要按确认键，用方向键或截图确认焦点位置；跳转过程看 logcat 的 `[NAV]` 行（`HomeRoute → VideoDetailRoute → PgcFeatureRoute`）和 `Swapping the video detail page for the season page` 日志，不必进播放器。
 
 **没有实测的部分**：App 接口（gRPC）下 `arc.redirect_url` 的形态没有实测（没有登录凭证）。判据只认 `/bangumi/play/`，形态不同时不会跳转，行为与改动前一致。`showVideoInfo=false` 下合集稿件以普通视频身份直进播放器的路径没有在盒子上实测（要改设置），只有 `PlayerViewModelTest`、`VideoInfoRepositoryTest` 的单测。
+
+#### 11.8.11 智能修复流：四个取流接口各有各的取法
+
+**问题**：想支持「智能修复」流（qn=100），把 playurl 请求的 `fnval` 从 4048 改成 12240（多一位 8192）之后，未登录用户所有视频都报「请求错误」。
+
+**原因**（2026-12-13 实测：先匿名测，再用已登录的大会员账号在同一批视频上测）：同一个标志位，四个接口的行为互不相同。
+
+| 接口 | 带 `fnval=12240` | 是否下发 qn=100 |
+|---|---|---|
+| Web 普通视频 `/x/player/playurl` | 一律 `-400`，未登录（14 个视频）和已登录的大会员（11 个）都一样 | 从不 |
+| Web 番剧 `/pgc/player/web/v2/playurl` | `code=0`，未登录的请求也接受（`accept_quality` 里有 100，只是不给流） | **带上才下发**，AVC 和 HEVC 各一条 |
+| App 普通视频（gRPC `PlayViewUnite`） | 与 `4048` 的返回逐项相同，不报错 | `4048` 下**就下发**，AVC 和 HEVC 各一条 |
+| App 番剧（gRPC `PlayView`） | 与 `4048` 的返回逐项相同（海尔兄弟上另试了 `qn=100`、`fnval=8208`） | **从不**下发，只在 `video_info.quality` 里把 100 报成最高画质 |
+
+样本是 11 个番剧分集，其中 6 个有修复流（蜡笔小新的普通流只有 360P，修复流是 1440×1080）。「入站必刷」的 98 个普通视频里没有发现带修复流的，所以 Web 普通视频接口对「真有修复流的普通视频」是否可用，没有样本可测。两种方式签发的修复流地址实测都能取到（Web 签发的要带 Referer，App 签发的不带，与 §11.8.7 的规则一致）。
+
+**解决方案**：
+
+- **Web 番剧接口**（`VideoPlayRepository.fetchWithRemasterFallback`）：已登录才带这一位；服务端返回 `-400` 就退回 4048 重发一次，并在进程内记住，之后的视频不再带；风控（-352）、未登录（-101）等其他错误码不重试，照常抛出。
+- **Web 普通视频接口**不带这一位：带上只会多一次注定失败的请求。
+- **App 普通视频接口**不用改请求，`fnval` 保持 4048；响应里的修复流由 `PlayData.remasterVideos` 分流。
+- **App 番剧接口**报了最高画质 100 却没下发时，`fetchRemasterFromUnite` 按同一集的 aid + cid 向普通视频接口（`PlayViewUnite`）要三种编码，只把其中 qn=100 且带地址的 DASH 流并进番剧接口的结果，音频和试看状态仍以番剧接口的为准；任何一次失败只是少一种编码。试看流（`segmentVideo`）不是 DASH，不算修复流。
+- **补流要看地址的签发方**（`withRemasterSupplement`）：`PlayData.urlSignedBy` 不是 App 时不补。DRM 番剧在 App 接口模式下借 Web 取流（§11.8.6）之后，结果是 Web 签发的，App 签发的修复流并进去会因请求头对不上而取不到（§11.8.7）。`upgradeDrmFromWeb` 这条路径也不请求修复流：带修复流的 DRM 番剧没有样本，没有验证过。
+
+另外一条约束：
+
+- **qn=100 不是分辨率**，数值落在 1080P（80）与 1080P+（112）之间。`Resolution.fromCode(100)` 会落到默认的 `R1080P`，「不高于目标画质的最高档」这类选流逻辑会把它当成普通档位。选流前用 `PlayData.videosOnly(remaster)` 分流，排序、降级、解码回退都只在各自的池子里做。
+
+**测试**：`VideoPlayRepositoryUnitTest` 的 `getPlayData - Web（不请求智能修复）`、`getPgcPlayData - Web` 里带标志位的用例，以及用进程内假服务走完整 App 分支的两组（`getPlayData - App`、`getPgcPlayData - App（补智能修复流）`，做法见 §11.5.19）；`PlayDataTest` 的「智能修复流分流」一组；`PlayerViewModelTest` 的「智能修复流」一组。
+
+**上机验证**：2026-12-13 在登录着大会员账号的盒子上（Android 9）验证过，验的是上游 PR #375 的分支（基于上游 main 的同一做法）。App 接口模式下清晰度列表出现「智能修复」、起播选中它、切到 720P 再切回来都能播；走真实的 `VideoPlayRepository` 调 `getPgcPlayData`，App 番剧接口补到了修复流，Web 番剧接口带标志位也拿到了。本分支的这版是按同一做法移植的，仓库层的结构不同（拆成了 `fetchPgcFromWeb` / `fetchPgcFromApp`，多了地址签发方的判断），只有单测，没有装包上机。
+
+**没有验证的**：已登录但不是大会员的账号（Web 番剧接口会不会被拒、App 接口会不会下发修复流）；服务端拒绝标志位（`-400`）后的回退，实测的账号没有被拒过。
 
 ### 11.9 bili-api 集成测试与单元测试分离
 
@@ -2314,10 +2358,6 @@ BVTheme(themeMode = ThemeMode.Dark, density = ..., surfaceColor = Color.Black) {
 - `setVideoEffects` 至少要在 `prepare()` 之前调用过一次。规格未知时先下发「只锐化」，拿到规格后再改（之后可以在播放中改）
 - 最后一个效果的输出会被按宽高比缩放进显示区域，差 1 像素也要多一次重采样。显示区域常是奇数（854×480 的视频在 1080P 屏上是 1920×1079），所以输出取最近的整像素、不强制取偶，相差不超过 2 像素就直接对齐
 - 丢帧回调按累计数量攒批（每 50 帧一次），`elapsedMs` 是从起播或上一次回调算起的窗口时长。判断「GPU 跟不上」要看密度（每秒丢几帧），不能数次数
-
-#### 11.16.4 playurl 的修复标志不能无条件带
-
-`fnval |= 8192`（智能修复，`qn=100`）只在已登录时带：匿名请求带上直接 `-400`。被拒后回退到 4048 并在进程内记住（`VideoPlayRepository.remasterFlagRejected`）；其它错误码（风控、未登录）不回退，照常报错。
 
 ### 11.17 图片：按显示尺寸向 CDN 请求
 
