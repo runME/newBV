@@ -27,13 +27,13 @@ object BiliImageUrls {
     /**
      * 按显示区域请求缩放后的图片。
      *
-     * @param url 原始图片地址；可以是以 `//` 开头的协议相对地址
+     * @param url 原始图片地址；可以是以 `//` 开头的协议相对地址，也可以是 http 地址
      * @param width 显示区域宽度（像素）
      * @param height 显示区域高度（像素）
      * @param crop 是否居中裁剪到显示区域的比例。界面用 `ContentScale.Crop` 显示时传 `true`：
      *   CDN 裁剪与界面裁剪的结果相同，还能省掉多下载的部分；等比显示（Fit / FillBounds）时传 `false`
      * @return 缩放后的地址；不是 B 站图片 CDN 的地址、已带处理参数或尺寸不合法时返回原地址
-     *   （协议相对地址补全为 HTTPS）
+     *   （协议相对地址与 http 都补成 HTTPS）
      */
     fun resized(
         url: String,
@@ -54,9 +54,10 @@ object BiliImageUrls {
     /**
      * 按宽度请求缩放后的图片，高度随原图比例。用于高度由图片自己决定的场合（如铺满宽度的头图）。
      *
-     * @param url 原始图片地址；可以是以 `//` 开头的协议相对地址
+     * @param url 原始图片地址；可以是以 `//` 开头的协议相对地址，也可以是 http 地址
      * @param width 显示宽度（像素）
      * @return 限宽后的地址；不是 B 站图片 CDN 的地址、已带处理参数或宽度不合法时返回原地址
+     *   （协议相对地址与 http 都补成 HTTPS）
      */
     fun fitWidth(
         url: String,
@@ -90,10 +91,13 @@ object BiliImageUrls {
     }
 
     /**
-     * 规范化 B 站图片 CDN 的地址：补全协议相对地址，取出主机名做域名判断。
+     * 规范化 B 站图片 CDN 的地址：协议相对地址补全协议，http 升级为 https，取出主机名做域名判断。
+     *
+     * B 站图片 CDN 都支持 HTTPS，接口给的 `http://i0.hdslb.com/...` 一律升级：正式包只对 B 站域名
+     * 放行明文，能走 HTTPS 的就不走明文；白名单只是给没经过这里的地址兜底。
      *
      * @param url 原始地址
-     * @return HTTP(S) 绝对地址；不是 B 站图片 CDN 的地址时为 null
+     * @return HTTPS 绝对地址；不是 B 站图片 CDN 的地址时为 null
      */
     private fun normalize(url: String): String? {
         val trimmed = url.trim()
@@ -108,6 +112,6 @@ object BiliImageUrls {
         val host = authority.substringBefore(':').lowercase()
         val isImageHost = IMAGE_HOST_SUFFIXES.any { host == it || host.endsWith(".$it") }
         if (!isImageHost) return null
-        return "$scheme://$rest"
+        return "https://$rest"
     }
 }

@@ -1,9 +1,31 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!--
+  默认禁止明文流量、只信任系统 CA（AGENTS.md「HTTP 明文流量」一节）。
+  接口会原样下发 http:// 的地址，只按域名放行走明文的 B 站 CDN；其余主机一律要求 HTTPS。
+
+  debug 包用的是 src/debug/res/xml/ 下的同名文件（抓包要信任用户安装的 CA，本地假服务要走明文）。
+  这里改动域名时同步改 NetworkSecurityConfigTest。
+-->
 <network-security-config>
-    <base-config cleartextTrafficPermitted="true">
+    <base-config cleartextTrafficPermitted="false">
         <trust-anchors>
             <certificates src="system" />
-            <certificates src="user" />
         </trust-anchors>
     </base-config>
+
+    <!-- 视频 / 直播 / 图片 CDN：接口下发的地址可能是 http://，其中 PCDN 节点只有 HTTP -->
+    <domain-config cleartextTrafficPermitted="true">
+        <!-- upos-sz-mirror*.bilivideo.com、cn-*.bilivideo.com 等视频与直播 CDN -->
+        <domain includeSubdomains="true">bilivideo.com</domain>
+        <!-- *.mcdn.bilivideo.cn:4483 等 PCDN 节点 -->
+        <domain includeSubdomains="true">bilivideo.cn</domain>
+        <!-- *.szbdyd.com：另一种 PCDN 节点 -->
+        <domain includeSubdomains="true">szbdyd.com</domain>
+        <!-- upos-hz-mirrorakam.akamaized.net：海外节点 -->
+        <domain includeSubdomains="true">akamaized.net</domain>
+        <!-- i0/i1/i2.hdslb.com：封面、头像等图片 -->
+        <domain includeSubdomains="true">hdslb.com</domain>
+        <!-- archive.biliimg.com：新的图片 CDN -->
+        <domain includeSubdomains="true">biliimg.com</domain>
+    </domain-config>
 </network-security-config>

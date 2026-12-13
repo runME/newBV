@@ -9,7 +9,8 @@ import org.junit.jupiter.api.Test
  * 缩放参数的语义来自对 B 站图片 CDN 的实测（2026-12），这里验证地址的拼法与各种不该加参数的场合。
  */
 class BiliImageUrlsTest {
-    private val cover = "http://i1.hdslb.com/bfs/archive/abc.jpg"
+    /** 接口给的是 http；经 [BiliImageUrls] 之后一律是 https */
+    private val cover = "https://i1.hdslb.com/bfs/archive/abc.jpg"
 
     @Test
     fun `resized requests a webp cropped to the display ratio`() {
@@ -56,6 +57,15 @@ class BiliImageUrlsTest {
     }
 
     @Test
+    fun `resized upgrades http image cdn urls to https`() {
+        // 正式包只对 B 站域名放行明文；图片 CDN 都支持 HTTPS，这里统一升级，不依赖白名单
+        assertThat(BiliImageUrls.resized("http://i0.hdslb.com/bfs/archive/abc.jpg", 5000, 3000, crop = true))
+            .isEqualTo("https://i0.hdslb.com/bfs/archive/abc.jpg")
+        assertThat(BiliImageUrls.fitWidth("http://archive.bilibili.com/bfs/archive/abc.png", 0))
+            .isEqualTo("https://archive.bilibili.com/bfs/archive/abc.png")
+    }
+
+    @Test
     fun `resized inserts the transform before the query`() {
         val withQuery = "https://archive.bilibili.com/bfs/archive/abc.png?v=1"
         assertThat(BiliImageUrls.resized(withQuery, 420, 236, crop = true))
@@ -67,9 +77,9 @@ class BiliImageUrlsTest {
     @Test
     fun `resized accepts image cdn hosts only by suffix`() {
         assertThat(BiliImageUrls.resized("http://i2.hdslb.com/a.jpg", 420, 236, crop = true))
-            .isEqualTo("http://i2.hdslb.com/a.jpg@480w_270h_1c.webp")
+            .isEqualTo("https://i2.hdslb.com/a.jpg@480w_270h_1c.webp")
         assertThat(BiliImageUrls.resized("http://hdslb.com/a.jpg", 420, 236, crop = true))
-            .isEqualTo("http://hdslb.com/a.jpg@480w_270h_1c.webp")
+            .isEqualTo("https://hdslb.com/a.jpg@480w_270h_1c.webp")
         // 相似的域名不算：不能把缩放参数加到别的站上
         assertThat(BiliImageUrls.resized("http://notbilivideo.com/a.jpg", 420, 236, crop = true))
             .isEqualTo("http://notbilivideo.com/a.jpg")
@@ -82,7 +92,7 @@ class BiliImageUrlsTest {
             .isEqualTo("http://archive.notbilibili.com/a.jpg")
         // 主机名不分大小写
         assertThat(BiliImageUrls.resized("http://I2.HDSLB.COM/a.jpg", 420, 236, crop = true))
-            .isEqualTo("http://I2.HDSLB.COM/a.jpg@480w_270h_1c.webp")
+            .isEqualTo("https://I2.HDSLB.COM/a.jpg@480w_270h_1c.webp")
     }
 
     @Test
