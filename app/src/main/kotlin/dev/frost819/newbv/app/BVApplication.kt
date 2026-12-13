@@ -1,6 +1,7 @@
 package dev.frost819.newbv.app
 
 import android.app.Application
+import android.content.ComponentCallbacks2
 import android.util.Log
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
@@ -186,6 +187,21 @@ class BVApplication : Application() {
         // 预热后单例已就绪，首次进播放器时不再阻塞主线程。
         CoroutineScope(Dispatchers.IO + SupervisorJob()).launch {
             playerHttpClientProvider.get()
+        }
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        // 内存吃紧时先扔图片的内存缓存：它们随时能从磁盘缓存或网络重新加载，
+        // 留着只会让系统改去回收别处的（比如直接杀掉后台页面）。退到后台（UI_HIDDEN）不动它，
+        // 否则每次回来封面都要重新解码一遍
+        val memoryCache = SingletonImageLoader.get(this).memoryCache ?: return
+        when (level) {
+            ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE -> memoryCache.trimToSize(memoryCache.maxSize / 2)
+            ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW,
+            ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL,
+            ComponentCallbacks2.TRIM_MEMORY_COMPLETE,
+            -> memoryCache.clear()
         }
     }
 

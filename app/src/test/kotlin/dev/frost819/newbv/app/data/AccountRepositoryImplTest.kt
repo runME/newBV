@@ -19,6 +19,7 @@ import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.mockkObject
+import io.mockk.verify
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -43,6 +44,8 @@ import java.io.File
 class AccountRepositoryImplTest {
     private lateinit var userDao: UserDao
     private lateinit var authRepository: AuthRepository
+    private lateinit var channelRepository: ChannelRepository
+    private lateinit var videoInfoRepository: VideoInfoRepository
     private lateinit var repository: AccountRepositoryImpl
 
     companion object {
@@ -75,7 +78,9 @@ class AccountRepositoryImplTest {
         runBlocking { Prefs.clear() }
 
         userDao = mockk(relaxed = true)
+        videoInfoRepository = mockk(relaxed = true)
         authRepository = AuthRepository()
+        channelRepository = mockk(relaxed = true)
 
         mockkObject(BiliHttpApi)
         val myInfoData = mockk<MyInfoData>(relaxed = true)
@@ -100,11 +105,41 @@ class AccountRepositoryImplTest {
         repository = newAccountRepository()
     }
 
+    /** 构造一个凭证齐全的账号（[uid]）。 */
+    private fun userWithUid(uid: Long): UserEntity =
+        UserEntity(
+            uid = uid,
+            username = "testuser",
+            avatar = "http://example.com/avatar.png",
+            auth =
+                AuthData(
+                    uid = uid,
+                    uidCkMd5 = "ckmd5",
+                    sid = "sid-123",
+                    biliJct = "jct-token",
+                    sessData = "sess-data",
+                    tokenExpiredDate = System.currentTimeMillis() + 86400000,
+                ).toJson(),
+        )
+
+    /** 构造带 App 接口 token 的账号（[uid]）。 */
+    private fun userWithAccessToken(uid: Long): UserEntity {
+        val user = userWithUid(uid)
+        user.auth = AuthData.fromJson(user.auth).copy(accessToken = "access-token").toJson()
+        return user
+    }
+
     /** 构造被测仓库；弹幕规则缓存用空实现，避免引入网络依赖。 */
     private fun newAccountRepository(): AccountRepositoryImpl {
         val danmakuFilterRepository = DanmakuFilterRepository(authRepository = authRepository)
         danmakuFilterRepository.scope = CoroutineScope(Dispatchers.Unconfined + SupervisorJob())
-        return AccountRepositoryImpl(userDao, authRepository, ChannelRepository(), danmakuFilterRepository)
+        return AccountRepositoryImpl(
+            userDao,
+            authRepository,
+            channelRepository,
+            danmakuFilterRepository,
+            videoInfoRepository,
+        )
     }
 
     @AfterEach
@@ -258,6 +293,75 @@ class AccountRepositoryImplTest {
         }
 
     @Test
+    fun `cold start restores credentials without building the grpc channel`() {
+        // Given: 冷启动时 Prefs 里已有登录态
+        Prefs.isLogin = true
+        Prefs.uid = 100L
+        Prefs.accessToken = "access-token"
+        Prefs.buvid = "buvid-xyz"
+
+        // When: Application 启动，账号仓库第一次被构造
+        val started = newAccountRepository()
+
+        // Then: 凭证就位，但通道不在这里建——这里跑在主线程上，建通道要加载 gRPC 的网络栈
+        assertThat(started.uiState.value.isLogin).isTrue()
+        assertThat(authRepository.accessToken).isEqualTo("access-token")
+        verify(exactly = 0) { channelRepository.initDefaultChannel(any(), any()) }
+    }
+
+    @Test
+    fun `setCurrentUser rebuilds the grpc channel for the new account`() =
+        runTest {
+            // Given
+            Prefs.buvid = "buvid-xyz"
+            val callerThread = Thread.currentThread()
+            val channelThreads = mutableListOf<Thread>()
+            every { channelRepository.initDefaultChannel(any(), any()) } answers {
+                channelThreads.add(Thread.currentThread())
+                null
+            }
+            val user = userWithAccessToken(uid = 200L)
+            coEvery { userDao.findUserByUid(200L) } returns user
+
+            // When: 换号
+            repository.setCurrentUser(user)
+
+            // Then: 通道按新账号的 token 重建（旧账号的作废），而且不在调用方所在的线程上建
+            verify(exactly = 1) { channelRepository.initDefaultChannel("access-token", "buvid-xyz") }
+            assertThat(channelThreads).hasSize(1)
+            assertThat(channelThreads).doesNotContain(callerThread)
+        }
+
+    @Test
+    fun `addUser rebuilds the grpc channel for the new login`() =
+        runTest {
+            // Given: 登录接口返回的凭证
+            Prefs.buvid = "buvid-xyz"
+            val authData = AuthData.fromJson(userWithUid(200L).auth).copy(accessToken = "access-token")
+            coEvery { userDao.findUserByUid(200L) } returns null
+
+            // When
+            repository.addUser(authData)
+
+            // Then
+            verify(exactly = 1) { channelRepository.initDefaultChannel("access-token", "buvid-xyz") }
+        }
+
+    @Test
+    fun `logout closes the grpc channel of the account that signed out`() =
+        runTest {
+            Prefs.isLogin = true
+            Prefs.uid = 100L
+            coEvery { userDao.findUserByUid(100L) } returns null
+
+            // When
+            repository.logout()
+
+            // Then
+            verify(exactly = 1) { channelRepository.close() }
+        }
+
+    @Test
     fun `logout clears Prefs and AuthRepository`() =
         runTest {
             Prefs.isLogin = true
@@ -276,6 +380,46 @@ class AccountRepositoryImplTest {
             assertThat(Prefs.sessData).isEmpty()
             assertThat(authRepository.mid).isNull()
             assertThat(authRepository.sessionData).isNull()
+        }
+
+    @Test
+    fun `logout clears the video state shared between the player and detail pages`() =
+        runTest {
+            // 点赞 / 投币 / 收藏状态与观看进度按账号记：不能留给下一个登录这台电视的人
+            Prefs.isLogin = true
+            Prefs.uid = 100L
+            coEvery { userDao.findUserByUid(100L) } returns null
+
+            repository.logout()
+
+            verify(exactly = 1) { videoInfoRepository.reset() }
+        }
+
+    @Test
+    fun `switching to another account clears the shared video state`() =
+        runTest {
+            Prefs.isLogin = true
+            Prefs.uid = 100L
+            val other = userWithUid(200L)
+            coEvery { userDao.findUserByUid(200L) } returns other
+
+            repository.setCurrentUser(other)
+
+            verify(exactly = 1) { videoInfoRepository.reset() }
+        }
+
+    @Test
+    fun `signing in again as the same account keeps the shared video state`() =
+        runTest {
+            // 同一个账号刷新了一下凭证：播放列表、观看进度都还是他的，不必清
+            Prefs.isLogin = true
+            Prefs.uid = 100L
+            val same = userWithUid(100L)
+            coEvery { userDao.findUserByUid(100L) } returns same
+
+            repository.setCurrentUser(same)
+
+            verify(exactly = 0) { videoInfoRepository.reset() }
         }
 
     @Test

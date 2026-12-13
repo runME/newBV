@@ -80,7 +80,10 @@ class MainActivity : ComponentActivity() {
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         if (event.action == KeyEvent.ACTION_DOWN) {
             interactionTracker.onDpadKey()
-            logger.info { "[INPUT] keyDown keyCode=${KeyEvent.keyCodeToString(event.keyCode)}" }
+            // 只在每次物理按键的第一次记一行。长按方向键连发时每秒有几十个事件，
+            // 逐个记日志是主线程上的 I/O，滚动会卡；连发用 Debug 级别，Release 包里直接丢弃
+            val line = "[INPUT] keyDown keyCode=${KeyEvent.keyCodeToString(event.keyCode)}"
+            if (event.repeatCount == 0) logger.info { line } else logger.debug { line }
         }
         return super.dispatchKeyEvent(event)
     }

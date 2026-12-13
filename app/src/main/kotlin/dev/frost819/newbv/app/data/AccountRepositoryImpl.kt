@@ -11,10 +11,12 @@ import dev.frost819.newbv.data.datastore.Prefs
 import dev.frost819.newbv.data.db.dao.UserDao
 import dev.frost819.newbv.data.db.entity.UserEntity
 import dev.frost819.newbv.data.repository.AccountRepository
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.withContext
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -31,6 +33,7 @@ import javax.inject.Singleton
  * @property userDao Room DAO。
  * @property authRepository bili-api 鉴权状态。
  * @property danmakuFilterRepository 账号云端弹幕屏蔽规则缓存（账号变化时通知失效）。
+ * @property videoInfoRepository 进程级的视频共享状态（点赞 / 投币 / 收藏、观看进度、播放列表），账号变化时清空。
  */
 @Singleton
 class AccountRepositoryImpl
@@ -40,6 +43,7 @@ class AccountRepositoryImpl
         private val authRepository: AuthRepository,
         private val channelRepository: ChannelRepository,
         private val danmakuFilterRepository: DanmakuFilterRepository,
+        private val videoInfoRepository: VideoInfoRepository,
     ) : AccountRepository {
         private val logger = Loggers.get("AccountRepository")
 
@@ -77,10 +81,12 @@ class AccountRepositoryImpl
         }
 
         /**
-         * 将凭证同步到 [AuthRepository]。
+         * 将凭证同步到 [AuthRepository] 与 [BiliHttpApi]。
          *
          * bili-api 层的 Repository 通过 [AuthRepository] 读取当前凭证，
-         * 此方法在用户切换或登录后调用。
+         * 此方法在用户切换或登录后调用。只写内存，不建 gRPC 通道：这里跑在主线程上，
+         * 而建通道要加载 gRPC 的网络栈。登录、换号之后由 [connectChannel] 在 IO 线程上建，
+         * 冷启动则由 BVApplication 自己建
          *
          * @param uid 用户 UID。
          * @param sessData SESSDATA Cookie。
@@ -104,10 +110,20 @@ class AccountRepositoryImpl
             BiliHttpApi.biliJct = biliJct
             BiliHttpApi.mid = uid
             BiliHttpApi.accessToken = accessToken
-            if (accessToken.isNotBlank() && Prefs.buvid.isNotBlank()) {
-                channelRepository.initDefaultChannel(accessToken, Prefs.buvid)
-            } else {
-                channelRepository.close()
+        }
+
+        /**
+         * 按 [accessToken] 建立或关闭 App 接口的 gRPC 通道，在 IO 线程上做。
+         *
+         * 建通道要加载 gRPC 的网络栈、起工作线程，放在主线程上会卡住登录页。
+         */
+        private suspend fun connectChannel(accessToken: String) {
+            withContext(Dispatchers.IO) {
+                if (accessToken.isNotBlank() && Prefs.buvid.isNotBlank()) {
+                    channelRepository.initDefaultChannel(accessToken, Prefs.buvid)
+                } else {
+                    channelRepository.close()
+                }
             }
         }
 
@@ -146,6 +162,7 @@ class AccountRepositoryImpl
          */
         override suspend fun setCurrentUser(user: UserEntity) {
             val authData = AuthData.fromJson(user.auth)
+            clearVideoStateIfAccountChanges(authData.uid)
             authData.saveToPrefs()
             syncToAuthRepository(
                 uid = authData.uid,
@@ -153,6 +170,7 @@ class AccountRepositoryImpl
                 biliJct = authData.biliJct,
                 accessToken = authData.accessToken,
             )
+            connectChannel(authData.accessToken)
             // 换号后云端弹幕屏蔽规则必须按新账号重拉
             danmakuFilterRepository.onAccountChanged(authData.uid)
             _uiState.update {
@@ -186,6 +204,7 @@ class AccountRepositoryImpl
                     auth = authData.toJson(),
                 )
             upsertUser(user)
+            clearVideoStateIfAccountChanges(authData.uid)
             authData.saveToPrefs()
             syncToAuthRepository(
                 uid = authData.uid,
@@ -193,6 +212,7 @@ class AccountRepositoryImpl
                 biliJct = authData.biliJct,
                 accessToken = authData.accessToken,
             )
+            connectChannel(authData.accessToken)
             danmakuFilterRepository.onAccountChanged(authData.uid)
             _uiState.update {
                 it.copy(
@@ -246,6 +266,8 @@ class AccountRepositoryImpl
         }
 
         override suspend fun logout() {
+            // 点赞 / 投币 / 收藏状态与观看进度都是按账号记的，不能留给下一个登录的人
+            videoInfoRepository.reset()
             val user = userDao.findUserByUid(Prefs.uid)
             if (user != null) {
                 userDao.delete(user)
@@ -272,6 +294,19 @@ class AccountRepositoryImpl
             danmakuFilterRepository.onAccountChanged(null)
             channelRepository.close()
             _uiState.value = AccountUiState()
+        }
+
+        /**
+         * 账号变了就清掉进程级的视频共享状态。
+         *
+         * 里面有上一个账号的点赞 / 收藏状态与观看进度，播放器和详情页都直接读它；
+         * 详情在两分钟内还会被复用（`VideoInfoRepository.isDetailFresh`），不清的话下一个账号
+         * 一进来看到的就是上一个账号的收藏状态和续播位置。
+         *
+         * @param uid 即将成为当前账号的 UID
+         */
+        private fun clearVideoStateIfAccountChanges(uid: Long) {
+            if (Prefs.isLogin && uid != Prefs.uid) videoInfoRepository.reset()
         }
 
         /**
