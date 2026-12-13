@@ -89,6 +89,14 @@ fun PgcContent(
     var selectedTab by rememberSaveable { mutableStateOf(PgcTabItem.Anime) }
     var focusOnContent by remember { mutableStateOf(false) }
 
+    // 进程被回收后重进：Tab 高亮随 saved state 恢复了，ViewModel 却是新实例、只认识默认分区。
+    // 把恢复出来的分区同步给它，否则高亮的是「电影」、列表装的是「番剧」，点当前 Tab 刷新的也是「番剧」。
+    LaunchedEffect(Unit) {
+        if (selectedTab != PgcTabItem.Anime) {
+            viewModel.switchType(selectedTab.pgcType)
+        }
+    }
+
     // 内容区持有焦点时，返回键先把焦点移回顶部分类（点一下分类即可刷新），再次返回才退出应用
     BackHandler(enabled = focusOnContent) {
         runCatching { navFocusRequester.requestFocus() }

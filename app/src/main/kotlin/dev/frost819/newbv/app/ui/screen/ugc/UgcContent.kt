@@ -96,6 +96,14 @@ fun UgcContent(
     var selectedTab by rememberSaveable { mutableStateOf(UgcTabItem.Douga) }
     var focusOnContent by remember { mutableStateOf(false) }
 
+    // 进程被回收后重进：Tab 高亮随 saved state 恢复了，ViewModel 却是新实例、只认识默认分区。
+    // 把恢复出来的分区同步给它，否则高亮的是「游戏」、列表装的是「动画」，点当前 Tab 刷新的也是「动画」。
+    LaunchedEffect(Unit) {
+        if (selectedTab != UgcTabItem.Douga) {
+            viewModel.switchType(selectedTab.ugcTypeV2)
+        }
+    }
+
     // 内容区持有焦点时，返回键先把焦点移回顶部分类（点一下分类即可刷新），再次返回才退出应用
     BackHandler(enabled = focusOnContent) {
         runCatching { navFocusRequester.requestFocus() }
