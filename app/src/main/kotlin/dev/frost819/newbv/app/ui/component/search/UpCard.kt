@@ -17,7 +17,7 @@ import androidx.tv.material3.ClickableSurfaceDefaults
 import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Surface
 import androidx.tv.material3.Text
-import coil3.compose.AsyncImage
+import dev.frost819.newbv.app.ui.component.BiliImage
 import dev.frost819.newbv.core.focus.touchClickable
 
 /**
@@ -55,8 +55,8 @@ fun UpCard(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            AsyncImage(
-                model = avatar,
+            BiliImage(
+                url = avatar,
                 contentDescription = null,
                 modifier =
                     Modifier

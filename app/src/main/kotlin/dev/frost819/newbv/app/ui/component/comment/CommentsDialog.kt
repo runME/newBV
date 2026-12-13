@@ -69,8 +69,8 @@ import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Surface
 import androidx.tv.material3.SurfaceDefaults
 import androidx.tv.material3.Text
-import coil3.compose.AsyncImage
 import dev.frost819.newbv.app.entity.player.shortcut.PlayerCustomShortcutAction
+import dev.frost819.newbv.app.ui.component.BiliImage
 import dev.frost819.newbv.app.ui.component.ListFooterTip
 import dev.frost819.newbv.app.ui.component.player.playerCustomShortcutKeyInterceptor
 import dev.frost819.newbv.app.util.ToastUtils
@@ -559,8 +559,8 @@ internal fun CommentCard(
                 .padding(12.dp),
     ) {
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            AsyncImage(
-                model = comment.avatar,
+            BiliImage(
+                url = comment.avatar,
                 contentDescription = "${comment.userName}头像",
                 modifier = Modifier.size(if (compact) 32.dp else 40.dp).clip(MaterialTheme.shapes.small),
                 contentScale = ContentScale.Crop,
@@ -622,8 +622,8 @@ internal fun CommentCard(
                                             ),
                                     ),
                             ) {
-                                AsyncImage(
-                                    model = url,
+                                BiliImage(
+                                    url = url,
                                     contentDescription = "评论图片 ${index + 1}",
                                     modifier = Modifier.fillMaxSize(),
                                     contentScale = ContentScale.Crop,
@@ -952,8 +952,8 @@ private fun CommentImageOverlay(
                     },
             contentAlignment = Alignment.Center,
         ) {
-            AsyncImage(
-                model = pictures[currentIndex],
+            BiliImage(
+                url = pictures[currentIndex],
                 contentDescription = "评论图片 ${currentIndex + 1}/${pictures.size}",
                 modifier = Modifier.fillMaxSize(),
                 contentScale = ContentScale.Fit,

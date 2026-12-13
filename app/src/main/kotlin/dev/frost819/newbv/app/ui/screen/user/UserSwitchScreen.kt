@@ -38,8 +38,8 @@ import androidx.tv.material3.IconButton
 import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Surface
 import androidx.tv.material3.Text
-import coil3.compose.AsyncImage
 import dev.frost819.newbv.R
+import dev.frost819.newbv.app.ui.component.BiliImage
 import dev.frost819.newbv.app.ui.component.focusSaverItem
 import dev.frost819.newbv.app.ui.component.rememberFocusSaver
 import dev.frost819.newbv.app.viewmodel.user.UserSwitchViewModel
@@ -200,8 +200,8 @@ private fun UserListItem(
                 horizontalArrangement = Arrangement.spacedBy(16.dp),
             ) {
                 if (user.avatar.isNotEmpty()) {
-                    AsyncImage(
-                        model = user.avatar,
+                    BiliImage(
+                        url = user.avatar,
                         contentDescription = user.username,
                         contentScale = ContentScale.Crop,
                         modifier =

@@ -27,9 +27,9 @@ import androidx.tv.material3.Button
 import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Surface
 import androidx.tv.material3.Text
-import coil3.compose.AsyncImage
 import dev.frost819.newbv.R
 import dev.frost819.newbv.app.data.AccountUiState
+import dev.frost819.newbv.app.ui.component.BiliImage
 import dev.frost819.newbv.app.viewmodel.user.UserViewModel
 import dev.frost819.newbv.core.focus.touchClickable
 
@@ -96,8 +96,8 @@ private fun UserPanelContent(
                     horizontalArrangement = Arrangement.spacedBy(16.dp),
                 ) {
                     if (uiState.avatar.isNotEmpty()) {
-                        AsyncImage(
-                            model = uiState.avatar,
+                        BiliImage(
+                            url = uiState.avatar,
                             contentDescription = uiState.username,
                             contentScale = ContentScale.Crop,
                             modifier =

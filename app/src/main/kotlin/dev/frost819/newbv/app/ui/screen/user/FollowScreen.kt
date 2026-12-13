@@ -38,7 +38,7 @@ import androidx.tv.material3.ExperimentalTvMaterial3Api
 import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Surface
 import androidx.tv.material3.Text
-import coil3.compose.AsyncImage
+import dev.frost819.newbv.app.ui.component.BiliImage
 import dev.frost819.newbv.app.ui.component.RetryButton
 import dev.frost819.newbv.app.ui.component.TvLazyVerticalGrid
 import dev.frost819.newbv.app.ui.component.focusSaverItem
@@ -154,8 +154,8 @@ private fun FollowedUserCard(
                     .padding(12.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            AsyncImage(
-                model = user.avatar,
+            BiliImage(
+                url = user.avatar,
                 contentDescription = user.name,
                 modifier =
                     Modifier

@@ -38,7 +38,7 @@ import androidx.navigation.compose.composable
 import androidx.navigation.toRoute
 import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Text
-import coil3.compose.AsyncImage
+import dev.frost819.newbv.app.ui.component.BiliImage
 import dev.frost819.newbv.app.ui.component.FocusSaver
 import dev.frost819.newbv.app.ui.component.ListFooterTip
 import dev.frost819.newbv.app.ui.component.TvLazyVerticalGrid
@@ -203,8 +203,8 @@ private fun UserSpaceHeader(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         if (state.face.isNotEmpty()) {
-            AsyncImage(
-                model = state.face,
+            BiliImage(
+                url = state.face,
                 contentDescription = state.name,
                 modifier =
                     Modifier

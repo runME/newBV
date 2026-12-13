@@ -40,7 +40,7 @@ import androidx.tv.material3.Icon
 import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Surface
 import androidx.tv.material3.SurfaceDefaults
-import coil3.compose.AsyncImage
+import dev.frost819.newbv.app.ui.component.BiliImage
 import dev.frost819.newbv.app.ui.component.FocusSaver
 import dev.frost819.newbv.app.ui.component.focusSaverItem
 import dev.frost819.newbv.core.focus.isDpadRight
@@ -125,12 +125,12 @@ fun LeftNaviContent(
                                 containerColor = MaterialTheme.colorScheme.surfaceVariant,
                             ),
                     ) {
-                        AsyncImage(
+                        BiliImage(
                             modifier =
                                 Modifier
                                     .size(40.dp)
                                     .clip(CircleShape),
-                            model = avatar,
+                            url = avatar,
                             contentDescription = null,
                             contentScale = ContentScale.FillBounds,
                         )

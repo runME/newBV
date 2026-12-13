@@ -64,7 +64,7 @@ import androidx.tv.material3.SuggestionChip
 import androidx.tv.material3.SuggestionChipDefaults
 import androidx.tv.material3.Surface
 import androidx.tv.material3.Text
-import coil3.compose.AsyncImage
+import dev.frost819.newbv.app.ui.component.BiliImage
 import dev.frost819.newbv.app.ui.component.FocusSaver
 import dev.frost819.newbv.app.ui.component.LoadingTip
 import dev.frost819.newbv.app.ui.component.RetryButton
@@ -482,9 +482,9 @@ private fun VideoInfoHeader(
                         ),
                 ),
         ) {
-            AsyncImage(
+            BiliImage(
                 modifier = Modifier.fillMaxSize(),
-                model = detail.cover,
+                url = detail.cover,
                 contentDescription = null,
                 contentScale = ContentScale.Crop,
             )
@@ -558,8 +558,8 @@ private fun VideoInfoHeader(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
-                        AsyncImage(
-                            model = detail.author.face,
+                        BiliImage(
+                            url = detail.author.face,
                             contentDescription = null,
                             modifier =
                                 Modifier

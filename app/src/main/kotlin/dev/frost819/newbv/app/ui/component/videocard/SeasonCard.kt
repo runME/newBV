@@ -26,7 +26,7 @@ import androidx.tv.material3.ClickableSurfaceDefaults
 import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Surface
 import androidx.tv.material3.Text
-import coil3.compose.AsyncImage
+import dev.frost819.newbv.app.ui.component.BiliImage
 import dev.frost819.newbv.core.focus.touchClickable
 
 /**
@@ -74,13 +74,13 @@ fun SeasonCard(
                         .clip(MaterialTheme.shapes.large),
                 contentAlignment = Alignment.BottomCenter,
             ) {
-                AsyncImage(
+                BiliImage(
                     modifier =
                         Modifier
                             .fillMaxWidth()
                             .aspectRatio(0.75f)
                             .clip(MaterialTheme.shapes.large),
-                    model = data.cover,
+                    url = data.cover,
                     contentDescription = null,
                     contentScale = ContentScale.FillBounds,
                 )

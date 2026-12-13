@@ -28,7 +28,7 @@ import androidx.tv.material3.Card
 import androidx.tv.material3.CardDefaults
 import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Text
-import coil3.compose.AsyncImage
+import dev.frost819.newbv.app.ui.component.BiliImage
 import dev.frost819.newbv.core.focus.touchClickable
 
 /**
@@ -92,12 +92,12 @@ private fun LiveCardCover(
                 .fillMaxSize()
                 .clip(MaterialTheme.shapes.large),
     ) {
-        AsyncImage(
+        BiliImage(
             modifier =
                 Modifier
                     .fillMaxSize()
                     .clip(MaterialTheme.shapes.large),
-            model = cover,
+            url = cover,
             contentDescription = null,
             contentScale = ContentScale.Crop,
         )

@@ -40,8 +40,8 @@ import androidx.tv.material3.Icon
 import androidx.tv.material3.IconButton
 import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Text
-import coil3.compose.AsyncImage
 import dev.frost819.newbv.R
+import dev.frost819.newbv.app.ui.component.BiliImage
 import dev.frost819.newbv.core.focus.touchClickable
 import dev.frost819.newbv.core.interaction.InputMethod
 import dev.frost819.newbv.core.interaction.currentInputMethod
@@ -318,12 +318,12 @@ private fun CardCover(
                 .clip(MaterialTheme.shapes.large),
         contentAlignment = Alignment.BottomCenter,
     ) {
-        AsyncImage(
+        BiliImage(
             modifier =
                 Modifier
                     .fillMaxSize()
                     .clip(MaterialTheme.shapes.large),
-            model = cover,
+            url = cover,
             contentDescription = null,
             contentScale = ContentScale.Crop,
         )

@@ -61,7 +61,7 @@ import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Surface
 import androidx.tv.material3.SurfaceDefaults
 import androidx.tv.material3.Text
-import coil3.compose.AsyncImage
+import dev.frost819.newbv.app.ui.component.BiliImage
 import dev.frost819.newbv.app.ui.component.FocusSaver
 import dev.frost819.newbv.app.ui.component.LoadingTip
 import dev.frost819.newbv.app.ui.component.RetryButton
@@ -310,9 +310,9 @@ private fun SeasonInfoHeader(
                         ),
                 ),
         ) {
-            AsyncImage(
+            BiliImage(
                 modifier = Modifier.fillMaxSize(),
-                model = detail.cover,
+                url = detail.cover,
                 contentDescription = null,
                 contentScale = ContentScale.Crop,
             )
@@ -586,9 +586,9 @@ private fun EpisodeCard(
                 ),
         ) {
             Box(modifier = Modifier.fillMaxSize()) {
-                AsyncImage(
+                BiliImage(
                     modifier = Modifier.fillMaxSize(),
-                    model = episode.cover,
+                    url = episode.cover,
                     contentDescription = null,
                     contentScale = ContentScale.Crop,
                 )

@@ -36,7 +36,6 @@ import androidx.compose.ui.unit.dp
 import androidx.tv.material3.CarouselDefaults
 import androidx.tv.material3.ExperimentalTvMaterial3Api
 import androidx.tv.material3.MaterialTheme
-import coil3.compose.AsyncImage
 import dev.frost819.newbv.biliapi.entity.CarouselData
 import dev.frost819.newbv.core.focus.focusedBorder
 import kotlinx.coroutines.delay
@@ -90,12 +89,14 @@ private fun CarouselCard(
     data: CarouselData.CarouselItem,
     modifier: Modifier = Modifier,
 ) {
-    AsyncImage(
+    BiliImage(
         modifier = modifier.fillMaxWidth(),
-        model = data.cover,
+        url = data.cover,
         contentDescription = null,
         contentScale = ContentScale.Crop,
         alignment = Alignment.TopCenter,
+        // 轮播图的高度由图片比例决定，只按宽度缩放
+        intrinsicHeight = true,
     )
 }
 
