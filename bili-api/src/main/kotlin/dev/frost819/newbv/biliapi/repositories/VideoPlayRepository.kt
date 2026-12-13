@@ -24,23 +24,75 @@ import dev.frost819.newbv.biliapi.http.entity.BiliResponse
 import dev.frost819.newbv.biliapi.http.entity.danmaku.DanmakuData
 import dev.frost819.newbv.biliapi.http.entity.danmaku.toDanmakuDataList
 import dev.frost819.newbv.biliapi.http.entity.video.PlayUrlV2Data
+import dev.frost819.newbv.biliapi.http.entity.video.VideoMoreInfo
 import dev.frost819.newbv.biliapi.util.BiliLogger
 import dev.frost819.newbv.biliapi.util.onFailureExceptCancellation
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import bilibili.pgc.gateway.player.v2.PlayURLGrpcKt as PgcPlayURLGrpcKt
 
 /** playurl 接口「请求错误」的业务码：带智能修复标志位的请求被服务端拒绝时返回它。 */
 private const val CODE_BAD_REQUEST = -400
 
+/** `/x/player/wbi/v2` 的复用时限：响应带着账号相关的内容（登录后才下发的 AI 字幕等），不能留久。 */
+private const val VIDEO_MORE_INFO_TTL_MS = 60_000L
+
+/** 最近一次取到的 `/x/player/wbi/v2` 响应，以及它是哪个分 P、什么时候取的。 */
+private class CachedVideoMoreInfo(
+    val aid: Long,
+    val cid: Long,
+    val fetchedAtMs: Long,
+    val data: VideoMoreInfo,
+)
+
 class VideoPlayRepository(
     private val authRepository: AuthRepository,
     private val channelRepository: ChannelRepository,
 ) {
     private val logger = BiliLogger
+
+    /**
+     * `/x/player/wbi/v2` 的复用：字幕列表与弹幕蒙版都要它，同一个视频里两处同时各发一次只是重复。
+     *
+     * 持锁取数：先到的那一个在路上时，后到的等它回来直接用结果。只留最近一个分 P，
+     * 到 [VIDEO_MORE_INFO_TTL_MS] 为止；失败的请求不缓存。
+     */
+    private val videoMoreInfoMutex = Mutex()
+    private var cachedVideoMoreInfo: CachedVideoMoreInfo? = null
+
+    /** 当前时刻（毫秒），测试里替换。 */
+    internal var now: () -> Long = System::currentTimeMillis
+
+    /**
+     * 取 `/x/player/wbi/v2`，同一个分 P 在时限内复用上一次的结果。
+     *
+     * @param aid 视频 AV 号
+     * @param cid 分 P CID
+     */
+    private suspend fun fetchVideoMoreInfo(
+        aid: Long,
+        cid: Long,
+    ): VideoMoreInfo =
+        videoMoreInfoMutex.withLock {
+            val cached = cachedVideoMoreInfo
+            if (cached != null && cached.aid == aid && cached.cid == cid) {
+                val ageMs = now() - cached.fetchedAtMs
+                if (ageMs in 0 until VIDEO_MORE_INFO_TTL_MS) return@withLock cached.data
+            }
+            val data =
+                BiliHttpApi
+                    .getVideoMoreInfo(
+                        avid = aid,
+                        cid = cid,
+                    ).getResponseData()
+            cachedVideoMoreInfo = CachedVideoMoreInfo(aid = aid, cid = cid, fetchedAtMs = now(), data = data)
+            data
+        }
 
     private val playerStub
         get() =
@@ -368,12 +420,7 @@ class VideoPlayRepository(
     ): List<Subtitle> =
         when (preferApiType) {
             ApiType.Web -> {
-                val response =
-                    BiliHttpApi
-                        .getVideoMoreInfo(
-                            avid = aid,
-                            cid = cid,
-                        ).getResponseData()
+                val response = fetchVideoMoreInfo(aid = aid, cid = cid)
                 response.subtitle
                     ?.subtitles
                     ?.map { Subtitle.fromSubtitleItem(it) }
@@ -471,12 +518,16 @@ class VideoPlayRepository(
         preferApiType: ApiType,
     ): List<DanmakuData> =
         when (preferApiType) {
+            // 下载与 protobuf 解析都在 IO 线程上做：调用方是 viewModelScope（主线程），
+            // 一段弹幕多的有上万条，解出来再映射要几十毫秒，放在主线程上会顶掉正在跑的动画
             ApiType.Web ->
-                BiliHttpApi.getDanmakuSeg(
-                    cid = cid,
-                    avid = aid,
-                    segmentIndex = segmentIndex,
-                )
+                withContext(Dispatchers.IO) {
+                    BiliHttpApi.getDanmakuSeg(
+                        cid = cid,
+                        avid = aid,
+                        segmentIndex = segmentIndex,
+                    )
+                }
 
             ApiType.App ->
                 withContext(Dispatchers.IO) {
@@ -502,15 +553,7 @@ class VideoPlayRepository(
     ): DanmakuMask? {
         val danmakuMaskUrl =
             when (preferApiType) {
-                ApiType.Web -> {
-                    val response =
-                        BiliHttpApi
-                            .getVideoMoreInfo(
-                                avid = aid,
-                                cid = cid,
-                            ).getResponseData()
-                    response.dmMask?.maskUrl
-                }
+                ApiType.Web -> fetchVideoMoreInfo(aid = aid, cid = cid).dmMask?.maskUrl
 
                 ApiType.App -> {
                     val dmViewReply =

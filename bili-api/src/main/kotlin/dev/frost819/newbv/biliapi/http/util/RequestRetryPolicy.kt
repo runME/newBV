@@ -28,6 +28,15 @@ internal fun shouldRetryOnException(
         cause !is CancellationException &&
         !cause.isTimeout()
 
+/** 整个请求的超时（毫秒），由 Ktor 兜底；连接超时继承共享的 OkHttpClient。 */
+internal const val REQUEST_TIMEOUT_MS = 20_000L
+
+/** 单次套接字读写的超时（毫秒）。 */
+internal const val SOCKET_TIMEOUT_MS = 20_000L
+
+/** 网络异常后的重试次数（只重试幂等请求，见 [shouldRetryOnException]）。 */
+internal const val REQUEST_RETRY_COUNT = 2
+
 /** 是否是连接、读写或整体请求超时。 */
 private fun Throwable.isTimeout(): Boolean =
     this is SocketTimeoutException ||

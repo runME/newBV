@@ -40,12 +40,16 @@ import io.mockk.every
 import io.mockk.mockk
 import io.mockk.mockkObject
 import io.mockk.unmockkObject
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Disabled
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertThrows
+import java.io.IOException
 import java.util.concurrent.CopyOnWriteArrayList
 
 /**
@@ -868,6 +872,70 @@ class VideoPlayRepositoryUnitTest {
                     accessKey = eq(ACCESS_TOKEN),
                 )
             }
+        }
+
+    // ------------------------------------------------------------------
+    // /x/player/wbi/v2 的复用
+    // ------------------------------------------------------------------
+
+    @Test
+    fun `subtitle list and danmaku mask share one more-info request`() =
+        runTest {
+            // 字幕与蒙版在同一时刻各要一次：持锁取数，后到的等先到的回来直接用结果
+            val gate = CompletableDeferred<Unit>()
+            coEvery { BiliHttpApi.getVideoMoreInfo(avid = AID, cid = CID) } coAnswers {
+                gate.await()
+                BiliResponse(code = 0, message = "", data = fakeVideoMoreInfoWithSubtitles())
+            }
+
+            val subtitles = async { repository.getSubtitle(aid = AID, cid = CID, preferApiType = ApiType.Web) }
+            val mask = async { repository.getDanmakuMask(aid = AID, cid = CID, preferApiType = ApiType.Web) }
+            runCurrent()
+            gate.complete(Unit)
+            val subtitleList = subtitles.await()
+            assertThat(mask.await()).isNull()
+
+            assertThat(subtitleList).hasSize(2)
+            coVerify(exactly = 1) { BiliHttpApi.getVideoMoreInfo(avid = AID, cid = CID) }
+        }
+
+    @Test
+    fun `more-info is requested again for another part or once it is stale`() =
+        runTest {
+            var nowMs = 1_000L
+            repository.now = { nowMs }
+            coEvery { BiliHttpApi.getVideoMoreInfo(any(), any()) } returns
+                BiliResponse(code = 0, message = "", data = fakeVideoMoreInfoNoSubtitle())
+
+            repository.getSubtitle(aid = AID, cid = CID, preferApiType = ApiType.Web)
+            // 同一个分 P、还在时限内：复用
+            repository.getDanmakuMask(aid = AID, cid = CID, preferApiType = ApiType.Web)
+            coVerify(exactly = 1) { BiliHttpApi.getVideoMoreInfo(avid = AID, cid = CID) }
+
+            // 别的分 P：各取各的
+            repository.getSubtitle(aid = AID, cid = CID + 1, preferApiType = ApiType.Web)
+            coVerify(exactly = 1) { BiliHttpApi.getVideoMoreInfo(avid = AID, cid = CID + 1) }
+
+            // 到点失效：换号之后不能沿用上一个账号的（登录后才下发的 AI 字幕）
+            nowMs += 60_001L
+            repository.getSubtitle(aid = AID, cid = CID + 1, preferApiType = ApiType.Web)
+            coVerify(exactly = 2) { BiliHttpApi.getVideoMoreInfo(avid = AID, cid = CID + 1) }
+        }
+
+    @Test
+    fun `a failed more-info request is not cached`() =
+        runTest {
+            coEvery { BiliHttpApi.getVideoMoreInfo(any(), any()) } throws IOException("timeout")
+            val first =
+                runCatching { repository.getSubtitle(aid = AID, cid = CID, preferApiType = ApiType.Web) }
+            assertThat(first.isFailure).isTrue()
+
+            coEvery { BiliHttpApi.getVideoMoreInfo(any(), any()) } returns
+                BiliResponse(code = 0, message = "", data = fakeVideoMoreInfoWithSubtitles())
+            val retry = repository.getDanmakuMask(aid = AID, cid = CID, preferApiType = ApiType.Web)
+
+            assertThat(retry).isNull()
+            coVerify(exactly = 2) { BiliHttpApi.getVideoMoreInfo(avid = AID, cid = CID) }
         }
 
     // ------------------------------------------------------------------

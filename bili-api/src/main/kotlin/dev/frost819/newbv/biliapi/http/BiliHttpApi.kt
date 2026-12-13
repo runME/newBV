@@ -75,6 +75,9 @@ import dev.frost819.newbv.biliapi.http.entity.video.VideoShot
 import dev.frost819.newbv.biliapi.http.entity.web.NavResponseData
 import dev.frost819.newbv.biliapi.http.plugins.BiliUserAgent
 import dev.frost819.newbv.biliapi.http.util.BiliAppConf
+import dev.frost819.newbv.biliapi.http.util.REQUEST_RETRY_COUNT
+import dev.frost819.newbv.biliapi.http.util.REQUEST_TIMEOUT_MS
+import dev.frost819.newbv.biliapi.http.util.SOCKET_TIMEOUT_MS
 import dev.frost819.newbv.biliapi.http.util.encApiSign
 import dev.frost819.newbv.biliapi.http.util.injectCookies
 import dev.frost819.newbv.biliapi.http.util.shouldRetryOnException
@@ -153,15 +156,6 @@ internal fun extractPgcInitialStateJson(html: String): String {
 @Suppress("SpellCheckingInspection")
 object BiliHttpApi {
     private val logger = BiliLogger
-
-    /** 单次 HTTP 请求的整体超时（毫秒），防止慢速滴流响应永久挂起。 */
-    private const val REQUEST_TIMEOUT_MS = 20_000L
-
-    /** 单次 socket 读写超时（毫秒）。 */
-    private const val SOCKET_TIMEOUT_MS = 20_000L
-
-    /** 幂等请求遇到网络异常时的最大重试次数。 */
-    private const val REQUEST_RETRY_COUNT = 2
 
     private const val END_POINT = "api.bilibili.com"
 

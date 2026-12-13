@@ -14,13 +14,19 @@ import dev.frost819.newbv.biliapi.http.entity.live.RoomPlayInfoData
 import dev.frost819.newbv.biliapi.http.entity.live.RoomPlayInfoV2Data
 import dev.frost819.newbv.biliapi.http.entity.live.SimplePlayUrlData
 import dev.frost819.newbv.biliapi.http.plugins.BiliUserAgent
+import dev.frost819.newbv.biliapi.http.util.REQUEST_RETRY_COUNT
+import dev.frost819.newbv.biliapi.http.util.REQUEST_TIMEOUT_MS
+import dev.frost819.newbv.biliapi.http.util.SOCKET_TIMEOUT_MS
 import dev.frost819.newbv.biliapi.http.util.encApiSign
 import dev.frost819.newbv.biliapi.http.util.injectCookies
+import dev.frost819.newbv.biliapi.http.util.shouldRetryOnException
 import dev.frost819.newbv.biliapi.http.util.useSharedBiliClient
 import dev.frost819.newbv.biliapi.util.BiliLogger
 import io.ktor.client.HttpClient
 import io.ktor.client.call.body
 import io.ktor.client.engine.okhttp.OkHttp
+import io.ktor.client.plugins.HttpRequestRetry
+import io.ktor.client.plugins.HttpTimeout
 import io.ktor.client.plugins.compression.ContentEncoding
 import io.ktor.client.plugins.contentnegotiation.ContentNegotiation
 import io.ktor.client.plugins.defaultRequest
@@ -59,6 +65,16 @@ object BiliLiveHttpApi {
                 install(ContentEncoding) {
                     deflate(1.0F)
                     gzip(0.9F)
+                }
+                // 与 BiliHttpApi 一致：整体请求超时由 Ktor 兜底，只重试幂等请求（这类接口里的 POST 不重放）
+                install(HttpRequestRetry) {
+                    retryOnExceptionIf(maxRetries = REQUEST_RETRY_COUNT) { request, cause ->
+                        shouldRetryOnException(request, cause)
+                    }
+                }
+                install(HttpTimeout) {
+                    requestTimeoutMillis = REQUEST_TIMEOUT_MS
+                    socketTimeoutMillis = SOCKET_TIMEOUT_MS
                 }
                 defaultRequest {
                     url {
