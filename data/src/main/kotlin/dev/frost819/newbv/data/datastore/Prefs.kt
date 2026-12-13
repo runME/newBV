@@ -5,7 +5,11 @@ package dev.frost819.newbv.data.datastore
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.emptyPreferences
 import dev.frost819.newbv.biliapi.entity.IpFamilyPreference
+import dev.frost819.newbv.core.log.Loggers
+import dev.frost819.newbv.core.util.onFailureExceptCancellation
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -119,8 +123,22 @@ class PrefDelegate<T, P>(
  * @see BuvidGenerator
  */
 object Prefs {
-    /** 持久化写入的协程作用域，使用 IO 调度器 + SupervisorJob（单次失败不影响后续）。 */
-    private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    private val logger = Loggers.get("Prefs")
+
+    /**
+     * 持久化写入的协程作用域：IO 调度器 + SupervisorJob（单次失败不影响后续）。
+     *
+     * 带异常处理器：存储写满、文件系统只读时写偏好会抛 IOException，没有处理器的话它是一个
+     * 未捕获异常，应用当场崩溃——用户只是切了一下设置。
+     */
+    private val scope =
+        CoroutineScope(
+            Dispatchers.IO +
+                SupervisorJob() +
+                CoroutineExceptionHandler { _, error ->
+                    logger.warn(error) { "Failed to persist preferences" }
+                },
+        )
 
     /** 所有委托的内存缓存流映射表，由 [registerDelegate] 填充。 */
     private val delegateMap = ConcurrentHashMap<Preferences.Key<*>, PrefDelegate<*, *>>()
@@ -271,6 +289,14 @@ object Prefs {
         save = { it.code },
         restore = { Resolution.fromCode(it) },
     )
+
+    /**
+     * 直播画质档位：档位标识（qn * 100 + hdrType * 10 + eotf），0 表示不指定（服务端默认原画）。
+     *
+     * 在直播间里选过一次之后，进别的直播间沿用：这台电视的带宽不会因为换了个房间就变。
+     * 对方没有这一档时由服务端给最接近的。
+     */
+    var liveQuality by pref(PrefKeys.liveQuality, 0)
 
     /** 默认视频编码。 */
     var defaultVideoCodec by pref(
@@ -483,6 +509,7 @@ object Prefs {
      * **必须在 Application.onCreate 调用**，且在依赖 Prefs 的模块初始化之前。
      *
      * 阻塞读取 DataStore 首帧数据，填充所有委托的内存缓存。
+     * 读不出来时（文件损坏、磁盘读失败）按默认值继续启动：这里抛异常等于每次启动都崩。
      * 之后不再监听 DataStore 变化——所有写入都经过 [PrefDelegate.setValue]，
      * 已同步更新内存缓存，无需 collect 反向同步（且避免部分写入时的竞态）。
      *
@@ -493,7 +520,11 @@ object Prefs {
         dataStoreRef = dataStore
         initialized = true
 
-        val initialPrefs = runBlocking { dataStore.data.first() }
+        val initialPrefs =
+            runCatching { runBlocking { dataStore.data.first() } }
+                .onFailureExceptCancellation { error ->
+                    logger.error(error) { "Failed to read preferences; starting from defaults" }
+                }.getOrDefault(emptyPreferences())
         delegateMap.forEach { (key, delegate) ->
             if (initialPrefs.contains(key)) {
                 (delegate as PrefDelegate<Any?, Any?>).flow.value = initialPrefs[key]

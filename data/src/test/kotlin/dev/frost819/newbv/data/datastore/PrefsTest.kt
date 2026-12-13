@@ -1,17 +1,28 @@
 package dev.frost819.newbv.data.datastore
 
 import androidx.datastore.core.DataStore
+import androidx.datastore.core.okio.OkioSerializer
+import androidx.datastore.core.okio.OkioStorage
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.PreferencesSerializer
+import androidx.datastore.preferences.core.emptyPreferences
 import com.google.common.truth.Truth.assertThat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import okio.BufferedSink
+import okio.BufferedSource
+import okio.FileSystem
+import okio.Path.Companion.toPath
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
 import java.io.File
+import java.io.IOException
+import java.util.concurrent.CopyOnWriteArrayList
 
 /**
  * [Prefs] 的单元测试。
@@ -464,5 +475,106 @@ class PrefsTest {
     /** 等待 Prefs 的异步写入（launchPersist 在 IO 协程执行）全部完成，DataStore 确实落盘。 */
     private suspend fun awaitAsyncWrite() {
         Prefs.awaitPendingWrites()
+    }
+
+    // ===== 损坏与读写失败 =====
+    //
+    // init 跑在 Application.onCreate 里：这里抛异常等于每次启动都崩，用户只能清掉应用数据
+
+    @Test
+    fun `corrupted preferences file starts from defaults and the next write is kept`() =
+        runBlocking {
+            // Given: 断电后留下只写了一半的文件
+            val file = File(tempDir, "Corrupted.preferences_pb")
+            file.writeBytes(byteArrayOf(0x0A, 0x7F, -1, -1, -1))
+            Prefs.resetForTesting()
+
+            // When: 启动（不抛异常），用户改了一项设置
+            Prefs.init(createPrefsDataStore(file, CoroutineScope(Dispatchers.IO + SupervisorJob())))
+            assertThat(Prefs.uid).isEqualTo(0L)
+            Prefs.uid = 42L
+            awaitAsyncWrite()
+
+            // Then: 新值写进了文件。读文件的副本：同一个文件上同时只能开一个 DataStore
+            val copy = File(tempDir, "Reopened.preferences_pb")
+            copy.writeBytes(file.readBytes())
+            val reopened =
+                createPrefsDataStore(copy, CoroutineScope(Dispatchers.IO + SupervisorJob()))
+                    .data
+                    .first()
+            assertThat(reopened[PrefKeys.uid]).isEqualTo(42L)
+        }
+
+    @Test
+    fun `unreadable preferences start from defaults instead of crashing on startup`() =
+        runBlocking {
+            // Given: 读盘出错（文件损坏由 createPrefsDataStore 的处理器负责，这里是别的读错误）。
+            // 文件得先存在：不存在时 DataStore 直接按空偏好处理，不会去读
+            File(tempDir, "Unreadable.preferences_pb").writeBytes(ByteArray(16))
+            Prefs.resetForTesting()
+            val store = storeWith(FailingSerializer(failRead = true), "Unreadable")
+
+            // When
+            Prefs.init(store)
+
+            // Then
+            assertThat(Prefs.isLogin).isFalse()
+            assertThat(Prefs.uid).isEqualTo(0L)
+        }
+
+    @Test
+    fun `failed write does not crash the app`() =
+        runBlocking {
+            // 协程里没人处理的异常最后交给线程的默认未捕获异常处理器，Android 上就是闪退
+            val previousHandler = Thread.getDefaultUncaughtExceptionHandler()
+            val uncaught = CopyOnWriteArrayList<Throwable>()
+            Thread.setDefaultUncaughtExceptionHandler { _, error -> uncaught.add(error) }
+            try {
+                // Given: 存储写不进去（写满、只读）
+                Prefs.resetForTesting()
+                Prefs.init(storeWith(FailingSerializer(failRead = false), "DiskFull"))
+
+                // When: 用户切了一项设置
+                Prefs.isLogin = true
+                awaitAsyncWrite()
+
+                // Then: 没有未捕获异常；界面读到的仍是新值（内存先更新）
+                assertThat(uncaught).isEmpty()
+                assertThat(Prefs.isLogin).isTrue()
+            } finally {
+                Thread.setDefaultUncaughtExceptionHandler(previousHandler)
+            }
+        }
+
+    /** 在临时目录里用指定的序列化器建一份偏好存储。 */
+    private fun storeWith(
+        serializer: OkioSerializer<Preferences>,
+        name: String,
+    ): DataStore<Preferences> =
+        PreferenceDataStoreFactory.create(
+            storage =
+                OkioStorage(FileSystem.SYSTEM, serializer) {
+                    File(tempDir, "$name.preferences_pb").absolutePath.toPath()
+                },
+        )
+}
+
+/** 读或写必然失败的偏好文件：模拟磁盘读错误与存储写满。 */
+private class FailingSerializer(
+    private val failRead: Boolean,
+) : OkioSerializer<Preferences> {
+    override val defaultValue: Preferences = emptyPreferences()
+
+    override suspend fun readFrom(source: BufferedSource): Preferences {
+        if (failRead) throw IOException("disk unreadable")
+        return PreferencesSerializer.readFrom(source)
+    }
+
+    override suspend fun writeTo(
+        t: Preferences,
+        sink: BufferedSink,
+    ) {
+        if (!failRead) throw IOException("disk full")
+        PreferencesSerializer.writeTo(t, sink)
     }
 }
