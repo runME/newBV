@@ -99,7 +99,8 @@ fun VideoPlayerScreen(
     // 打开评论面板：暂停播放与弹幕，并记录关闭后是否需要恢复
     fun openComments() {
         logger.info { "[CARD] openComments aid=${uiState.aid}" }
-        resumeAfterComments = uiState.playerState == PlayerState.Playing
+        // 看播放意图而不是 playerState：重新缓冲时状态不是 Playing，但用户并没有暂停
+        resumeAfterComments = playerViewModel.wantsPlayback
         playerViewModel.pausePlayback()
         danmakuViewModel.pause()
         showCommentsDialog = true
@@ -118,7 +119,7 @@ fun VideoPlayerScreen(
     // 打开互动面板：暂停播放与弹幕，并记录关闭后是否需要恢复
     fun openInteraction() {
         logger.info { "[CARD] openVideoInteraction aid=${uiState.aid}" }
-        resumeAfterInteraction = uiState.playerState == PlayerState.Playing
+        resumeAfterInteraction = playerViewModel.wantsPlayback
         playerViewModel.pausePlayback()
         danmakuViewModel.pause()
         showInteractionDialog = true
@@ -322,6 +323,7 @@ fun VideoPlayerScreen(
             playerViewModel.seekToTime(time)
         },
         onBackToStart = { playerViewModel.backToStart() },
+        onRetry = { playerViewModel.retryPlayback() },
         onCancelSkipToNextEp = { playerViewModel.cancelPlayNext() },
         onPlayNewVideo = { item: VideoListItem ->
             logger.info { "[PLAYBACK] switch aid=${item.aid}, cid=${item.cid}" }

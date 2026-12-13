@@ -95,6 +95,12 @@ class VideoInfoRepository
          */
         private val ugcPagesByAid = ConcurrentHashMap<Long, List<VideoPage>>()
 
+        /** [updateVideoDetail] 最近一次写入的时刻（毫秒），供 [isDetailFresh] 判断能否复用。 */
+        private var detailUpdatedAtMs = 0L
+
+        /** 当前时刻（毫秒），测试里替换。 */
+        internal var now: () -> Long = System::currentTimeMillis
+
         /**
          * 更新视频详情（同步相关视频和共享状态）。
          *
@@ -103,6 +109,7 @@ class VideoInfoRepository
          * @param detail 视频详情
          */
         fun updateVideoDetail(detail: VideoDetail) {
+            detailUpdatedAtMs = now()
             _videoDetail.update { detail }
             _relatedVideos.update { detail.relatedVideos }
             _videoSharedState.update {
@@ -141,6 +148,24 @@ class VideoInfoRepository
             }.onFailureExceptCancellation { e ->
                 logger.error(e) { "Failed to load video detail: aid=$aid" }
             }
+        }
+
+        /**
+         * 当前缓存的详情是否就是 [aid] 的，并且写入还不超过 [maxAgeMs]。
+         *
+         * 播放器进详情页刚看过的视频时用它省掉一次重复加载：详情页已经把同一个视频的详情装进来了，
+         * 几秒后再取一遍结果不会变，却排在取播放地址之前。共享状态里的交互与历史进度以本地的为准
+         * （它们由播放器随时更新），所以复用时不动它们。
+         *
+         * @param aid 视频 AV 号
+         * @param maxAgeMs 允许复用的最长时限（毫秒）；不大于 0 表示不复用
+         */
+        fun isDetailFresh(
+            aid: Long,
+            maxAgeMs: Long,
+        ): Boolean {
+            if (maxAgeMs <= 0L || _videoDetail.value?.aid != aid) return false
+            return now() - detailUpdatedAtMs in 0..maxAgeMs
         }
 
         /**
@@ -312,6 +337,7 @@ class VideoInfoRepository
         /** 重置所有状态。 */
         fun reset() {
             latestDetailRequestAid = 0L
+            detailUpdatedAtMs = 0L
             ugcPagesByAid.clear()
             _videoList.update { emptyList() }
             _videoDetail.update { null }

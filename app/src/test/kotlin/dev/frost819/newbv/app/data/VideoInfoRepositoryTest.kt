@@ -691,6 +691,44 @@ class VideoInfoRepositoryTest {
             }
         }
 
+    @Test
+    fun `isDetailFresh only reuses the same video's detail within the time limit`() =
+        runTest(testDispatcher) {
+            var nowMs = 1_000L
+            repository.now = { nowMs }
+            coEvery { videoDetailRepository.getVideoDetail(any(), any(), any()) } returns fakeVideoDetail(aid = 1L)
+            assertThat(repository.isDetailFresh(aid = 1L, maxAgeMs = 120_000L)).isFalse()
+
+            repository.loadVideoDetail(aid = 1L, preferApiType = ApiType.Web)
+            advanceUntilIdle()
+
+            // 刚加载过：复用
+            assertThat(repository.isDetailFresh(aid = 1L, maxAgeMs = 120_000L)).isTrue()
+            // 别的视频的详情不算
+            assertThat(repository.isDetailFresh(aid = 2L, maxAgeMs = 120_000L)).isFalse()
+            // 不给时限就不复用
+            assertThat(repository.isDetailFresh(aid = 1L, maxAgeMs = 0L)).isFalse()
+            // 到点即失效
+            nowMs += 120_001L
+            assertThat(repository.isDetailFresh(aid = 1L, maxAgeMs = 120_000L)).isFalse()
+            // 时钟往回走（系统校时）同样不复用，宁可多取一次
+            nowMs = 500L
+            assertThat(repository.isDetailFresh(aid = 1L, maxAgeMs = 120_000L)).isFalse()
+        }
+
+    @Test
+    fun `isDetailFresh does not reuse a detail cleared by reset`() =
+        runTest(testDispatcher) {
+            repository.now = { 1_000L }
+            coEvery { videoDetailRepository.getVideoDetail(any(), any(), any()) } returns fakeVideoDetail(aid = 1L)
+            repository.loadVideoDetail(aid = 1L, preferApiType = ApiType.Web)
+            advanceUntilIdle()
+
+            repository.reset()
+
+            assertThat(repository.isDetailFresh(aid = 1L, maxAgeMs = 120_000L)).isFalse()
+        }
+
     // ── reset ────────────────────────────────────────────────────────
 
     @Test

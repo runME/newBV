@@ -14,18 +14,21 @@ import dev.frost819.newbv.app.ui.state.player.MediaProfileState
 import dev.frost819.newbv.app.ui.state.player.PlayerState
 import dev.frost819.newbv.app.ui.state.player.PlayerUiEffect
 import dev.frost819.newbv.app.ui.state.player.PlayerUiState
+import dev.frost819.newbv.app.ui.state.player.SeekerState
 import dev.frost819.newbv.app.util.FakeAndroidMainDispatcher
 import dev.frost819.newbv.app.util.PlaybackCandidate
 import dev.frost819.newbv.app.util.PlayerConstants
 import dev.frost819.newbv.app.util.VideoCapabilityProvider
 import dev.frost819.newbv.biliapi.entity.DashAudio
 import dev.frost819.newbv.biliapi.entity.DashVideo
+import dev.frost819.newbv.biliapi.entity.FavoriteFolderMetadata
 import dev.frost819.newbv.biliapi.entity.PlayData
 import dev.frost819.newbv.biliapi.entity.user.Author
 import dev.frost819.newbv.biliapi.entity.video.Dimension
 import dev.frost819.newbv.biliapi.entity.video.RelatedVideo
 import dev.frost819.newbv.biliapi.entity.video.VideoDetail
 import dev.frost819.newbv.biliapi.entity.video.VideoPage
+import dev.frost819.newbv.biliapi.http.entity.video.OneClickTripleAction
 import dev.frost819.newbv.biliapi.repositories.AuthRepository
 import dev.frost819.newbv.biliapi.repositories.CoinRepository
 import dev.frost819.newbv.biliapi.repositories.FavoriteRepository
@@ -56,6 +59,7 @@ import io.mockk.verify
 import io.mockk.verifyOrder
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -155,6 +159,8 @@ class PlayerViewModelTest {
                 oneClickTripleActionRepository = oneClickTripleActionRepository,
                 cdnSelector = cdnSelector,
             )
+        // 取流与地址解析默认跑在真实 IO 线程上，测试调度器管不到；换成测试调度器后加载的每一步都由用例推进
+        viewModel.ioDispatcher = testDispatcher
     }
 
     @AfterEach
@@ -163,6 +169,22 @@ class PlayerViewModelTest {
         unmockkObject(Prefs)
         Dispatchers.resetMain()
     }
+
+    /**
+     * 跑一个会启动周期任务的用例，结束时取消 viewModelScope。
+     *
+     * [PlayerViewModel.init] 会启动「同时观看」的轮询（`while (isActive) { …; delay(N) }`）。
+     * 清理写在用例体末尾时，用例中途抛异常就轮不到它，轮询会一直活到 `runTest` 收尾：
+     * 那时虚拟时间被一路推进，测试进程自旋到内存耗尽（AGENTS.md §11.5.4、§11.5.12）。
+     */
+    private fun runPlayerTest(block: suspend TestScope.() -> Unit) =
+        runTest(testDispatcher) {
+            try {
+                block()
+            } finally {
+                viewModel.viewModelScope.cancel()
+            }
+        }
 
     // ── Helpers ──────────────────────────────────────────────
 
@@ -235,6 +257,114 @@ class PlayerViewModelTest {
 
             slowResponse.complete(Unit)
             testScheduler.runCurrent()
+        }
+
+    @Test
+    fun `toggleVideoLike pressed twice before the first request finishes sends one request`() =
+        runTest(testDispatcher) {
+            updateUiState { it.copy(aid = 100L) }
+            val slowResponse = CompletableDeferred<Unit>()
+            coEvery {
+                likeRepository.updateVideoLiked(aid = 100L, like = any(), preferApiType = any())
+            } coAnswers {
+                slowResponse.await()
+            }
+
+            // 连按两下：第二下读到的是旧状态，会把「已点赞」再发一遍
+            viewModel.toggleVideoLike()
+            testScheduler.runCurrent()
+            viewModel.toggleVideoLike()
+            testScheduler.runCurrent()
+
+            coVerify(exactly = 1) {
+                likeRepository.updateVideoLiked(aid = 100L, like = eq(true), preferApiType = any())
+            }
+
+            slowResponse.complete(Unit)
+            testScheduler.runCurrent()
+        }
+
+    @Test
+    fun `toggleVideoFavorite pressed twice before the first request finishes sends one request`() =
+        runTest(testDispatcher) {
+            updateUiState { it.copy(aid = 100L) }
+            val slowResponse = CompletableDeferred<List<FavoriteFolderMetadata>>()
+            coEvery {
+                favoriteRepository.getAllFavoriteFolderMetadataList(mid = any(), rid = 100L, preferApiType = any())
+            } coAnswers {
+                slowResponse.await()
+            }
+
+            viewModel.toggleVideoFavorite()
+            testScheduler.runCurrent()
+            viewModel.toggleVideoFavorite()
+            testScheduler.runCurrent()
+
+            coVerify(exactly = 1) {
+                favoriteRepository.getAllFavoriteFolderMetadataList(mid = any(), rid = 100L, preferApiType = any())
+            }
+
+            slowResponse.complete(emptyList())
+            testScheduler.runCurrent()
+        }
+
+    @Test
+    fun `oneClickTripleAction pressed twice before the first request finishes sends one request`() =
+        runTest(testDispatcher) {
+            updateUiState { it.copy(aid = 100L) }
+            val slowResponse = CompletableDeferred<OneClickTripleAction?>()
+            coEvery {
+                oneClickTripleActionRepository.sendVideoOneClickTripleAction(
+                    aid = 100L,
+                    preferApiType = any(),
+                    bvid = any(),
+                )
+            } coAnswers {
+                slowResponse.await()
+            }
+
+            // 长按被按键重复触发：多发一次就多投一枚硬币
+            viewModel.oneClickTripleAction()
+            testScheduler.runCurrent()
+            viewModel.oneClickTripleAction()
+            testScheduler.runCurrent()
+
+            coVerify(exactly = 1) {
+                oneClickTripleActionRepository.sendVideoOneClickTripleAction(
+                    aid = 100L,
+                    preferApiType = any(),
+                    bvid = any(),
+                )
+            }
+
+            slowResponse.complete(null)
+            testScheduler.runCurrent()
+        }
+
+    @Test
+    fun `oneClickTripleAction does not send the bvid of another video's detail`() =
+        runTest(testDispatcher) {
+            updateUiState { it.copy(aid = 100L) }
+            // 共享的详情还停在上一个视频上（当前视频的详情没加载出来）
+            every { videoInfoRepository.videoDetail } returns
+                MutableStateFlow(
+                    mockk<VideoDetail> {
+                        every { aid } returns 999L
+                        every { bvid } returns "BV1xx411c7DD"
+                    },
+                )
+
+            viewModel.oneClickTripleAction()
+            testScheduler.runCurrent()
+
+            // aid 与 bvid 必须出自同一个稿件：对不上时只带 aid
+            coVerify(exactly = 1) {
+                oneClickTripleActionRepository.sendVideoOneClickTripleAction(
+                    aid = 100L,
+                    preferApiType = any(),
+                    bvid = null,
+                )
+            }
         }
 
     // ── init tests ───────────────────────────────────────────
@@ -531,7 +661,7 @@ class PlayerViewModelTest {
 
     @Test
     fun `playNewVideo clears stale author when list item has none`() =
-        runTest(testDispatcher) {
+        runPlayerTest {
             coEvery { videoPlayRepository.getPlayData(any(), any(), any(), any()) } coAnswers {
                 delay(Long.MAX_VALUE)
                 error("unreachable")
@@ -572,7 +702,7 @@ class PlayerViewModelTest {
 
     @Test
     fun `init fetches online watching immediately when cid ready`() =
-        runTest(testDispatcher) {
+        runPlayerTest {
             coEvery { videoInfoRepository.getOnlineWatchingText(any(), any(), any()) } returns "9.4万+"
 
             initSession(aid = 10, cid = 20)
@@ -584,7 +714,7 @@ class PlayerViewModelTest {
 
     @Test
     fun `online watching refreshes periodically every 60s`() =
-        runTest(testDispatcher) {
+        runPlayerTest {
             var calls = 0
             coEvery { videoInfoRepository.getOnlineWatchingText(any(), any(), any()) } coAnswers {
                 calls++
@@ -607,7 +737,7 @@ class PlayerViewModelTest {
 
     @Test
     fun `online watching keeps previous text on refresh failure`() =
-        runTest(testDispatcher) {
+        runPlayerTest {
             var calls = 0
             coEvery { videoInfoRepository.getOnlineWatchingText(any(), any(), any()) } coAnswers {
                 calls++
@@ -626,7 +756,7 @@ class PlayerViewModelTest {
 
     @Test
     fun `playNewVideo clears online watching then refetches for new cid instantly`() =
-        runTest(testDispatcher) {
+        runPlayerTest {
             coEvery { videoPlayRepository.getPlayData(any(), any(), any(), any()) } coAnswers {
                 delay(Long.MAX_VALUE)
                 error("unreachable")
@@ -657,7 +787,7 @@ class PlayerViewModelTest {
 
     @Test
     fun `online watching skips fetch while cid not ready and fetches once it becomes valid`() =
-        runTest(testDispatcher) {
+        runPlayerTest {
             var calls = 0
             coEvery { videoInfoRepository.getOnlineWatchingText(any(), any(), any()) } coAnswers {
                 calls++
@@ -681,7 +811,7 @@ class PlayerViewModelTest {
 
     @Test
     fun `online watching does not refetch when unrelated state changes`() =
-        runTest(testDispatcher) {
+        runPlayerTest {
             var calls = 0
             coEvery { videoInfoRepository.getOnlineWatchingText(any(), any(), any()) } coAnswers {
                 calls++
@@ -1106,6 +1236,157 @@ class PlayerViewModelTest {
             verify(exactly = 0) { mockPlayer.playUrl(any(), any()) }
         }
 
+    // ── 自动连播的预取 ─────────────────────────────────────────
+
+    @Test
+    fun `auto play fetches the next episode during the countdown and reuses it`() =
+        runPlayerTest {
+            // 自动连播有几秒倒计时，正好够把下一集的地址取回来；切过去时不再等取流接口
+            every { Prefs.actionAfterPlay } returns ActionAfterPlay.PlayNext
+            var playUrlCalls = 0
+            every { mockPlayer.playUrl(any(), any()) } answers {
+                playUrlCalls++
+                null
+            }
+            playingFrom(
+                playlist = listOf(VideoListItem(aid = 1L, cid = 100L, title = "current"), followingVideo()),
+                aid = 1L,
+                cid = 100L,
+                epid = null,
+            )
+
+            viewModel.checkAndPlayNext()
+            runCurrent()
+
+            // 倒计时里只取地址，不动播放器
+            coVerify(exactly = 1) {
+                videoPlayRepository.getPlayData(
+                    aid = 8L,
+                    cid = 800L,
+                    preferApiType = any(),
+                    requestRemaster = any(),
+                )
+            }
+            verify(exactly = 0) { mockPlayer.playUrl(any(), any()) }
+
+            advanceTimeBy(PlayerConstants.COUNTDOWN_DURATION_MS)
+            runCurrent()
+            // 下一集的首次加载在 IO 线程上：等它切回主线程、真正起了播
+            awaitOnMain { playUrlCalls == 1 }
+
+            assertThat(viewModel.uiState.value.cid).isEqualTo(800L)
+            coVerify(exactly = 1) {
+                videoPlayRepository.getPlayData(
+                    aid = 8L,
+                    cid = 800L,
+                    preferApiType = any(),
+                    requestRemaster = any(),
+                )
+            }
+            verify { mockPlayer.playUrl("https://example.com/80-7.m4s", "https://example.com/audio-30280.m4s") }
+        }
+
+    @Test
+    fun `a prefetched address is only used for the same video and part`() =
+        runPlayerTest {
+            every { Prefs.actionAfterPlay } returns ActionAfterPlay.PlayNext
+            val next = followingVideo()
+            playingFrom(
+                playlist = listOf(VideoListItem(aid = 1L, cid = 100L, title = "current"), next),
+                aid = 1L,
+                cid = 100L,
+                epid = null,
+            )
+            var playUrlCalls = 0
+            every { mockPlayer.playUrl(any(), any()) } answers {
+                playUrlCalls++
+                null
+            }
+
+            viewModel.checkAndPlayNext()
+            runCurrent()
+            // 倒计时被取消，用户转去看了同一个视频的另一个分 P：地址是按分 P 签发的，用不上
+            viewModel.cancelPlayNext()
+            viewModel.playNewVideo(VideoListItem(aid = 8L, cid = 801L, title = "P2"))
+            awaitOnMain { playUrlCalls == 1 }
+
+            coVerify(exactly = 1) {
+                videoPlayRepository.getPlayData(
+                    aid = 8L,
+                    cid = 801L,
+                    preferApiType = any(),
+                    requestRemaster = any(),
+                )
+            }
+
+            // 之后播到预取过的那个分 P：预取的那一份已经随上一次不匹配的请求丢掉了
+            viewModel.playNewVideo(next)
+            awaitOnMain { playUrlCalls == 2 }
+
+            coVerify(exactly = 1) {
+                videoPlayRepository.getPlayData(
+                    aid = 8L,
+                    cid = 801L,
+                    preferApiType = any(),
+                    requestRemaster = any(),
+                )
+            }
+
+            coVerify(exactly = 2) {
+                videoPlayRepository.getPlayData(
+                    aid = 8L,
+                    cid = 800L,
+                    preferApiType = any(),
+                    requestRemaster = any(),
+                )
+            }
+        }
+
+    @Test
+    fun `auto play still works when the prefetch fails`() =
+        runPlayerTest {
+            every { Prefs.actionAfterPlay } returns ActionAfterPlay.PlayNext
+            playingFrom(
+                playlist = listOf(VideoListItem(aid = 1L, cid = 100L, title = "current"), followingVideo()),
+                aid = 1L,
+                cid = 100L,
+                epid = null,
+            )
+            var playUrlCalls = 0
+            every { mockPlayer.playUrl(any(), any()) } answers {
+                playUrlCalls++
+                null
+            }
+            var attempts = 0
+            coEvery {
+                videoPlayRepository.getPlayData(
+                    aid = 8L,
+                    cid = 800L,
+                    preferApiType = any(),
+                    requestRemaster = any(),
+                )
+            } coAnswers {
+                attempts++
+                if (attempts == 1) throw IOException("timeout")
+                PlayData(
+                    dashVideos = listOf(dashVideo(80, 7, "avc1.640028", 1920, 1080)),
+                    dashAudios = listOf(dashAudio(30280)),
+                )
+            }
+
+            viewModel.checkAndPlayNext()
+            runCurrent()
+            assertThat(attempts).isEqualTo(1)
+
+            advanceTimeBy(PlayerConstants.COUNTDOWN_DURATION_MS)
+            runCurrent()
+            // 下一集的首次加载在 IO 线程上：等它切回主线程、真正起了播
+            awaitOnMain { playUrlCalls == 1 }
+
+            assertThat(attempts).isEqualTo(2)
+            verify { mockPlayer.playUrl("https://example.com/80-7.m4s", "https://example.com/audio-30280.m4s") }
+        }
+
     @Test
     fun `onPlayerPageInactive pauses playing player`() =
         runTest(testDispatcher) {
@@ -1118,6 +1399,30 @@ class PlayerViewModelTest {
         }
 
     // ── updateMediaProfile tests ──────────────────────────────
+
+    @Test
+    fun `wantsPlayback follows the user's intent rather than the player state`() =
+        runPlayerTest {
+            // Given: 还在加载、没出画面（playerState 不是 Playing），但用户是要播放的
+            coEvery { videoPlayRepository.getPlayData(any(), any(), any(), any()) } coAnswers {
+                delay(Long.MAX_VALUE)
+                error("unreachable")
+            }
+            initSession(aid = 10L, cid = 100L)
+            setVideoPlayer(mockPlayer)
+
+            viewModel.loadVideoWithResources()
+
+            // Then: 「先暂停、关掉面板再恢复」看的是它，缓冲期间同样算「要播放」
+            assertThat(viewModel.wantsPlayback).isTrue()
+            assertThat(viewModel.uiState.value.playerState).isNotEqualTo(PlayerState.Playing)
+
+            viewModel.pausePlayback()
+            assertThat(viewModel.wantsPlayback).isFalse()
+
+            viewModel.resumePlayback()
+            assertThat(viewModel.wantsPlayback).isTrue()
+        }
 
     @Test
     fun `updateMediaProfile updates quality in state`() =
@@ -1185,6 +1490,141 @@ class PlayerViewModelTest {
             verify { mockPlayer.playUrl(any(), any()) }
             verify { mockPlayer.seekTo(42_000L) }
             assertThat(viewModel.uiState.value.isBuffering).isTrue()
+        }
+
+    @Test
+    fun `updateMediaProfile replays only the last choice when the earlier ranking returns late`() =
+        runPlayerTest {
+            // 开着自动选源时解析地址要测速：连选两档，先选的那一档后到，不能把后选的盖掉
+            setVideoPlayer(mockPlayer)
+            every { mockPlayer.currentPosition } returns 1000L
+            every { Prefs.autoSelectCdn } returns true
+            setPlayData(
+                PlayData(
+                    dashVideos =
+                        listOf(
+                            dashVideo(80, 7, "avc1.640028", 1920, 1080),
+                            dashVideo(32, 7, "avc1.64001F", 852, 480),
+                        ),
+                    dashAudios = listOf(dashAudio(30280)),
+                ),
+            )
+            val slowRanking = CompletableDeferred<List<String>>()
+            coEvery { cdnSelector.rank(any()) } coAnswers {
+                val urls = firstArg<List<String>>()
+                if (urls.any { it.contains("/80-") }) {
+                    withContext(NonCancellable) { slowRanking.await() }
+                } else {
+                    urls
+                }
+            }
+
+            // 默认就是 1080P：第一档要选别的（116 在播放数据里没有，会落到 1080P 的流上），否则原样返回
+            viewModel.updateMediaProfile(MediaProfileSettingAction.SetQuality(116))
+            runCurrent()
+            assertThat(viewModel.uiState.value.mediaProfileState.qualityId).isEqualTo(116)
+            viewModel.updateMediaProfile(MediaProfileSettingAction.SetQuality(32))
+            runCurrent()
+
+            verify { mockPlayer.playUrl("https://example.com/32-7.m4s", "https://example.com/audio-30280.m4s") }
+
+            // 先选的那一档这时才测完
+            slowRanking.complete(listOf("https://example.com/80-7.m4s"))
+            runCurrent()
+
+            verify(exactly = 1) { mockPlayer.playUrl(any(), any()) }
+            verify(exactly = 0) { mockPlayer.playUrl("https://example.com/80-7.m4s", any()) }
+            assertThat(viewModel.uiState.value.mediaProfileState.qualityId).isEqualTo(32)
+            assertThat(viewModel.uiState.value.isBuffering).isTrue()
+        }
+
+    @Test
+    fun `updateMediaProfile ranks video and audio candidates concurrently`() =
+        runPlayerTest {
+            // 视频与音频两路先后各测一遍只是白等：一路还挂着时另一路就该已经在测了
+            setVideoPlayer(mockPlayer)
+            every { mockPlayer.currentPosition } returns 1000L
+            every { Prefs.autoSelectCdn } returns true
+            setPlayData(
+                PlayData(
+                    dashVideos = listOf(dashVideo(80, 7, "avc1.640028", 1920, 1080)),
+                    dashAudios = listOf(dashAudio(30280), dashAudio(30232)),
+                ),
+            )
+            val videoRanking = CompletableDeferred<List<String>>()
+            val ranked = mutableListOf<String>()
+            coEvery { cdnSelector.rank(any()) } coAnswers {
+                val urls = firstArg<List<String>>()
+                ranked.add(urls.first())
+                if (urls.first().endsWith("/80-7.m4s")) videoRanking.await()
+                urls
+            }
+
+            viewModel.updateMediaProfile(MediaProfileSettingAction.SetQuality(116))
+            runCurrent()
+
+            // 视频那一路还挂着，音频那一路已经在测了
+            assertThat(ranked).contains("https://example.com/audio-30280.m4s")
+            verify(exactly = 0) { mockPlayer.playUrl(any(), any()) }
+
+            videoRanking.complete(listOf("https://example.com/80-7.m4s"))
+            runCurrent()
+
+            verify { mockPlayer.playUrl("https://example.com/80-7.m4s", "https://example.com/audio-30280.m4s") }
+        }
+
+    @Test
+    fun `playNewVideo discards a quality change still being ranked for the previous video`() =
+        runPlayerTest {
+            // 上一档还在测速就切了视频：测完不能拿旧视频的地址去重播，那会把新视频顶掉
+            setVideoPlayer(mockPlayer)
+            every { mockPlayer.currentPosition } returns 1000L
+            every { Prefs.autoSelectCdn } returns true
+            setPlayData(
+                PlayData(
+                    dashVideos = listOf(dashVideo(80, 7, "avc1.640028", 1920, 1080)),
+                    dashAudios = listOf(dashAudio(30280)),
+                ),
+            )
+            val slowRanking = CompletableDeferred<List<String>>()
+            var rankings = 0
+            coEvery { cdnSelector.rank(any()) } coAnswers {
+                val urls = firstArg<List<String>>()
+                if (++rankings == 1) withContext(NonCancellable) { slowRanking.await() }
+                urls
+            }
+            coEvery {
+                videoPlayRepository.getPlayData(
+                    aid = 20L,
+                    cid = 222L,
+                    preferApiType = any(),
+                    requestRemaster = any(),
+                )
+            } returns
+                PlayData(
+                    dashVideos = listOf(dashVideo(32, 7, "avc1.64001F", 852, 480)),
+                    dashAudios = listOf(dashAudio(30280)),
+                )
+
+            viewModel.updateMediaProfile(MediaProfileSettingAction.SetQuality(116))
+            runCurrent()
+            var playUrlCalls = 0
+            every { mockPlayer.playUrl(any(), any()) } answers {
+                playUrlCalls++
+                null
+            }
+            viewModel.playNewVideo(VideoListItem(aid = 20, cid = 222L, title = "next"))
+            awaitOnMain {
+                viewModel.uiState.value.availableQuality
+                    .containsKey(32)
+            }
+            slowRanking.complete(listOf("https://example.com/80-7.m4s"))
+            // 新视频的加载在 IO 线程上：等它切回主线程。上一档若没被作废，这里数到的是拿旧地址的那一次
+            awaitOnMain { playUrlCalls >= 1 }
+            runCurrent()
+
+            verify { mockPlayer.playUrl("https://example.com/32-7.m4s", "https://example.com/audio-30280.m4s") }
+            verify(exactly = 0) { mockPlayer.playUrl("https://example.com/80-7.m4s", any()) }
         }
 
     @Test
@@ -1317,10 +1757,10 @@ class PlayerViewModelTest {
         }
 
     @Test
-    fun `onError sets error when autoSelectCdn disabled`() =
+    fun `onError sets error for errors a CDN switch cannot fix`() =
         runTest(testDispatcher) {
             setVideoPlayer(mockPlayer)
-            every { Prefs.autoSelectCdn } returns false
+            // 不是网络或源数据类错误：换地址解决不了，即使还有候选也直接进错误态
             setCdnCandidates(
                 video = listOf("https://cdn1.example/v.m4s", "https://cdn2.example/v.m4s"),
                 audio = emptyList(),
@@ -1588,7 +2028,7 @@ class PlayerViewModelTest {
         }
 
     @Test
-    fun `buffering never switches CDN when autoSelectCdn is disabled`() =
+    fun `buffering switches CDN even when autoSelectCdn is disabled`() =
         runTest(testDispatcher) {
             setVideoPlayer(mockPlayer)
             every { Prefs.autoSelectCdn } returns false
@@ -1598,12 +2038,9 @@ class PlayerViewModelTest {
 
             listener.onBuffering()
             advanceTimeBy(PlayerConstants.BUFFERING_CDN_SWITCH_DELAY_MS * 2)
-            repeat(PlayerConstants.REBUFFER_SWITCH_THRESHOLD) {
-                listener.onBuffering()
-                listener.onPlay()
-            }
 
-            verify(exactly = 0) { mockPlayer.playUrl(any(), any()) }
+            // 「自动选源」只管候选的先后顺序；线路卡住了就要换，不能让观众对着转圈直到报错
+            verify(exactly = 1) { mockPlayer.playUrl(cdn2, cdnAudio) }
         }
 
     @Test
@@ -2146,6 +2583,7 @@ class PlayerViewModelTest {
 
     private fun fakeVideoDetail(cid: Long): VideoDetail {
         val detail = mockk<VideoDetail>()
+        every { detail.aid } returns 10L
         every { detail.cid } returns cid
         every { detail.author } returns Author(mid = 42L, name = "UP", face = "face")
         // 普通视频：不重定向到番剧分集
@@ -2156,7 +2594,7 @@ class PlayerViewModelTest {
 
     @Test
     fun `loadVideoDetail preserves clicked part cid`() =
-        runTest(testDispatcher) {
+        runPlayerTest {
             // 回归：点击指定分P进入播放器时，详情接口返回的默认分P cid（第一个分P）
             // 不得覆盖传入的 cid，否则播放的不是所选分P
             every { videoInfoRepository.videoDetail } returns MutableStateFlow(fakeVideoDetail(cid = 111L))
@@ -2173,7 +2611,7 @@ class PlayerViewModelTest {
 
     @Test
     fun `loadVideoDetail fills default cid when entry cid is zero`() =
-        runTest(testDispatcher) {
+        runPlayerTest {
             // 直进播放器（route.cid = 0）时用详情返回的默认分P补齐
             every { videoInfoRepository.videoDetail } returns MutableStateFlow(fakeVideoDetail(cid = 111L))
             initSession(aid = 10, cid = 0L)
@@ -2187,7 +2625,7 @@ class PlayerViewModelTest {
 
     @Test
     fun `loadVideoDetail without cid adopts history cid and applies lastPlayed`() =
-        runTest(testDispatcher) {
+        runPlayerTest {
             // 与 BV 直进逻辑一致：未指定分P时采用历史分P并断点续播
             every { videoInfoRepository.videoDetail } returns MutableStateFlow(fakeVideoDetail(cid = 111L))
             every { videoInfoRepository.videoSharedState } returns
@@ -2205,7 +2643,7 @@ class PlayerViewModelTest {
 
     @Test
     fun `loadVideoDetail with clicked cid ignores other part history`() =
-        runTest(testDispatcher) {
+        runPlayerTest {
             // 指定了分P（222）时不得被历史分P（333）覆盖，也不应用其进度
             every { videoInfoRepository.videoDetail } returns MutableStateFlow(fakeVideoDetail(cid = 111L))
             every { videoInfoRepository.videoSharedState } returns
@@ -2221,9 +2659,203 @@ class PlayerViewModelTest {
             viewModel.viewModelScope.cancel()
         }
 
+    // ── 起播链路：取流不等详情 ─────────────────────────────────
+
+    @Test
+    fun `loadVideoDetail reuses a fresh detail instead of requesting it again`() =
+        runPlayerTest {
+            // 从详情页点「播放」：几秒前刚取过同一个视频的详情，不必再等一个网络往返
+            every { videoInfoRepository.isDetailFresh(eq(10L), any()) } returns true
+            every { videoInfoRepository.videoDetail } returns MutableStateFlow(fakeVideoDetail(cid = 111L))
+            initSession(aid = 10, cid = 333L)
+
+            viewModel.loadVideoDetail(aid = 10)
+            runCurrent()
+
+            coVerify(exactly = 0) { videoInfoRepository.loadVideoDetail(any(), any(), any()) }
+            assertThat(viewModel.uiState.value.authorMid).isEqualTo(42L)
+        }
+
+    @Test
+    fun `loadVideoDetail requests the detail again once it is no longer fresh`() =
+        runPlayerTest {
+            every { videoInfoRepository.isDetailFresh(eq(10L), any()) } returns false
+            initSession(aid = 10, cid = 333L)
+
+            viewModel.loadVideoDetail(aid = 10)
+            runCurrent()
+
+            coVerify(exactly = 1) { videoInfoRepository.loadVideoDetail(10L, BiliApiType.Web, "") }
+        }
+
+    @Test
+    fun `loadVideoDetail ignores a detail and history left over from another video`() =
+        runPlayerTest {
+            // 新视频的详情没取到时，共享仓库里留着的是上一个视频的
+            every { videoInfoRepository.videoDetail } returns MutableStateFlow(fakeVideoDetail(cid = 111L))
+            every { videoInfoRepository.videoSharedState } returns
+                MutableStateFlow(VideoSharedState(aid = 10L, lastPlayedCid = 333L, lastPlayedTime = 120))
+            initSession(aid = 20L, cid = 0L)
+
+            viewModel.loadVideoDetail(aid = 20L)
+            runCurrent()
+
+            val state = viewModel.uiState.value
+            assertThat(state.cid).isEqualTo(0L)
+            assertThat(state.lastPlayed).isEqualTo(0)
+            // 作者仍是路由带来的那个（initSession 传的是 1），没被上一个视频的 UP（42）顶掉
+            assertThat(state.authorMid).isEqualTo(1L)
+        }
+
+    @Test
+    fun `loadVideoDetail drops its result when another video was switched to meanwhile`() =
+        runPlayerTest {
+            // 详情在路上时切走了：它的分集 ID 不能记到新视频上，也不能为它重取
+            every { videoInfoRepository.videoDetail } returns
+                MutableStateFlow(detailRedirectingToEpisode(epid = 5127858))
+            initSession(aid = 10L, cid = 111L)
+            coEvery { videoInfoRepository.loadVideoDetail(10L, any(), any()) } coAnswers {
+                updateUiState { it.copy(aid = 20L, cid = 222L) }
+            }
+
+            viewModel.loadVideoDetail(aid = 10L, playbackAlreadyRequested = true)
+            runCurrent()
+
+            assertThat(viewModel.uiState.value.cid).isEqualTo(222L)
+            assertThat(viewModel.uiState.value.epid).isNull()
+            coVerify(exactly = 0) { videoPlayRepository.getPgcPlayData(any(), any(), any(), any(), any(), any()) }
+        }
+
+    @Test
+    fun `loadVideoDetail does not request the stream on its own`() =
+        runPlayerTest {
+            setVideoPlayer(mockPlayer)
+            every { videoInfoRepository.videoDetail } returns MutableStateFlow(fakeVideoDetail(cid = 111L))
+            initSession(aid = 10L, cid = 0L)
+
+            viewModel.loadVideoDetail(aid = 10L)
+            runCurrent()
+
+            assertThat(viewModel.uiState.value.cid).isEqualTo(111L)
+            coVerify(exactly = 0) { videoPlayRepository.getPlayData(any(), any(), any(), any()) }
+        }
+
+    @Test
+    fun `loadVideoDetail requests the stream again when the detail supplies the missing part`() =
+        runPlayerTest {
+            // 列表项不带分 P（cid 为 0）时取流必然失败：详情回来补上分 P 后要重新取
+            setVideoPlayer(mockPlayer)
+            stubApiSpecificStreams()
+            every { videoInfoRepository.videoDetail } returns MutableStateFlow(fakeVideoDetail(cid = 111L))
+            var playUrlCalls = 0
+            every { mockPlayer.playUrl(any(), any()) } answers {
+                playUrlCalls++
+                null
+            }
+            initSession(aid = 10L, cid = 0L)
+
+            viewModel.loadVideoDetail(aid = 10L, playbackAlreadyRequested = true)
+            // 重新取流跑在 IO 线程上：等它切回主线程、真正起了播
+            awaitOnMain { playUrlCalls == 1 }
+
+            coVerify(exactly = 1) {
+                videoPlayRepository.getPlayData(
+                    aid = 10L,
+                    cid = 111L,
+                    preferApiType = any(),
+                    requestRemaster = any(),
+                )
+            }
+            verify { mockPlayer.playUrl("https://example.com/80-7.m4s", "https://example.com/audio-30280.m4s") }
+        }
+
+    @Test
+    fun `history arriving before the first frame is applied when playback starts`() =
+        runPlayerTest {
+            setVideoPlayer(mockPlayer)
+            initSession(aid = 10L, cid = 333L)
+            currentDetailIs(fakeVideoDetail(cid = 111L))
+            every { videoInfoRepository.videoSharedState } returns
+                MutableStateFlow(VideoSharedState(aid = 10L, lastPlayedCid = 333L, lastPlayedTime = 300))
+
+            viewModel.loadVideoDetail(aid = 10L)
+            assertThat(viewModel.uiState.value.lastPlayed).isEqualTo(300)
+
+            getVideoPlayerListener().onPlay()
+
+            verify { mockPlayer.seekTo(300_000L) }
+            assertThat(viewModel.uiState.value.lastPlayed).isEqualTo(0)
+        }
+
+    @Test
+    fun `history arriving after the first frame still resumes playback`() =
+        runPlayerTest {
+            // 取流不等详情：历史进度可能在画面出来之后才到，不补的话这类视频永远从头播
+            setVideoPlayer(mockPlayer)
+            every { mockPlayer.currentPosition } returns 2000L
+            initSession(aid = 10L, cid = 333L)
+            getVideoPlayerListener().onPlay()
+            currentDetailIs(fakeVideoDetail(cid = 111L))
+            every { videoInfoRepository.videoSharedState } returns
+                MutableStateFlow(VideoSharedState(aid = 10L, lastPlayedCid = 333L, lastPlayedTime = 300))
+
+            viewModel.loadVideoDetail(aid = 10L)
+            runCurrent()
+
+            verify { mockPlayer.seekTo(300_000L) }
+            assertThat(viewModel.uiState.value.lastPlayed).isEqualTo(0)
+            assertThat(viewModel.uiState.value.showBackToStart).isTrue()
+        }
+
+    @Test
+    fun `history arriving long after the first frame does not jump back`() =
+        runPlayerTest {
+            setVideoPlayer(mockPlayer)
+            every { mockPlayer.currentPosition } returns 30_000L
+            initSession(aid = 10L, cid = 333L)
+            getVideoPlayerListener().onPlay()
+            currentDetailIs(fakeVideoDetail(cid = 111L))
+            every { videoInfoRepository.videoSharedState } returns
+                MutableStateFlow(VideoSharedState(aid = 10L, lastPlayedCid = 333L, lastPlayedTime = 300))
+
+            viewModel.loadVideoDetail(aid = 10L)
+            runCurrent()
+
+            verify(exactly = 0) { mockPlayer.seekTo(any()) }
+            assertThat(viewModel.uiState.value.lastPlayed).isEqualTo(0)
+        }
+
+    @Test
+    fun `startVideoDetailLoad cancels the load still in flight`() =
+        runPlayerTest {
+            val firstLoad = CompletableDeferred<Unit>()
+            coEvery { videoInfoRepository.loadVideoDetail(eq(10L), any(), any()) } coAnswers { firstLoad.await() }
+            coEvery { videoInfoRepository.loadVideoDetail(eq(20L), any(), any()) } coAnswers { }
+
+            val first = viewModel.startVideoDetailLoad(aid = 10L, playbackAlreadyRequested = true)
+            runCurrent()
+            val second = viewModel.startVideoDetailLoad(aid = 20L, playbackAlreadyRequested = true)
+            runCurrent()
+
+            assertThat(first.isCancelled).isTrue()
+            assertThat(second.await().isSuccess).isTrue()
+        }
+
+    @Test
+    fun `a failed detail load completes as a failed result instead of throwing`() =
+        runPlayerTest {
+            // 详情加载失败只影响历史进度与选集列表；等它的界面不能因此卡住
+            initSession(aid = 10L, cid = 333L)
+            coEvery { videoInfoRepository.loadVideoDetail(eq(10L), any(), any()) } throws IOException("timeout")
+
+            val result = viewModel.startVideoDetailLoad(aid = 10L, playbackAlreadyRequested = true).await()
+
+            assertThat(result.isFailure).isTrue()
+        }
+
     @Test
     fun `loadVideoDetail applies lastPlayed when clicked cid equals history cid`() =
-        runTest(testDispatcher) {
+        runPlayerTest {
             every { videoInfoRepository.videoDetail } returns MutableStateFlow(fakeVideoDetail(cid = 111L))
             every { videoInfoRepository.videoSharedState } returns
                 MutableStateFlow(VideoSharedState(aid = 10, lastPlayedCid = 222L, lastPlayedTime = 90))
@@ -2240,7 +2872,7 @@ class PlayerViewModelTest {
 
     @Test
     fun `loadVideoDetail ignores history belonging to another aid`() =
-        runTest(testDispatcher) {
+        runPlayerTest {
             every { videoInfoRepository.videoDetail } returns MutableStateFlow(fakeVideoDetail(cid = 111L))
             every { videoInfoRepository.videoSharedState } returns
                 MutableStateFlow(VideoSharedState(aid = 999, lastPlayedCid = 333L, lastPlayedTime = 120))
@@ -2438,17 +3070,25 @@ class PlayerViewModelTest {
     // ── 端侧画质增强 ────────────────────────────────────────────
 
     /**
-     * 等真实 IO 线程上的工作切回主线程。
+     * 等离开主线程的工作切回来。
      *
-     * 测试调度器管不到 `Dispatchers.IO`：`advanceUntilIdle()` 返回时 IO 协程可能还没跑到切回主线程那一步。
-     * 这里隔一小会儿就跑一遍主线程队列，直到 [done] 成立；超过 10 秒放弃，交给后面的断言报错。
+     * 首次加载已经换成测试调度器（见 [setUp]），它跑一步、切回主线程跑一步，都在 [runCurrent] 里完成：
+     * 这里先跑一遍队列，条件通常当场成立。仍然在真实 IO 线程上的工作（如 [PlayerViewModel.detachPlayer]
+     * 的收尾）才会走到轮询：隔一小会儿跑一遍主线程队列，直到 [done] 成立；超过 10 秒放弃，交给后面的断言报错。
+     *
+     * 等真实线程时 [done] 要写成后面断言的那件事（如 `playUrl` 已经调用），不要写它之前的中间状态：
+     * IO 线程写完状态、把后半段排到主线程上，这两步之间有空隙，状态一成立就返回的话后半段可能还排在队列里
+     * （AGENTS.md §11.5.18）。条件成立前后各跑一遍主线程队列，只是把这个窗口压到最小，关不掉。
      */
     private suspend fun TestScope.awaitOnMain(done: () -> Boolean) {
         val deadline = System.currentTimeMillis() + 10_000
-        while (!done() && System.currentTimeMillis() < deadline) {
-            withContext(Dispatchers.Default) { delay(20) }
+        while (true) {
             runCurrent()
+            if (done()) break
+            if (System.currentTimeMillis() >= deadline) return
+            withContext(Dispatchers.Default) { delay(20) }
         }
+        runCurrent()
     }
 
     /** 让 ViewModel 解析一次 [track] 的播放地址；增强配置就是在这一步下发给播放器的。 */
@@ -2726,7 +3366,7 @@ class PlayerViewModelTest {
 
     @Test
     fun `ugc videos keep using the video api`() =
-        runTest(testDispatcher) {
+        runPlayerTest {
             loadVideo(epid = null)
 
             coVerify(exactly = 1) {
@@ -2749,6 +3389,25 @@ class PlayerViewModelTest {
         every { detail.redirectToEp } returns true
         every { detail.epid } returns epid
         return detail
+    }
+
+    /**
+     * 让仓库在 [gate] 完成之后才交出 [detail]（首帧出来之后详情才到的场景）。
+     *
+     * @param onArrive 详情交出的同时要做的其它事（如同时写入历史进度）
+     */
+    private fun detailArrivesAfter(
+        gate: CompletableDeferred<Unit>,
+        detail: VideoDetail,
+        onArrive: () -> Unit = {},
+    ) {
+        val detailFlow = MutableStateFlow<VideoDetail?>(null)
+        every { videoInfoRepository.videoDetail } returns detailFlow
+        coEvery { videoInfoRepository.loadVideoDetail(eq(10L), any(), any()) } coAnswers {
+            gate.await()
+            detailFlow.value = detail
+            onArrive()
+        }
     }
 
     /** 让仓库里现成的视频详情是 [detail]。 */
@@ -2908,7 +3567,7 @@ class PlayerViewModelTest {
 
     @Test
     fun `playNewVideo keeps the episode id when switching to another page of the same video`() =
-        runTest(testDispatcher) {
+        runPlayerTest {
             // 分 P 列表项不带分集 ID；番剧分集的各个分 P 共用同一个分集 ID，丢了就会退回普通视频接口
             setVideoPlayer(mockPlayer)
             stubApiSpecificStreams()
@@ -2955,6 +3614,153 @@ class PlayerViewModelTest {
             runCurrent()
 
             verify(exactly = 0) { mockPlayer.start() }
+        }
+
+    @Test
+    fun `playNewVideo refetches from the current position once the episode id arrives after the first frame`() =
+        runPlayerTest {
+            setVideoPlayer(mockPlayer)
+            stubApiSpecificStreams()
+            every { mockPlayer.currentPosition } returns 45_000L
+            var playUrlCalls = 0
+            every { mockPlayer.playUrl(any(), any()) } answers {
+                playUrlCalls++
+                null
+            }
+            val detailGate = CompletableDeferred<Unit>()
+            val detailFlow = MutableStateFlow<VideoDetail?>(null)
+            every { videoInfoRepository.videoDetail } returns detailFlow
+            coEvery { videoInfoRepository.loadVideoDetail(eq(10L), any(), any()) } coAnswers {
+                detailGate.await()
+                detailFlow.value = detailRedirectingToEpisode(epid = 5127858)
+            }
+
+            viewModel.playNewVideo(VideoListItem(aid = 10, cid = 111L, title = "ep"))
+            awaitOnMain { playUrlCalls == 1 }
+            // 第一路流已经出画面，详情才到：按番剧接口重取，从当前位置接着播
+            getVideoPlayerListener().onPlay()
+            detailGate.complete(Unit)
+            runCurrent()
+            awaitOnMain { playUrlCalls == 2 }
+
+            coVerify(exactly = 1) {
+                videoPlayRepository.getPgcPlayData(
+                    aid = 10L,
+                    cid = 111L,
+                    epid = 5127858,
+                    preferCodec = any(),
+                    preferApiType = BiliApiType.Web,
+                    requestRemaster = true,
+                )
+            }
+            verify(exactly = 1) { mockPlayer.seekTo(45_000L) }
+        }
+
+    @Test
+    fun `playNewVideo refetches from the start when the first stream never rendered`() =
+        runPlayerTest {
+            setVideoPlayer(mockPlayer)
+            stubApiSpecificStreams()
+            every { mockPlayer.currentPosition } returns 45_000L
+            detailArrivesWithLoad(detailRedirectingToEpisode(epid = 5127858))
+
+            viewModel.playNewVideo(VideoListItem(aid = 10, cid = 111L, title = "ep"))
+            awaitOnMain {
+                viewModel.uiState.value.availableQuality
+                    .containsKey(112)
+            }
+
+            verify(exactly = 0) { mockPlayer.seekTo(any()) }
+        }
+
+    @Test
+    fun `playNewVideo refetches to the history position once the episode id arrives after the first frame`() =
+        runPlayerTest {
+            // 首帧出来后详情才到，带着历史进度：重取要续到历史位置，
+            // 不能先按迟到续播跳过去、再把位置用掉
+            setVideoPlayer(mockPlayer)
+            stubApiSpecificStreams()
+            every { mockPlayer.currentPosition } returns 5000L
+            var playUrlCalls = 0
+            every { mockPlayer.playUrl(any(), any()) } answers {
+                playUrlCalls++
+                null
+            }
+            val shared = MutableStateFlow<VideoSharedState?>(null)
+            every { videoInfoRepository.videoSharedState } returns shared
+            // 按发生的顺序记下播放器调用：续播必须发生在换到新地址之后，跳在旧流上不算数
+            val calls = mutableListOf<String>()
+            every { mockPlayer.playUrl(any(), any()) } answers {
+                calls.add("playUrl")
+                null
+            }
+            every { mockPlayer.seekTo(any()) } answers {
+                calls.add("seek:${firstArg<Long>()}")
+                null
+            }
+            val detailGate = CompletableDeferred<Unit>()
+            detailArrivesAfter(detailGate, detailRedirectingToEpisode(epid = 5127858)) {
+                shared.value = VideoSharedState(aid = 10L, lastPlayedCid = 111L, lastPlayedTime = 300)
+            }
+
+            viewModel.playNewVideo(VideoListItem(aid = 10, cid = 111L, title = "ep"))
+            awaitOnMain { calls.count { it == "playUrl" } == 1 }
+            getVideoPlayerListener().onPlay()
+            detailGate.complete(Unit)
+            runCurrent()
+            awaitOnMain { calls.count { it == "playUrl" } == 2 }
+
+            assertThat(calls).containsExactly("playUrl", "playUrl", "seek:300000").inOrder()
+        }
+
+    @Test
+    fun `playNewVideo does not rewind a playback of less than a second when the episode id arrives late`() =
+        runPlayerTest {
+            setVideoPlayer(mockPlayer)
+            stubApiSpecificStreams()
+            every { mockPlayer.currentPosition } returns 999L
+            var playUrlCalls = 0
+            every { mockPlayer.playUrl(any(), any()) } answers {
+                playUrlCalls++
+                null
+            }
+            val detailGate = CompletableDeferred<Unit>()
+            detailArrivesAfter(detailGate, detailRedirectingToEpisode(epid = 5127858))
+
+            viewModel.playNewVideo(VideoListItem(aid = 10, cid = 111L, title = "ep"))
+            awaitOnMain { playUrlCalls == 1 }
+            getVideoPlayerListener().onPlay()
+            detailGate.complete(Unit)
+            runCurrent()
+            awaitOnMain { playUrlCalls == 2 }
+
+            // 一两秒不值得弹「回到开头」，从头播即可
+            verify(exactly = 0) { mockPlayer.seekTo(any()) }
+            assertThat(viewModel.uiState.value.showBackToStart).isFalse()
+        }
+
+    @Test
+    fun `playNewVideo starts the refetched stream after the first request failed`() =
+        runPlayerTest {
+            // DRM 番剧在普通视频接口上直接报错。按番剧接口重取之后要自己播起来：
+            // 上一次的失败不是用户按的暂停
+            setVideoPlayer(mockPlayer)
+            stubApiSpecificStreams()
+            coEvery { videoPlayRepository.getPlayData(any(), any(), any(), any()) } throws IOException("boom")
+            val detailGate = CompletableDeferred<Unit>()
+            detailArrivesAfter(detailGate, detailRedirectingToEpisode(epid = 5127858))
+
+            viewModel.playNewVideo(VideoListItem(aid = 10, cid = 111L, title = "ep"))
+            awaitOnMain { viewModel.uiState.value.playerState is PlayerState.Error }
+            detailGate.complete(Unit)
+            runCurrent()
+            awaitOnMain {
+                viewModel.uiState.value.availableQuality
+                    .containsKey(112)
+            }
+
+            verify(exactly = 1) { mockPlayer.start() }
+            assertThat(viewModel.uiState.value.playerState).isNotInstanceOf(PlayerState.Error::class.java)
         }
 
     @Test
@@ -3059,7 +3865,7 @@ class PlayerViewModelTest {
 
     @Test
     fun `loadVideoDetail replaces the playlist with the whole season once the episode id is known`() =
-        runTest(testDispatcher) {
+        runPlayerTest {
             // 历史里按稿件记录的番剧分集只带着 aid 进来，选集列表里本来只有它自己
             currentDetailIs(detailRedirectingToEpisode(epid = 62780))
             coEvery { videoInfoRepository.getPgcEpisodes(62780, BiliApiType.Web) } returns gourdBrothersEpisodes()
@@ -3078,7 +3884,7 @@ class PlayerViewModelTest {
 
     @Test
     fun `loadVideoDetail keeps the season list filled by the bangumi detail page`() =
-        runTest(testDispatcher) {
+        runPlayerTest {
             // 从番剧详情页进来时列表已经是整季分集，不必再取一次
             every { videoInfoRepository.videoList } returns MutableStateFlow(gourdBrothersEpisodes())
             currentDetailIs(detailRedirectingToEpisode(epid = 62780))
@@ -3096,7 +3902,7 @@ class PlayerViewModelTest {
 
     @Test
     fun `loadVideoDetail does not fetch a season for a plain video`() =
-        runTest(testDispatcher) {
+        runPlayerTest {
             currentDetailIs(fakeVideoDetail(cid = 111L))
 
             try {
@@ -3112,7 +3918,7 @@ class PlayerViewModelTest {
 
     @Test
     fun `a season that cannot be loaded leaves the playlist alone`() =
-        runTest(testDispatcher) {
+        runPlayerTest {
             // 取不到整季分集只影响选集列表：不能拿空列表把当前这一集也挤出去
             currentDetailIs(detailRedirectingToEpisode(epid = 62780))
             coEvery { videoInfoRepository.getPgcEpisodes(62780, BiliApiType.Web) } returns null
@@ -3134,7 +3940,7 @@ class PlayerViewModelTest {
 
     @Test
     fun `a season list that outlives a switch to another video is discarded`() =
-        runTest(testDispatcher) {
+        runPlayerTest {
             // 取消之后仍然会返回的慢响应：取消拦不住它，只能靠「还是不是当前视频」的核对挡住
             setVideoPlayer(mockPlayer)
             stubApiSpecificStreams()
@@ -3178,7 +3984,7 @@ class PlayerViewModelTest {
 
     @Test
     fun `a season list that arrives late for the video still playing is applied`() =
-        runTest(testDispatcher) {
+        runPlayerTest {
             // 上一条的对照：同样的慢响应，没有切视频时必须写进播放列表，否则上一条的「没有写入」什么也证明不了
             setVideoPlayer(mockPlayer)
             stubApiSpecificStreams()
@@ -3285,7 +4091,7 @@ class PlayerViewModelTest {
 
     @Test
     fun `switching to another page of the same video fetches the season again`() =
-        runTest(testDispatcher) {
+        runPlayerTest {
             // 合集稿件被补上了分 P：整季分集还在路上时用户换到另一个分 P，上一个请求被取消，
             // 换完必须重新取，否则这一集的选集列表只剩分 P
             setVideoPlayer(mockPlayer)
@@ -3647,4 +4453,204 @@ class PlayerViewModelTest {
                 viewModel.viewModelScope.cancel()
             }
         }
+
+    // ── 可恢复性：换线兜底、重试、首帧之后才加载的非关键数据 ───────
+
+    @Test
+    fun `CDN fallback moves on to the next audio candidate too`() =
+        runTest(testDispatcher) {
+            setVideoPlayer(mockPlayer)
+            every { mockPlayer.currentPosition } returns 1000L
+            setCdnCandidates(
+                video = listOf("https://cdn1.example/v.m4s", "https://cdn2.example/v.m4s"),
+                audio = listOf("https://cdn1.example/a.m4s", "https://cdn2.example/a.m4s"),
+            )
+
+            // 出错的可能是音频那一路：音频不跟着换，就永远换不掉坏的那个节点
+            getVideoPlayerListener().onError(IOException("audio source error"))
+
+            verify { mockPlayer.playUrl("https://cdn2.example/v.m4s", "https://cdn2.example/a.m4s") }
+        }
+
+    @Test
+    fun `CDN fallback stays on the last audio candidate when there are fewer audio candidates`() =
+        runTest(testDispatcher) {
+            setVideoPlayer(mockPlayer)
+            every { mockPlayer.currentPosition } returns 1000L
+            setCdnCandidates(
+                video =
+                    listOf(
+                        "https://cdn1.example/v.m4s",
+                        "https://cdn2.example/v.m4s",
+                        "https://cdn3.example/v.m4s",
+                    ),
+                audio = listOf("https://cdn1.example/a.m4s"),
+            )
+            val listener = getVideoPlayerListener()
+
+            repeat(2) { listener.onError(IOException("source error")) }
+
+            verify { mockPlayer.playUrl("https://cdn2.example/v.m4s", "https://cdn1.example/a.m4s") }
+            verify { mockPlayer.playUrl("https://cdn3.example/v.m4s", "https://cdn1.example/a.m4s") }
+        }
+
+    @Test
+    fun `onError falls back to the next CDN candidate even when autoSelectCdn is disabled`() =
+        runTest(testDispatcher) {
+            setVideoPlayer(mockPlayer)
+            every { Prefs.autoSelectCdn } returns false
+            every { mockPlayer.currentPosition } returns 1000L
+            setCdnCandidates(
+                video = listOf("https://cdn1.example/v.m4s", "https://cdn2.example/v.m4s"),
+                audio = emptyList(),
+            )
+
+            // 备用地址是取流接口一直会给的；默认关着「自动选源」时线路出错，以前直接报错，
+            // 现在和开着一样换线。哪些错误算「换线可能有用」见 PlaybackErrorsTest
+            getVideoPlayerListener().onError(IOException("source error"))
+
+            verify { mockPlayer.playUrl("https://cdn2.example/v.m4s", null) }
+            assertThat(viewModel.uiState.value.playerState).isNotInstanceOf(PlayerState.Error::class.java)
+        }
+
+    @Test
+    fun `retryPlayback reloads the source and resumes where playback failed`() =
+        runTest(testDispatcher) {
+            setVideoPlayer(mockPlayer)
+            // 出错后播放器的位置已经不可靠；进度条记着出错时的位置
+            every { mockPlayer.currentPosition } returns 0L
+            setSeekerTime(120_000L)
+            stubApiSpecificStreams()
+            updateUiState { it.copy(aid = 1L, cid = 2L, playerState = PlayerState.Error("线路异常")) }
+
+            viewModel.retryPlayback()
+            awaitOnMain {
+                viewModel.uiState.value.availableQuality
+                    .isNotEmpty()
+            }
+
+            // 重新取地址并起播，从出错的位置续播（UiState 以秒保存，播放器用毫秒）
+            coVerify(exactly = 1) {
+                videoPlayRepository.getPlayData(aid = 1L, cid = 2L, preferApiType = any(), requestRemaster = any())
+            }
+            verify { mockPlayer.prepare() }
+            verify { mockPlayer.seekTo(120_000L) }
+            verify { mockPlayer.start() }
+            // 错误框要收起，换成缓冲态：画面在重新加载，不能还挂着上一次的错误
+            assertThat(viewModel.uiState.value.playerState).isEqualTo(PlayerState.Ready)
+            assertThat(viewModel.uiState.value.isBuffering).isTrue()
+        }
+
+    @Test
+    fun `retryPlayback starts from the beginning when nothing was played`() =
+        runTest(testDispatcher) {
+            setVideoPlayer(mockPlayer)
+            every { mockPlayer.currentPosition } returns 0L
+            stubApiSpecificStreams()
+            updateUiState { it.copy(aid = 1L, cid = 2L, playerState = PlayerState.Error("风控")) }
+
+            viewModel.retryPlayback()
+            awaitOnMain {
+                viewModel.uiState.value.availableQuality
+                    .isNotEmpty()
+            }
+
+            verify(exactly = 0) { mockPlayer.seekTo(any()) }
+            verify { mockPlayer.start() }
+        }
+
+    @Test
+    fun `leaving while the next video is still loading leaves its history untouched`() =
+        runTest(testDispatcher) {
+            setVideoPlayer(mockPlayer)
+            // 上一个视频刚播完：播放器的位置不小于总时长，按「已看完」（-1）上报
+            every { mockPlayer.currentPosition } returns 600_000L
+            every { mockPlayer.duration } returns 600_000L
+            markLoadedVideo(5L, 200L)
+            updateUiState { it.copy(aid = 5L, cid = 200L) }
+            coEvery { videoPlayRepository.getPlayData(any(), any(), any(), any()) } coAnswers {
+                delay(Long.MAX_VALUE)
+                error("unreachable")
+            }
+
+            // 自动连播切到下一集，地址还没回来就退出了
+            viewModel.playNewVideo(VideoListItem(aid = 6, cid = 300, title = "下一集"))
+            testScheduler.runCurrent()
+            viewModel.detachPlayer()
+
+            // 上一个视频照常上报；下一集没播过，不能被旧视频的位置记成「已看完」
+            verify(exactly = 1) { videoInfoRepository.updateHistory(-1, 200L) }
+            verify(exactly = 0) { videoInfoRepository.updateHistory(any(), eq(300L)) }
+        }
+
+    @Test
+    fun `onPlayerPageInactive syncs progress before pausing`() =
+        runTest(testDispatcher) {
+            setVideoPlayer(mockPlayer)
+            every { mockPlayer.currentPosition } returns 95_000L
+            every { mockPlayer.duration } returns 600_000L
+            markLoadedVideo(5L, 200L)
+            updateUiState { it.copy(aid = 5L, cid = 200L, playerState = PlayerState.Playing) }
+
+            viewModel.onPlayerPageInactive()
+            testScheduler.runCurrent()
+
+            // 页面被盖住后可能不再回来：离开时的位置立刻记下，不等 15 秒一次的心跳
+            verify(exactly = 1) { videoInfoRepository.updateHistory(95, 200L) }
+            assertThat(viewModel.uiState.value.playerState).isEqualTo(PlayerState.Paused)
+        }
+
+    @Test
+    fun `video shot and pages wait for the first frame`() =
+        runTest(testDispatcher) {
+            setVideoPlayer(mockPlayer)
+            every { mockPlayer.currentPosition } returns 0L
+            stubApiSpecificStreams()
+            updateUiState { it.copy(aid = 1L, cid = 2L) }
+
+            viewModel.loadVideoWithResources()
+            awaitOnMain {
+                viewModel.uiState.value.availableQuality
+                    .isNotEmpty()
+            }
+
+            // 地址已经解析完、画面还没出来：缩略图（雪碧图）和分 P 不该和首帧抢带宽
+            coVerify(exactly = 0) { videoPlayRepository.getVideoShot(any(), any(), any()) }
+            coVerify(exactly = 0) { videoInfoRepository.updateUgcPages(any()) }
+
+            getVideoPlayerListener().onPlay()
+            testScheduler.runCurrent()
+
+            coVerify(exactly = 1) { videoPlayRepository.getVideoShot(aid = 1L, cid = 2L, preferApiType = any()) }
+            coVerify(exactly = 1) { videoInfoRepository.updateUgcPages(any()) }
+
+            // 换画质、换线会再次经过 onPlay：同一个视频不重复加载
+            getVideoPlayerListener().onPlay()
+            testScheduler.runCurrent()
+
+            coVerify(exactly = 1) { videoPlayRepository.getVideoShot(aid = 1L, cid = 2L, preferApiType = any()) }
+            coVerify(exactly = 1) { videoInfoRepository.updateUgcPages(any()) }
+        }
+
+    /** 标记播放器里装着的是哪个视频（aid 与 cid），见 PlayerViewModel.loadedVideo。 */
+    private fun markLoadedVideo(
+        aid: Long,
+        cid: Long,
+    ) {
+        PlayerViewModel::class.java
+            .getDeclaredField("loadedVideo")
+            .apply {
+                isAccessible = true
+                set(viewModel, aid to cid)
+            }
+    }
+
+    /** 直接改写进度条记录的当前位置（毫秒）。 */
+    private fun setSeekerTime(timeMs: Long) {
+        val field = PlayerViewModel::class.java.getDeclaredField("_seekerState")
+        field.isAccessible = true
+        @Suppress("UNCHECKED_CAST")
+        val state = field.get(viewModel) as MutableStateFlow<SeekerState>
+        state.value = state.value.copy(currentTime = timeMs)
+    }
 }

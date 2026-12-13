@@ -62,14 +62,29 @@ fun NavGraphBuilder.videoPlayerScreen(navController: NavController) {
             )
             // 2. 设置当前视频 aid（过滤 repository 数据，防止叠加打开错位）
             videoListViewModel.setCurrentAid(route.aid)
-            // 3. 初始化 ExoPlayer（同步，确保 videoPlayer 就绪）
+            // 3. 详情请求先发出去：创建播放器、初始化弹幕引擎的这段时间它就在路上。
+            //    路由带着分 P 时取流也不等详情（见 PlayerViewModel.loadVideoDetail）
+            val playWithoutDetail = route.cid != 0L
+            val detailLoaded =
+                playerViewModel.startVideoDetailLoad(
+                    aid = route.aid,
+                    bvid = route.bvid,
+                    playbackAlreadyRequested = playWithoutDetail,
+                )
+            // 4. 初始化 ExoPlayer（同步，确保 videoPlayer 就绪）
             playerViewModel.initVideoPlayer(context)
-            // 4. 初始化弹幕播放器
+            // 5. 初始化弹幕播放器
             danmakuViewModel.init()
-            // 5. 加载视频详情（获取正确 cid、相关视频、历史进度）
-            //    仅当历史 cid 与当前 cid 一致时才应用断点续播
-            playerViewModel.loadVideoDetail(route.aid, route.bvid)
-            // 6. 使用正确的 cid 加载弹幕、字幕（route.cid 可能为 0，需从详情获取）
+            if (!playWithoutDetail) {
+                // 未指定分 P（route.cid 为 0，如首页/推荐封面直进）：分 P 只能从详情里拿，等它。
+                // 加载失败不影响播放，只是没有历史进度与选集列表
+                detailLoaded.await()
+            }
+            // 6. 获取播放地址并开始播放。分 P 是指定的时取流不等详情：
+            //    历史进度、番剧分集的身份由详情回来后补上
+            playerViewModel.markSessionStarted()
+            playerViewModel.loadVideoWithResources()
+            // 7. 加载弹幕、字幕（不挡起播；route.cid 为 0 时用的是详情补上的 cid）。
             //    弹幕分段加载按历史进度（秒 → 毫秒）定位初始分段
             val actualCid = playerViewModel.uiState.value.cid
             danmakuViewModel.loadDanmaku(
@@ -81,9 +96,6 @@ fun NavGraphBuilder.videoPlayerScreen(navController: NavController) {
             )
             danmakuViewModel.loadDanmakuMask()
             subtitleViewModel.loadSubtitleList(route.aid, actualCid)
-            // 7. 获取播放地址并开始播放
-            playerViewModel.markSessionStarted()
-            playerViewModel.loadVideoWithResources()
         }
 
         // 离开页面（如打开详情/UP 主空间）时暂停并取消待执行的自动连播；

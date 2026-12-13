@@ -64,10 +64,14 @@ import dev.frost819.newbv.player.impl.exo.MediaRequestHeaders
 import dev.frost819.newbv.player.isNetworkError
 import dev.frost819.newbv.player.toPlaybackErrorMessage
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -87,6 +91,12 @@ import javax.inject.Inject
 import dev.frost819.newbv.data.datastore.ApiType as DataApiType
 
 private const val PLAYER_ACTION_TIMEOUT_MS = 10_000L
+
+/** 详情页刚加载过的视频，进播放器时在这个时限内直接复用详情，不再请求。 */
+private const val DETAIL_REUSE_MS = 2 * 60_000L
+
+/** 历史进度晚于首帧到达时，观众已经看了超过这么久就不再跳回续播点。 */
+private const val LATE_RESUME_MAX_PLAYED_MS = 5_000L
 
 /** 同时观看人数刷新间隔（cid 就绪后周期轮询）。 */
 private const val ONLINE_WATCH_REFRESH_MS = 60_000L
@@ -148,6 +158,9 @@ class PlayerViewModel
         /** 受单飞保护的操作。 */
         private enum class Action {
             SendCoin,
+            Like,
+            Favorite,
+            Triple,
         }
 
         /** 视频播放器实例，供 Compose `AndroidView` 绑定。 */
@@ -196,8 +209,27 @@ class PlayerViewModel
          */
         private var playbackWanted = false
 
+        /**
+         * 播放器当前装载的视频（aid 与 cid）。
+         *
+         * 播放器的位置只对它有意义。切换视频后、新地址解析出来之前，播放器里还是上一个视频，
+         * 这时上报进度会把旧视频的位置记到新视频名下：上一个视频刚好播完的话，位置不小于总时长，
+         * 新视频没播过就被记成「已看完」。进度上报（见 [syncProgress]）都先核对它。
+         */
+        private var loadedVideo: Pair<Long, Long>? = null
+
         /** 当前媒体源是否已经出过画面。起播阶段的缓冲不算线路问题，见 [evaluateBuffering]。 */
         private var playbackStarted = false
+
+        /** 进行中的换画质 / 换编码 / 换音轨解析，以及它的代次，见 [updateMediaProfile]。 */
+        private var profileJob: Job? = null
+        private var profileGeneration = 0
+
+        /** 倒计时期间为下一集预取的播放数据，见 [prefetchNextPlayData]。 */
+        private var prefetchedPlayData: PrefetchedPlayData? = null
+
+        /** 出错的瞬间用户是否要播放，见 [failPlayback]。 */
+        private var playbackWantedBeforeFailure = false
 
         /** 本次换源（新视频 / 换画质）以来，因为缓冲主动换线的次数。 */
         private var bufferingSwitchCount = 0
@@ -209,8 +241,19 @@ class PlayerViewModel
         private var seekRebufferExpected = false
         private var seekRebufferGraceJob: Job? = null
 
+        /** 已经加载过缩略图与分 P 的视频（aid 与 cid），见 [loadAuxiliaryResourcesOnce]。 */
+        private var auxiliaryLoadedFor: Pair<Long, Long>? = null
+
         /** 「反复缓冲」滑动窗口内的标记，每个标记在 [PlayerConstants.REBUFFER_WINDOW_MS] 后过期。 */
         private val recentRebuffers = mutableListOf<Any>()
+
+        /**
+         * 取流、地址解析与进度上报所在的调度器。
+         *
+         * 默认是 [Dispatchers.IO]：解析可能要等 CDN 测速，不该占着主线程。写成属性是为了让测试换成
+         * 测试调度器——真实 IO 线程不受测试调度器控制，用例只能轮询等它，时好时坏（AGENTS.md §11.5.18）。
+         */
+        internal var ioDispatcher: CoroutineDispatcher = Dispatchers.IO
 
         private val detachedWorkScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -246,6 +289,9 @@ class PlayerViewModel
         private var previewTipCountdownJob: Job? = null
         private var onlineWatchJob: Job? = null
 
+        /** 当前这一轮详情加载，见 [startVideoDetailLoad]；新一轮开始时取消上一轮。 */
+        private var detailJob: Deferred<Result<Unit>>? = null
+
         /** 整季分集的加载任务与它在取的分集 ID，见 [loadPgcEpisodes]；切换视频时取消上一轮。 */
         private var pgcEpisodesJob: Job? = null
         private var pgcEpisodesEpid: Int? = null
@@ -265,9 +311,9 @@ class PlayerViewModel
             object : VideoPlayerListener {
                 override fun onError(error: Exception) {
                     logger.info { "onError: $error" }
-                    // 仅网络类错误换 CDN 有意义：解码 / 音频管线错误换源地址不会改善，
+                    // 仅网络与源数据类错误换 CDN 有意义：解码 / 音频管线错误换源地址不会改善，
                     // 直接进入错误态（音频回退由 onAudioDecodeUnsupported 单独处理）
-                    if (Prefs.autoSelectCdn && error.isNetworkError() && tryNextCdnFallback()) return
+                    if (error.isNetworkError() && tryNextCdnFallback()) return
                     // 其余错误进入错误态
                     failPlayback(error.toPlaybackErrorMessage())
                 }
@@ -316,6 +362,7 @@ class PlayerViewModel
                     logger.info { "onPlay" }
                     playbackWanted = true
                     playbackStarted = true
+                    loadAuxiliaryResourcesOnce()
                     cancelBufferingSwitch()
                     _uiState.update { it.copy(playerState = PlayerState.Playing, isBuffering = false) }
                     if (_uiState.value.lastPlayed > 0) {
@@ -416,10 +463,12 @@ class PlayerViewModel
         }
 
         /**
-         * 加载视频详情（相关视频、历史进度等）。
+         * 加载视频详情（分 P、历史进度、作者、番剧分集身份）。
          *
-         * 视频列表由详情页在导航前通过 [VideoInfoRepository] 填充。
-         * 若播放器直接打开（无详情页上下文），列表为空，仅加载详情用于相关视频和历史。
+         * 视频列表由详情页在导航前通过 [VideoInfoRepository] 填充；播放器直接打开时由 [init] 兜底。
+         *
+         * 详情页刚加载过的同一个视频直接复用，不再请求：从详情页点「播放」时，这些请求几秒前刚发过
+         * 一遍，而它们排在取播放地址之前，等于每看一个视频都白等一个网络往返。
          *
          * 分 P 目标解析（与原版 BV 直进逻辑一致）：
          * - 进入时已指定分 P（cid != 0）→ 严格保留，避免把其它分 P 的进度套到所选分 P；
@@ -428,29 +477,45 @@ class PlayerViewModel
          *
          * @param aid 视频 AV 号
          * @param bvid 视频 BV 号（可选）
+         * @param playbackAlreadyRequested 已经按当前的分 P 发出取流请求（路由带着 cid 进来、
+         *   播放器内切集都是这样，取流不等详情）。此时已指定的分 P 不再改变，只在本集就是历史分 P 时
+         *   补上断点进度。详情补出了影响取流的身份（番剧的分集 ID，或者列表项没带的分 P）时按新的
+         *   身份重取一次
          */
         suspend fun loadVideoDetail(
             aid: Long,
             bvid: String = "",
+            playbackAlreadyRequested: Boolean = false,
         ) {
-            videoInfoRepository.loadVideoDetail(aid, getApiType(), bvid)
-            val detail = videoInfoRepository.videoDetail.value
-            // 仅采纳属于当前视频的历史，避免误用其它 aid 的进度
+            if (!videoInfoRepository.isDetailFresh(aid, DETAIL_REUSE_MS)) {
+                videoInfoRepository.loadVideoDetail(aid, getApiType(), bvid)
+            }
+            // 加载期间切换了视频：这份详情属于上一个视频，不写进当前状态
+            if (_uiState.value.aid != aid) return
+
+            // 只采纳属于当前视频的详情与历史：当前视频的详情没加载出来时，共享仓库里留着的是上一个视频的
+            val detail = videoInfoRepository.videoDetail.value?.takeIf { it.aid == aid }
             val matched = videoInfoRepository.videoSharedState.value?.takeIf { it.aid == aid }
             val historyCid = matched?.lastPlayedCid ?: 0L
             val historyTime = matched?.lastPlayedTime ?: 0
             val redirectedEpid = episodeIdRevealedByDetail(detail)
+            var streamIdentityChanged = false
 
             _uiState.update { state ->
                 val targetCid =
                     when {
-                        // 已指定分 P：保留（点击指定分 P 进入时必须播放所选分 P）
+                        // 进入时指定了分 P：保留（点击指定分 P 进入时必须播放所选分 P）
                         state.cid != 0L -> state.cid
                         // 未指定且存在历史：恢复到上次看的分 P
                         historyCid != 0L -> historyCid
                         // 无历史：使用详情默认（第一个）分 P
                         else -> detail?.cid ?: state.cid
                     }
+                // 取流已经按普通视频发出去了。番剧分集在普通视频接口上拿不到完整清晰度
+                // （DRM 番剧在 Web 接口上直接报错），稍后要按番剧接口重新取一次
+                streamIdentityChanged =
+                    playbackAlreadyRequested &&
+                    ((redirectedEpid != null && state.epid == null) || (state.cid == 0L && targetCid != 0L))
                 state.copy(
                     cid = targetCid,
                     // 仅当目标就是历史分 P（且未看完）时才应用断点进度
@@ -463,8 +528,72 @@ class PlayerViewModel
                 )
             }
 
+            if (streamIdentityChanged) {
+                // 按旧身份取的那一次可能已经失败，并顺手收起了播放意图（见 failPlayback）。
+                // 那不是用户暂停：重取时把意图接回来，否则新地址到了也只是停在首帧
+                val failed = _uiState.value.playerState is PlayerState.Error
+                // 画面已经出来了一会儿、又没有历史进度可续：按当前位置重取，不退回开头。
+                // 进度以秒保存，不足 1 秒的换算下来是 0，等于没播过（不会为了一两秒弹「回到开头」）
+                if (!failed && playbackStarted && _uiState.value.lastPlayed == 0) {
+                    val playedMs = videoPlayer?.currentPosition?.coerceAtLeast(0L) ?: 0L
+                    if (playedMs > 0L) {
+                        _uiState.update { it.copy(lastPlayed = (playedMs / 1000L).toInt()) }
+                    }
+                }
+                // 续播位置由重取后的 executePlayback 在起播前应用，这里不能再按迟到续播处理
+                // （它会先把位置用掉）
+                loadVideoWithResources(userInitiated = failed && playbackWantedBeforeFailure)
+            } else {
+                // 画面可能已经出来了：历史进度到得晚，要在这里补上续播
+                applyLateResume()
+            }
+
             // 分集 ID 此时就位（路由给的，或从详情的重定向地址补的），选集列表可以补整季分集了
             loadPgcEpisodes()
+        }
+
+        /**
+         * 开始加载视频详情，不等它返回；上一轮还没回来的加载会被取消。
+         *
+         * 取流不必等详情：路由带着分 P 进来时先取流，让详情在路上，见 [loadVideoDetail]。
+         * 迟到的旧详情由 [loadVideoDetail] 自己核对当前视频后丢弃——取消拦不住已经发出去的请求。
+         *
+         * @param aid 视频 AV 号
+         * @param bvid 视频 BV 号（可选）
+         * @param playbackAlreadyRequested 是否已经按当前的分 P 发出取流请求
+         * @return 这一轮详情加载，需要等它时 [Deferred.await]
+         */
+        fun startVideoDetailLoad(
+            aid: Long,
+            bvid: String = "",
+            playbackAlreadyRequested: Boolean,
+        ): Deferred<Result<Unit>> {
+            detailJob?.cancel()
+            // 详情加载失败只影响历史进度与选集列表，不能让它作为一个未捕获异常冒到界面上
+            return viewModelScope
+                .async {
+                    runCatching { loadVideoDetail(aid, bvid, playbackAlreadyRequested) }
+                        .onFailureExceptCancellation { logger.error(it) { "Failed to load video detail: aid=$aid" } }
+                }.also { detailJob = it }
+        }
+
+        /**
+         * 历史进度在画面出来之后才到时补上断点续播。
+         *
+         * 取流不等详情（见 [loadVideoDetail]）之后，详情可能比首帧晚到。[videoPlayerListener.onPlay]
+         * 里的兜底那时已经过去了，不补的话这类视频永远从头播。观众已经看了一段就不再往回跳。
+         */
+        private fun applyLateResume() {
+            val player = videoPlayer ?: return
+            val resumeMs = _uiState.value.lastPlayed.toLong() * 1000L
+            if (resumeMs <= 0L || !playbackStarted) return
+            if (player.currentPosition > LATE_RESUME_MAX_PLAYED_MS) {
+                _uiState.update { it.copy(lastPlayed = 0) }
+                return
+            }
+            player.seekTo(resumeMs)
+            _uiState.update { it.copy(lastPlayed = 0) }
+            showBackToStart()
         }
 
         /**
@@ -613,6 +742,16 @@ class PlayerViewModel
             clockUpdateJob?.cancel()
         }
 
+        /**
+         * 用户是否要播放（播放意图）。
+         *
+         * 不能用 [PlayerUiState.playerState] 是否为 [PlayerState.Playing] 代替：重新缓冲期间状态不是
+         * Playing，但用户并没有暂停。界面层「先暂停、关闭面板后再恢复」的逻辑要以它为准，
+         * 否则缓冲时打开评论面板，关掉之后播放器就一直停在那里。
+         */
+        val wantsPlayback: Boolean
+            get() = playbackWanted
+
         /** 播放/暂停切换。 */
         fun togglePlayPause() {
             if (videoPlayer == null) return
@@ -646,6 +785,8 @@ class PlayerViewModel
          */
         fun onPlayerPageInactive() {
             cancelPlayNext()
+            // 先同步进度再暂停：之后可能不会再回到这个页面，最多 15 秒的观看记录不该丢
+            syncProgress(viewModelScope)
             pausePlayback()
         }
 
@@ -664,7 +805,8 @@ class PlayerViewModel
                 videoInfoRepository.videoSharedState.value
                     ?.takeIf { it.aid == aid }
                     ?.liked ?: false
-            viewModelScope.launch {
+            // 连按两下会发出两次请求：第二次读到的是旧状态，提示与共享状态都会乱
+            viewModelScope.launchSingleFlight(actionGuard, Action.Like) {
                 runCatching {
                     withTimeout(PLAYER_ACTION_TIMEOUT_MS) {
                         likeRepository.updateVideoLiked(aid = aid, like = !current, preferApiType = getApiType())
@@ -703,7 +845,7 @@ class PlayerViewModel
                 videoInfoRepository.videoSharedState.value
                     ?.takeIf { it.aid == aid }
                     ?.favorited ?: false
-            viewModelScope.launch {
+            viewModelScope.launchSingleFlight(actionGuard, Action.Favorite) {
                 runCatching {
                     withTimeout(PLAYER_ACTION_TIMEOUT_MS) {
                         val folders =
@@ -742,8 +884,13 @@ class PlayerViewModel
         /** 执行当前视频一键三连，并同步详情页。 */
         fun oneClickTripleAction() {
             val aid = _uiState.value.aid.takeIf { it > 0L } ?: return
-            val bvid = videoInfoRepository.videoDetail.value?.bvid
-            viewModelScope.launch {
+            // 共享的详情可能还属于上一个视频：aid 与 bvid 必须出自同一个稿件
+            val bvid =
+                videoInfoRepository.videoDetail.value
+                    ?.takeIf { it.aid == aid }
+                    ?.bvid
+            // 连按、长按被按键重复触发都会多投一枚硬币：请求返回前忽略再次点击
+            viewModelScope.launchSingleFlight(actionGuard, Action.Triple) {
                 runCatching {
                     withTimeout(PLAYER_ACTION_TIMEOUT_MS) {
                         oneClickTripleActionRepository.sendVideoOneClickTripleAction(
@@ -943,41 +1090,9 @@ class PlayerViewModel
             // 通知 UI 层重载弹幕/字幕（非阻塞，避免卡住 playNewVideo）
             viewModelScope.launch { _videoSwitchEvent.emit(VideoSwitchEvent(newVideo.aid, newVideo.cid)) }
 
-            // 异步加载详情 + 历史进度（不阻塞 playVideoWithResources）
+            // 异步加载详情 + 历史进度（不阻塞取流）
             if (shouldUpdateDetail) {
-                viewModelScope.launch {
-                    videoInfoRepository.loadVideoDetail(newVideo.aid, getApiType())
-                    val detail = videoInfoRepository.videoDetail.value?.takeIf { it.aid == newVideo.aid }
-                    // 仅当历史 cid 与当前播放 cid 一致时才应用断点续播
-                    val sharedState = videoInfoRepository.videoSharedState.value
-                    val historyCid = sharedState?.lastPlayedCid ?: 0L
-                    val historyTime = sharedState?.lastPlayedTime ?: 0
-                    val redirectedEpid = episodeIdRevealedByDetail(detail)
-                    var episodeIdArrivedLate = false
-                    _uiState.update { state ->
-                        // 快速连续切换时，过期视频的详情不得覆盖当前视频的状态
-                        if (state.aid != newVideo.aid) return@update state
-                        // 取流已经按普通视频发出去了。番剧分集在普通视频接口上拿不到完整清晰度
-                        // （DRM 番剧在 Web 接口上直接报错），稍后要按番剧接口重新取一次
-                        episodeIdArrivedLate = redirectedEpid != null && state.epid == null
-                        state.copy(
-                            lastPlayed =
-                                if (historyCid == newVideo.cid && historyTime > 0) {
-                                    historyTime
-                                } else {
-                                    state.lastPlayed
-                                },
-                            // 详情中的作者信息最权威，覆盖列表项携带的初值
-                            authorMid = detail?.author?.mid ?: state.authorMid,
-                            authorName = detail?.author?.name ?: state.authorName,
-                            // 番剧分集的身份只在详情的重定向地址里：UGC 合集的列表项不带分集 ID
-                            epid = state.epid ?: redirectedEpid,
-                        )
-                    }
-                    if (episodeIdArrivedLate) loadVideoWithResources(userInitiated = false)
-                    // 列表项不带分集 ID 的番剧分集，到这里身份才确定，选集列表此刻才能补整季分集
-                    loadPgcEpisodes()
-                }
+                startVideoDetailLoad(newVideo.aid, playbackAlreadyRequested = true)
             }
             if (shouldUpdateList) {
                 videoInfoRepository.updateVideoList(listOf(newVideo))
@@ -998,7 +1113,8 @@ class PlayerViewModel
         /**
          * 加载视频资源并开始播放。
          *
-         * 并行加载：播放地址 + 弹幕 + 字幕 + 蒙版 + 缩略图 + 分 P。
+         * 弹幕、字幕、蒙版由界面层各自加载；进度条缩略图与分 P 等画面出来之后再取
+         * （见 [loadAuxiliaryResourcesOnce]），不和首帧抢带宽。
          *
          * @param userInitiated 这次加载是否代表用户要播放。用户看不到的透明重载（取流途中补上了
          * 分集 ID，见 [playNewVideo]）传 `false`：沿用当前的播放意图，加载期间用户按过暂停的话，
@@ -1008,6 +1124,12 @@ class PlayerViewModel
             // 发起加载即代表用户要播放；加载期间按了暂停（见 pausePlayback）则起播时停在首帧
             if (userInitiated) playbackWanted = true
             cancelBufferingSwitch()
+            invalidatePendingProfileChange()
+            // 上一次加载可能以错误收场（点了重试，或者番剧分集改走番剧接口重取）：
+            // 错误框要换成缓冲态，否则画面在重新加载、界面上还挂着上一次的错误
+            if (_uiState.value.playerState is PlayerState.Error) {
+                _uiState.update { it.copy(playerState = PlayerState.Ready, isBuffering = true) }
+            }
 
             val state = _uiState.value
             val aid = state.aid
@@ -1016,11 +1138,9 @@ class PlayerViewModel
 
             loadVideoJob?.cancel()
             loadVideoJob =
-                viewModelScope.launch(Dispatchers.IO) {
+                viewModelScope.launch(ioDispatcher) {
                     try {
                         resolveUrlsAndPlay(aid, cid, epid ?: 0)
-                        launch { updateVideoShot() }
-                        launch { updateVideoPages() }
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {
@@ -1028,6 +1148,39 @@ class PlayerViewModel
                         failPlayback(e.toPlaybackLoadErrorMessage())
                     }
                 }
+        }
+
+        /**
+         * 播放出错后重试：重新取播放地址，从出错时的位置续播。
+         *
+         * 出错的原因多数是暂时的（线路异常、网络抖动、风控），地址也可能已经过期，所以不沿用上次的
+         * 播放数据。回退记录一并清空：解码回退把候选试遍之后报的错，重试时重新获得全部候选。
+         * 还没出过画面时从头播。
+         */
+        fun retryPlayback() {
+            // 播放器出错后位置可能已不可靠，以进度条记录的为准（拖动时它会立即更新）
+            val positionMs =
+                maxOf(videoPlayer?.currentPosition?.coerceAtLeast(0L) ?: 0L, _seekerState.value.currentTime)
+            // 历史接口和 UiState 以秒保存进度，播放器 seek API 使用毫秒
+            val resumeSeconds = (positionMs / 1000L).toInt()
+            _uiState.update { it.copy(lastPlayed = resumeSeconds) }
+            resetFallbackState()
+            loadVideoWithResources()
+        }
+
+        /**
+         * 首帧出来之后再加载进度条缩略图与分 P 信息，同一个视频只加载一次。
+         *
+         * 这两样都不影响起播，却要和首帧抢带宽：缩略图是雪碧图，分 P 要给播放列表里每个视频各发一次
+         * 请求。换画质、换线会重新经过 onPlay，按视频核对后才不会重复加载。
+         */
+        private fun loadAuxiliaryResourcesOnce() {
+            val state = _uiState.value
+            val video = state.aid to state.cid
+            if (auxiliaryLoadedFor == video) return
+            auxiliaryLoadedFor = video
+            viewModelScope.launch { updateVideoShot() }
+            viewModelScope.launch { updateVideoPages() }
         }
 
         /** 更新播放速度。 */
@@ -1083,17 +1236,22 @@ class PlayerViewModel
             }
 
             videoPlayer?.let { player ->
-                // resolveMediaUrls 在开启自动选源时会做测速（挂起），需放入协程
-                viewModelScope.launch {
-                    // 先解析地址（可能测速）再切换：解析期间旧流照常播放，不出现暂停空档
-                    val mediaUrls = resolveMediaUrls(new.qualityId, new.videoCodec, new.audio)
-                    if (mediaUrls == null) {
-                        player.pause()
-                        failPlayback("视频源解析失败，请稍后重试")
-                        return@launch
+                // 解析地址在开启自动选源时要测速（挂起）：连选两档时慢的那一档可能后到，
+                // 把用户后选的那一档盖掉。取消上一轮之外还要核对代次——被取消的请求仍可能返回
+                val generation = ++profileGeneration
+                profileJob?.cancel()
+                profileJob =
+                    viewModelScope.launch {
+                        // 先解析地址（可能测速）再切换：解析期间旧流照常播放，不出现暂停空档
+                        val mediaUrls = resolveMediaUrls(new.qualityId, new.videoCodec, new.audio, generation)
+                        if (generation != profileGeneration) return@launch
+                        if (mediaUrls == null) {
+                            player.pause()
+                            failPlayback("视频源解析失败，请稍后重试")
+                            return@launch
+                        }
+                        replayMedia(mediaUrls, player.currentPosition)
                     }
-                    replayMedia(mediaUrls, player.currentPosition)
-                }
             }
         }
 
@@ -1175,6 +1333,7 @@ class PlayerViewModel
          * 而候选空间有限，循环必然终止，无需额外次数上限。
          */
         private suspend fun handleDecodeUnsupported() {
+            invalidatePendingProfileChange()
             val state = _uiState.value
             val current = state.mediaProfileState
             attemptedDecodeProfiles.add(profileKey(current.qualityId, current.videoCodec))
@@ -1222,6 +1381,7 @@ class PlayerViewModel
          * （[attemptedAudioFallbacks] 去重），候选穷尽后上报播放错误。
          */
         private suspend fun handleAudioUnsupported() {
+            invalidatePendingProfileChange()
             val current = _uiState.value.mediaProfileState
             attemptedAudioFallbacks.add(current.audio)
 
@@ -1319,6 +1479,8 @@ class PlayerViewModel
 
         /** 置播放错误状态。 */
         private fun failPlayback(message: String) {
+            // 记下出错瞬间用户是否要播放：系统发起的重载（番剧分集改走番剧接口）靠它接回播放意图
+            playbackWantedBeforeFailure = playbackWanted
             playbackWanted = false
             cancelBufferingSwitch()
             _uiState.update {
@@ -1327,6 +1489,18 @@ class PlayerViewModel
                     isBuffering = false,
                 )
             }
+        }
+
+        /**
+         * 作废还没回来的换画质 / 换编码 / 换音轨。
+         *
+         * 换了视频，或者在它解析地址的途中走了另一条重播路径（解码回退、重新加载），
+         * 它回来后再重播就把旧的档位盖到新的视频上。
+         */
+        private fun invalidatePendingProfileChange() {
+            profileGeneration++
+            profileJob?.cancel()
+            profileJob = null
         }
 
         /** 「画质|编码」组合键。 */
@@ -1458,12 +1632,38 @@ class PlayerViewModel
             cid: Long,
             epid: Int,
             apiType: ApiType,
+        ): PlayData {
+            // 倒计时里预取的那一份正好就是这个请求：直接用，不再打一次取流接口
+            val prefetched = prefetchedPlayData
+            prefetchedPlayData = null
+            if (prefetched != null &&
+                prefetched.request == PlayDataRequest(aid, cid, epid) &&
+                prefetched.apiType == apiType
+            ) {
+                logger.info { "Use prefetched play data: [aid=$aid, cid=$cid, epid=$epid]" }
+                return prefetched.data
+            }
+            return requestPlayData(PlayDataRequest(aid, cid, epid), apiType)
+        }
+
+        /**
+         * 取流：有分集 ID 就是番剧分集，走番剧接口；否则走普通视频接口。
+         *
+         * 番剧分集在普通视频接口上拿不到完整清晰度（DRM 番剧在 Web 接口上直接 -404，
+         * App 接口只给到 720P，见 [PlayUrlFlags.DRM_TECH_TYPE_WIDEVINE]）。
+         *
+         * 始终请求智能修复流：登录后它与普通流在同一次响应里返回，不增加请求；是否真的带上
+         * 标志位、被服务端拒绝后如何回退由 [VideoPlayRepository] 决定。
+         */
+        private suspend fun requestPlayData(
+            request: PlayDataRequest,
+            apiType: ApiType,
         ): PlayData =
-            if (epid != 0) {
+            if (request.epid != 0) {
                 videoPlayRepository.getPgcPlayData(
-                    aid = aid,
-                    cid = cid,
-                    epid = epid,
+                    aid = request.aid,
+                    cid = request.cid,
+                    epid = request.epid,
                     preferCodec =
                         Prefs.defaultVideoCodec.let {
                             when (it) {
@@ -1478,8 +1678,8 @@ class PlayerViewModel
                 )
             } else {
                 videoPlayRepository.getPlayData(
-                    aid = aid,
-                    cid = cid,
+                    aid = request.aid,
+                    cid = request.cid,
                     preferApiType = apiType,
                     requestRemaster = true,
                 )
@@ -1557,6 +1757,7 @@ class PlayerViewModel
             qn: Int? = null,
             codec: VideoCodec? = null,
             audio: Audio? = null,
+            generation: Int? = null,
         ): MediaUrls? {
             val data = playData ?: return null
             val state = _uiState.value
@@ -1593,15 +1794,27 @@ class PlayerViewModel
             val videoCandidates = officialCdnCandidates(videoUrls.filterNotNull())
             val audioCandidates = officialCdnCandidates(audioUrls)
 
-            // 开启自动选源时对候选测速排序（结果按 host 缓存），否则沿用原有顺序
-            videoCdnCandidates =
-                if (Prefs.autoSelectCdn) cdnSelector.rank(videoCandidates) else videoCandidates
-            audioCdnCandidates =
-                if (Prefs.autoSelectCdn && audioCandidates.isNotEmpty()) {
-                    cdnSelector.rank(audioCandidates)
+            // 开启自动选源时对候选测速排序（结果按 host 缓存），否则沿用原有顺序。
+            // 视频与音频两路并发测速：先后各测一遍只是白等
+            val (rankedVideo, rankedAudio) =
+                if (Prefs.autoSelectCdn) {
+                    coroutineScope {
+                        val video = async { cdnSelector.rank(videoCandidates) }
+                        val audio =
+                            async {
+                                if (audioCandidates.isEmpty()) audioCandidates else cdnSelector.rank(audioCandidates)
+                            }
+                        video.await() to audio.await()
+                    }
                 } else {
-                    audioCandidates
+                    videoCandidates to audioCandidates
                 }
+            // 测速期间可能已经被更新的一轮换档取代：过期的结果一个字段都不能落，
+            // 否则之后换线兜底会拿旧的候选去重播
+            if (generation != null && generation != profileGeneration) return null
+
+            videoCdnCandidates = rankedVideo
+            audioCdnCandidates = rankedAudio
             cdnFallbackIndex = 0
             bufferingSwitchCount = 0
 
@@ -1645,6 +1858,7 @@ class PlayerViewModel
             applyMediaHeaders(player)
             player.playUrl(mediaUrls.videoUrl, mediaUrls.audioUrl)
             player.prepare()
+            loadedVideo = _uiState.value.aid to _uiState.value.cid
             // 历史接口和 UiState 以秒保存进度，播放器 seek API 使用毫秒
             val resumePositionMs = _uiState.value.lastPlayed.toLong() * 1000L
             if (resumePositionMs > 0) {
@@ -1680,6 +1894,8 @@ class PlayerViewModel
         ) {
             val player = videoPlayer ?: return
             val state = _uiState.value
+            // 新视频还没装进播放器：此刻的位置属于上一个视频，不能记到它名下
+            if (loadedVideo != state.aid to state.cid) return
             val currentTime = (player.currentPosition.coerceAtLeast(0) / 1000).toInt()
             val totalTime = (player.duration.coerceAtLeast(0) / 1000).toInt()
             val reportTime =
@@ -1696,7 +1912,7 @@ class PlayerViewModel
             if (!Prefs.incognitoMode) {
                 heartbeatJob?.cancel()
                 heartbeatJob =
-                    scope.launch(Dispatchers.IO) {
+                    scope.launch(ioDispatcher) {
                         try {
                             if (isDetaching) {
                                 withTimeout(PlayerConstants.HEARTBEAT_DETACH_TIMEOUT_MS) {
@@ -1862,6 +2078,7 @@ class PlayerViewModel
         /**
          * 尝试切换到下一个候选 CDN 地址重播。
          *
+         * 不受「自动选源」开关限制：开关只管候选的先后顺序，兜底始终可用。
          * 仅在仍有未尝试的候选时生效（已试过的下标不会再回来）。保留当前播放位置，
          * 切换成功返回 `true`，无候选可用返回 `false`（由调用方上报错误）。
          *
@@ -1872,7 +2089,9 @@ class PlayerViewModel
             val nextIndex = cdnFallbackIndex + 1
             val videoUrl = videoCdnCandidates.getOrNull(nextIndex) ?: return false
             cdnFallbackIndex = nextIndex
-            val audioUrl = audioCdnCandidates.firstOrNull()
+            // 音频跟着换线：出错的也可能是音频那一路，一直停在第一个候选就永远换不掉它。
+            // 音频候选通常比视频少，用完了就停在最后一个
+            val audioUrl = audioCdnCandidates.getOrNull(minOf(nextIndex, audioCdnCandidates.lastIndex))
             val position = player.currentPosition
             logger.info { "CDN fallback #$nextIndex -> $videoUrl" }
             viewModelScope.launch {
@@ -1893,7 +2112,9 @@ class PlayerViewModel
          * 起播后进入缓冲时，判断当前线路是不是不行、要不要换到下一个候选 CDN。
          *
          * 起播测速只取文件开头，之后吞吐掉下来时不会报错，只会表现为持续或反复缓冲（issue #339），
-         * 所以除了报错回退之外还要看缓冲本身。两类正常缓冲不计入：起播阶段（还没出过画面）
+         * 所以除了报错回退之外还要看缓冲本身。换线兜底不看「自动选源」开关：那个开关只决定候选的
+         * 先后顺序（测速排序），备用地址是取流接口一直会给的，线路出问题时换一条永远比直接报错强。
+         * 两类正常缓冲不计入：起播阶段（还没出过画面）
          * 和用户拖动进度紧接着的那次。其余缓冲命中任一信号就换线：
          * - **持续缓冲**：单次缓冲超过 [PlayerConstants.BUFFERING_CDN_SWITCH_DELAY_MS] 仍未恢复；
          * - **反复缓冲**：[PlayerConstants.REBUFFER_WINDOW_MS] 内重新缓冲达到
@@ -1905,7 +2126,7 @@ class PlayerViewModel
          */
         private fun evaluateBuffering() {
             if (bufferingSwitchCount >= PlayerConstants.MAX_BUFFERING_CDN_SWITCHES) return
-            if (!Prefs.autoSelectCdn || !hasRemainingCdnCandidate()) return
+            if (!hasRemainingCdnCandidate()) return
 
             if (seekRebufferExpected) {
                 seekRebufferExpected = false
@@ -2063,6 +2284,8 @@ class PlayerViewModel
 
         private fun startNextEpisodeCountdown(target: NextPlayTarget) {
             playNextCountdownJob?.cancel()
+            // 倒计时这几秒正好够把下一集的地址取回来，到点切换时少等一个往返
+            prefetchNextPlayData(target)
             playNextCountdownJob =
                 viewModelScope.launch {
                     _uiState.update { it.copy(showSkipToNextEp = true) }
@@ -2070,6 +2293,46 @@ class PlayerViewModel
                     playNextTarget(target)
                     _uiState.update { it.copy(showSkipToNextEp = false) }
                 }
+        }
+
+        /**
+         * 为马上要播的 [target] 预取播放数据。
+         *
+         * 用户按「下一集」时来不及预取，但自动连播有一段倒计时：这段时间里地址就能取回来，
+         * 切换过去时不必再等取流接口。只在倒计时里发这一下：倒计时九成会走到头，
+         * 而给每个看过的视频都多打一次取流接口只会白白增加风控的机会。
+         *
+         * 目标的分 P 还不知道时（列表项不带 cid）无从预取；取失败也不影响之后的正常取流。
+         */
+        private fun prefetchNextPlayData(target: NextPlayTarget) {
+            val state = _uiState.value
+            val request =
+                when (target) {
+                    is NextPlayTarget.UgcPage ->
+                        if (target.parentVideo.aid == state.aid) {
+                            // 同一个视频换分 P，番剧分集的身份不变
+                            PlayDataRequest(target.parentVideo.aid, target.page.cid, state.epid ?: 0)
+                        } else {
+                            PlayDataRequest(target.parentVideo.aid, target.page.cid, 0)
+                        }
+
+                    is NextPlayTarget.VideoItem ->
+                        PlayDataRequest(
+                            aid = target.video.aid,
+                            cid = target.video.cid,
+                            // 与 playNewVideo 一致：列表项不带分集 ID、又是同一个视频时沿用当前的
+                            epid =
+                                target.video.epid ?: state.epid.takeIf { state.aid == target.video.aid }?.toInt()
+                                    ?: 0,
+                        )
+                }
+            if (request.aid <= 0L || request.cid <= 0L) return
+            val apiType = getApiType()
+            viewModelScope.launch {
+                runCatching { requestPlayData(request, apiType) }
+                    .onSuccess { prefetchedPlayData = PrefetchedPlayData(request, apiType, it) }
+                    .onFailureExceptCancellation { logger.warn { "Failed to prefetch play data: $request" } }
+            }
         }
 
         private fun startShowPreviewTipCountdown() {
@@ -2125,6 +2388,20 @@ class PlayerViewModel
             val qn: Int,
             val codec: VideoCodec?,
             val audio: Audio,
+        )
+
+        /** 一次取流请求：按这几个字段就能确定要的是哪一路流。 */
+        private data class PlayDataRequest(
+            val aid: Long,
+            val cid: Long,
+            val epid: Int,
+        )
+
+        /** 倒计时期间预取到的播放数据；用一次就作废。 */
+        private data class PrefetchedPlayData(
+            val request: PlayDataRequest,
+            val apiType: ApiType,
+            val data: PlayData,
         )
 
         /**

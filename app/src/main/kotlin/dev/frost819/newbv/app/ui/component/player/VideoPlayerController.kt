@@ -78,6 +78,7 @@ import kotlinx.coroutines.launch
  *
  * @param onExit 遥控器返回键回调（由调用方决定是否做二次确认）
  * @param onBackButton 底部返回按钮点击回调：直接退出播放器，供没有系统返回键可用的设备使用
+ * @param onRetry 播放出错后点击「重试」的回调
  */
 @Composable
 @Suppress("LongParameterList", "CyclomaticComplexMethod")
@@ -92,6 +93,7 @@ fun VideoPlayerController(
     onPause: () -> Unit,
     onExit: () -> Unit,
     onBackButton: () -> Unit,
+    onRetry: () -> Unit,
     onGoTime: (time: Long) -> Unit,
     onBackToStart: () -> Unit,
     onCancelSkipToNextEp: () -> Unit,
@@ -565,6 +567,7 @@ fun VideoPlayerController(
                 isPlaying = uiState.playerState == PlayerState.Playing,
                 isBuffering = uiState.isBuffering,
                 errorMessage = uiState.playerState.errorMessage,
+                onRetry = onRetry,
             )
 
             // 手势提示（亮度/音量/倍速反馈）
