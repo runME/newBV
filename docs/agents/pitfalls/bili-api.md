@@ -212,3 +212,23 @@ if (sessData.isEmpty()) {
 **上机验证**：2026-12-13 在登录着大会员账号的盒子上（Android 9）验证过，验的是上游 PR #375 的分支（基于上游 main 的同一做法）。App 接口模式下清晰度列表出现「智能修复」、起播选中它、切到 720P 再切回来都能播；走真实的 `VideoPlayRepository` 调 `getPgcPlayData`，App 番剧接口补到了修复流，Web 番剧接口带标志位也拿到了。本分支的这版是按同一做法移植的，仓库层的结构不同（拆成了 `fetchPgcFromWeb` / `fetchPgcFromApp`，多了地址签发方的判断），只有单测，没有装包上机。
 
 **没有验证的**：已登录但不是大会员的账号（Web 番剧接口会不会被拒、App 接口会不会下发修复流）；服务端拒绝标志位（`-400`）后的回退，实测的账号没有被拒过。
+
+#### 11.8.12 进度条预览缩略图：先取时间表，坏数据只能少预览、不能崩
+
+**接口**：`/x/player/videoshot`（App 端是 `/x/v2/view/video/shot`）给若干张雪碧图（`image`，每张 `img_x_len × img_y_len` 格）和时间表 `pvdata`。时间表是大端的 uint16 数组：第一项恒为 0，不是任何一帧的起点；之后依次是各帧的起点（秒）。带 `index=1` 时时间表直接以 JSON 数组（`index`）给出，项目走的是 `pvdata`。
+
+**选帧**：第 i 帧的画面覆盖 `[times[i], times[i+1])`，目标时刻落在「起点不晚于它的最后一帧」上。不要取「第一个不早于目标的起点」——那是后一帧，目标落在两帧之间时预览图总比进度条快一格。帧 i 在第 `i / (img_x_len * img_y_len)` 张雪碧图的第 `i % (img_x_len * img_y_len)` 格。纯逻辑在 `VideoShotExtends.frameIndexAt` / `locateFrame`。
+
+**坏数据只能让预览缺席，不能让播放器出错**：取帧跑在组合的协程里（`VideoShot` 的 `LaunchedEffect`），从那里抛出去的异常会让整个应用崩溃。所以下面这些一律落成「不显示」：
+
+- 没有雪碧图、格数不是正数、时间表拿不到或解析不出（长度不是 2 的倍数）、时间表只剩恒为 0 的首项：`fromVideoShot` 返回 null。先取时间表再下载雪碧图，时间表没有就不白下那几张图
+- 时间表的帧数比雪碧图装得下的多：只保留前面那一段，取帧时下标才不会越界
+- 某一张雪碧图下载失败：只让落在它上面的帧取不到（对应位置留 null），不丢掉整个预览；全部失败才算没有预览
+- 雪碧图不是封面：不能经 `BiliImage` 按显示尺寸缩放（§11.17.1）——缩的是整张网格，切出来的格子跟着糊。要哪一格就只解哪一格，见下
+- 图片比它声称的格数还小（切出来不足 1 像素）、数据不是一张能解码的图片、解码过程抛错：`decodeSpriteCell` 返回 null，且不进缓存（免得把一次失败钉死）。注意数据不是图片时 `BitmapRegionDecoder.newInstance` 抛的是 `IOException`，不是返回 null（Android 14 实测），别只写了 `?: return null` 就当兜住了
+
+**只解码要显示的那一格**：新形态雪碧图是 4800×2700（10×10 格、单格 480×270），整张按 RGB_565 解码要 26 MB；原先按张缓存 3 张，最多 78 MB 常驻，而预览一次只显示约 0.25 MB 的一格。现在 `decodeSpriteCell` 用 `BitmapRegionDecoder` 只解目标格（格子尺寸按图片实际宽高除以格数算，不信接口给的 `img_x_size`），缓存按 `allocationByteCount` 计容量（`VideoShotImageCache.DEFAULT_MAX_BYTES`，8 MB，约 30 格）。**三参的 `BitmapRegionDecoder.newInstance(byte[], int, int)` 是 Android 12（API 31）才加的**，之前只有带 `isShareable` 的四参版；直接调三参版在 Android 12 以下会 `NoSuchMethodError`，被 `runCatching` 吞掉就是「老电视盒子上预览全没」而没有任何报错，所以 `decodeSpriteCell` 按 `SDK_INT` 分支，这里的 lint `NewApi` 不是误报。同一格的并发解码用一把 `Mutex` 串行化去重，不要用「放进 map 里共享的 `Deferred`」：宿主协程被取消时（用户继续拖动，上一轮取帧作废），正等它的下一轮也会跟着收到 `CancellationException`，这一下就没有预览。
+
+**什么时候加载**：首帧出来之后（`PlayerViewModel.loadAuxiliaryResourcesOnce`），不和起播抢带宽；同一个视频只加载一次，换视频时清空。雪碧图是整张下载的（新形态每张 200 KB 上下），长视频十余张，这部分流量没省。
+
+**测试**：`VideoShotTest`（下载顺序与各种退化）、`VideoShotExtendsTest`（选帧与定位）、`VideoShotFrameDecodeTest`（插桩：合成雪碧图逐格验像素、缓存键、坏数据）、`PlayerViewModelTest` 的 `video shot and pages wait for the first frame`。
