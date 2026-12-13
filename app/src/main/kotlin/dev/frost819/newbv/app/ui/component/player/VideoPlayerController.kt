@@ -78,7 +78,7 @@ import kotlinx.coroutines.launch
  *
  * @param onExit 遥控器返回键回调（由调用方决定是否做二次确认）
  * @param onBackButton 底部返回按钮点击回调：直接退出播放器，供没有系统返回键可用的设备使用
- * @param onRetry 播放出错后点击「重试」的回调
+ * @param onRetry 播放出错后的重试回调：错误层的「重试」按钮，以及出错时按下的确认键 / 播放键
  */
 @Composable
 @Suppress("LongParameterList", "CyclomaticComplexMethod")
@@ -195,13 +195,23 @@ fun VideoPlayerController(
             onHide = { hideController() },
         )
 
+    /**
+     * 拖动之后只在「用户暂停着」或「已播完」时恢复播放。
+     *
+     * 缓冲期间状态也不是 Playing，但那时 [onPlay] 是切换键，会把正在起播的视频按停；
+     * 切集后的加载期间按左右键，正是这种情形。
+     */
+    fun resumeAfterSeek() {
+        if (uiState.playerState == PlayerState.Paused || uiState.playerState == PlayerState.Ended) onPlay()
+    }
+
     fun startSeekCountdown() {
         seekCountdown?.cancel()
         seekCountdown =
             scope.launch {
                 delay(1000)
                 onGoTime(goTime)
-                if (uiState.playerState != PlayerState.Playing) onPlay()
+                resumeAfterSeek()
                 isSeeking = false
                 hideController()
             }
@@ -222,7 +232,7 @@ fun VideoPlayerController(
     fun onSeekGoTime() {
         seekCountdown?.cancel()
         onGoTime(goTime)
-        if (uiState.playerState != PlayerState.Playing) onPlay()
+        resumeAfterSeek()
         isSeeking = false
         hideController()
     }
@@ -323,6 +333,16 @@ fun VideoPlayerController(
         return true
     }
 
+    /**
+     * 播放类按键与双击的统一入口：出错时等同于「重试」。
+     *
+     * 确认键在预览阶段就被 [handleKeyEvent] 消费，错误提示层上聚焦的「重试」按钮收不到它；
+     * 而出错后播放器是闲置的，[onPlay] 没有任何反应，遥控器用户就只剩退出重进一条路。
+     */
+    fun playOrRetry() {
+        if (uiState.playerState is PlayerState.Error) onRetry() else onPlay()
+    }
+
     fun handleKeyEvent(event: KeyEvent): Boolean {
         val confirmKeys = listOf(Key.DirectionCenter, Key.Enter, Key.Spacebar)
 
@@ -352,12 +372,12 @@ fun VideoPlayerController(
             }
 
             Key.MediaPlayPause -> {
-                onPlay()
+                playOrRetry()
                 return true
             }
 
             Key.MediaPlay -> {
-                if (uiState.playerState != PlayerState.Playing) onPlay()
+                if (uiState.playerState != PlayerState.Playing) playOrRetry()
                 return true
             }
 
@@ -380,7 +400,7 @@ fun VideoPlayerController(
                         if (uiState.showBackToStart) {
                             onBackToStart()
                         } else {
-                            onPlay()
+                            playOrRetry()
                         }
                         return true
                     }
@@ -401,12 +421,16 @@ fun VideoPlayerController(
                         onCancelSkipToNextEp()
                         return true
                     }
+                    // 时间轴还没出来（刚切集、首帧未到，进度条是 0/0）：按键消费掉，不弹进度条，
+                    // 更不能拿上一集的位置去 seek 新视频
+                    if (seekerState.value.totalDuration <= 0L) return true
                     showInfoSeekController = true
                     onDirectionLeft()
                     return true
                 }
 
                 Key.DirectionRight, Key.MediaFastForward -> {
+                    if (seekerState.value.totalDuration <= 0L) return true
                     showInfoSeekController = true
                     onDirectionRight()
                     return true
@@ -440,7 +464,7 @@ fun VideoPlayerController(
                                     closeAllControllers()
                                 }
                             },
-                            onDoubleTap = { onPlay() },
+                            onDoubleTap = { playOrRetry() },
                             onSeekDelta = { deltaMs ->
                                 if (!isSeeking) goTime = seekerState.value.currentTime
                                 goTime = (goTime + deltaMs).coerceIn(0L, seekerState.value.totalDuration)

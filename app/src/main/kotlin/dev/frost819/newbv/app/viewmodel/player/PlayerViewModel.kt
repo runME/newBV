@@ -189,6 +189,14 @@ class PlayerViewModel
         /** 本次播放已尝试过的音轨，用于音频解码回退去重与终止。 */
         private val attemptedAudioFallbacks = mutableSetOf<Audio>()
 
+        /**
+         * 进行中的解码 / 音轨回退（[handleDecodeUnsupported]、[handleAudioUnsupported]）。
+         *
+         * 回退要先解析新地址，开着自动选源时还会测速挂起；这段时间里用户切了集的话，它回来就会拿
+         * 旧视频的地址重播。换片、重试、手动换档时在 [resetFallbackState] 里取消。
+         */
+        private var fallbackJob: Job? = null
+
         /** 当前视频轨道按推荐顺序排列的 CDN 候选（开启自动选源时按测速排序）。 */
         private var videoCdnCandidates: List<String> = emptyList()
 
@@ -323,7 +331,9 @@ class PlayerViewModel
                         "onVideoDecodeUnsupported: qn=${_uiState.value.mediaProfileState.qualityId}, " +
                             "codec=${_uiState.value.mediaProfileState.videoCodec}"
                     }
-                    viewModelScope.launch { handleDecodeUnsupported() }
+                    // 同一视频可能连报几次（多段流每段都解不了），只跟最新这一次
+                    fallbackJob?.cancel()
+                    fallbackJob = viewModelScope.launch { handleDecodeUnsupported() }
                 }
 
                 override fun onAudioDecodeUnsupported() {
@@ -331,7 +341,8 @@ class PlayerViewModel
                         "onAudioDecodeUnsupported: audio=${_uiState.value.mediaProfileState.audio}, " +
                             "codec=${_uiState.value.mediaProfileState.videoCodec}"
                     }
-                    viewModelScope.launch { handleAudioUnsupported() }
+                    fallbackJob?.cancel()
+                    fallbackJob = viewModelScope.launch { handleAudioUnsupported() }
                 }
 
                 override fun onVideoEnhanceStateChanged(state: VideoEnhanceState) {
@@ -821,10 +832,18 @@ class PlayerViewModel
             pausePlayback()
         }
 
-        /** 恢复视频播放。 */
+        /** 恢复视频播放。播放已结束时从头重播。 */
         fun resumePlayback() {
             playbackWanted = true
-            if (videoPlayer?.isPlaying != true) videoPlayer?.start()
+            videoPlayer?.let { player ->
+                // 播完的播放器停在末尾，直接 start() 不会有任何反应（ActionAfterPlay.Pause、取消连播后
+                // 按播放键就卡在这里）：先回到开头再起播，随后的缓冲也别算到线路上
+                if (_uiState.value.playerState == PlayerState.Ended) {
+                    expectSeekRebuffer()
+                    player.seekTo(0)
+                }
+                if (player.isPlaying != true) player.start()
+            }
             // 暂停时取消了换线计时；恢复时如果还在缓冲，播放器不会重发 onBuffering，这里把计时接上
             if (_uiState.value.isBuffering) scheduleBufferingCdnSwitch()
         }
@@ -1079,6 +1098,9 @@ class PlayerViewModel
             playData = null
             stopSeekerUpdater()
             stopDebugInfoUpdater()
+            // 进度条也归零：新地址解析出来之前它显示的还是上一集的位置与时长，
+            // 这时按左右键会拿上一集的时间轴去 seek 新视频
+            _seekerState.value = SeekerState()
 
             _uiState.update {
                 it.copy(
@@ -1187,14 +1209,19 @@ class PlayerViewModel
          * 出错的原因多数是暂时的（线路异常、网络抖动、风控），地址也可能已经过期，所以不沿用上次的
          * 播放数据。回退记录一并清空：解码回退把候选试遍之后报的错，重试时重新获得全部候选。
          * 还没出过画面时从头播。
+         *
+         * 播放器里装着别的视频时（切集后新地址还没解析出来就失败了），它的位置与进度条记录的都是
+         * 上一个视频的，不能拿来当续播点：那样会把新视频定位到上一集的进度、甚至直接播完。
+         * 这时沿用详情加载写进来的历史进度（还没被消费过），没有就从头播。
          */
         fun retryPlayback() {
-            // 播放器出错后位置可能已不可靠，以进度条记录的为准（拖动时它会立即更新）
-            val positionMs =
-                maxOf(videoPlayer?.currentPosition?.coerceAtLeast(0L) ?: 0L, _seekerState.value.currentTime)
-            // 历史接口和 UiState 以秒保存进度，播放器 seek API 使用毫秒
-            val resumeSeconds = (positionMs / 1000L).toInt()
-            _uiState.update { it.copy(lastPlayed = resumeSeconds) }
+            if (loadedVideo == _uiState.value.aid to _uiState.value.cid) {
+                // 播放器出错后位置可能已不可靠，以进度条记录的为准（拖动时它会立即更新）
+                val positionMs =
+                    maxOf(videoPlayer?.currentPosition?.coerceAtLeast(0L) ?: 0L, _seekerState.value.currentTime)
+                // 历史接口和 UiState 以秒保存进度，播放器 seek API 使用毫秒
+                _uiState.update { it.copy(lastPlayed = (positionMs / 1000L).toInt()) }
+            }
             resetFallbackState()
             loadVideoWithResources()
         }
@@ -1281,7 +1308,8 @@ class PlayerViewModel
                             failPlayback("视频源解析失败，请稍后重试")
                             return@launch
                         }
-                        replayMedia(mediaUrls, player.currentPosition)
+                        // 暂停着换档，换完还停在暂停：沿用当前的播放意图
+                        replayMedia(mediaUrls, player.currentPosition, startPlayback = playbackWanted)
                     }
             }
         }
@@ -1309,11 +1337,14 @@ class PlayerViewModel
         }
 
         /**
-         * 清除回退状态（切集 / 手动切换媒体格式时调用）。
+         * 清除回退状态（切集 / 手动切换媒体格式 / 重试时调用）。
          *
          * 视频编码回退与音轨回退都按「一次播放意图」计数，换片或换档后应重新获得机会。
+         * 还在路上的回退一并作废：它解析完地址会拿旧视频的地址去重播，把刚切过去的新视频顶掉。
          */
         private fun resetFallbackState() {
+            fallbackJob?.cancel()
+            fallbackJob = null
             attemptedDecodeProfiles.clear()
             attemptedAudioFallbacks.clear()
         }
@@ -1326,22 +1357,31 @@ class PlayerViewModel
          *
          * @param urls 重新解析出的视频 / 音频地址
          * @param position 续播位置（毫秒），0 表示从头播放
+         * @param startPlayback 重播后是否起播。自动回退（出错换线、解码回退）传当前的播放意图：
+         * 用户暂停着的视频不能因为换了一条线路就被拉起来
          */
         private fun replayMedia(
             urls: MediaUrls,
             position: Long,
+            startPlayback: Boolean = true,
         ) {
             val player = videoPlayer ?: return
-            playbackWanted = true
+            if (startPlayback) playbackWanted = true
             enterStartupPhase()
-            _uiState.update { it.copy(playerState = PlayerState.Ready, isBuffering = true) }
+            // 不起播的重播直接落成暂停态：数据就绪后不会有 onPlay 来收转圈，暂停态才收得掉
+            _uiState.update {
+                it.copy(
+                    playerState = if (startPlayback) PlayerState.Ready else PlayerState.Paused,
+                    isBuffering = true,
+                )
+            }
             player.pause()
             player.setVideoEnhance(urls.videoEnhance)
             applyMediaHeaders(player)
             player.playUrl(urls.videoUrl, urls.audioUrl)
             player.prepare()
             if (position > 0) player.seekTo(position)
-            player.start()
+            if (startPlayback) player.start() else player.pause()
         }
 
         /**
@@ -1379,12 +1419,16 @@ class PlayerViewModel
             val codecName = next.codec.displayName
             _uiEffect.emit(PlayerUiEffect.ShowToast("当前编码不受支持，正在回退到 $qualityName · $codecName"))
 
+            // 解析地址可能挂起（自动选源要测速）：期间切集、重试或手动换档都会让代次变化，
+            // 过期的回退不能再拿旧视频的地址重播
+            val generation = profileGeneration
             val urls = resolveMediaUrls(next.quality, next.codec, current.audio)
             val player =
                 videoPlayer ?: run {
                     failPlayback("播放器未初始化")
                     return
                 }
+            if (generation != profileGeneration) return
             if (urls == null) {
                 failPlayback("视频源解析失败")
                 return
@@ -1401,7 +1445,7 @@ class PlayerViewModel
                     availableVideoCodec = codecsFor(next.quality),
                 )
             }
-            replayMedia(urls, position)
+            replayMedia(urls, position, startPlayback = playbackWanted)
         }
 
         /**
@@ -1426,7 +1470,10 @@ class PlayerViewModel
                     failPlayback("播放器未初始化")
                     return
                 }
+            // 同 [handleDecodeUnsupported]：解析期间切集或换档，过期的回退作废
+            val generation = profileGeneration
             val urls = resolveMediaUrls(current.qualityId, current.videoCodec, next)
+            if (generation != profileGeneration) return
             if (urls == null) {
                 failPlayback("视频源解析失败")
                 return
@@ -1439,7 +1486,7 @@ class PlayerViewModel
                     mediaProfileState = it.mediaProfileState.copy(audio = next),
                 )
             }
-            replayMedia(urls, position)
+            replayMedia(urls, position, startPlayback = playbackWanted)
         }
 
         /**
@@ -2128,10 +2175,11 @@ class PlayerViewModel
             viewModelScope.launch {
                 _uiEffect.emit(PlayerUiEffect.ShowToast(message))
             }
-            // 换线不换轨道：沿用当前轨道的画质增强配置
+            // 换线不换轨道：沿用当前轨道的画质增强配置；暂停着的也不因为换线被拉起来
             replayMedia(
                 MediaUrls(videoUrl = videoUrl, audioUrl = audioUrl, videoEnhance = currentVideoEnhance),
                 position,
+                startPlayback = playbackWanted,
             )
             return true
         }

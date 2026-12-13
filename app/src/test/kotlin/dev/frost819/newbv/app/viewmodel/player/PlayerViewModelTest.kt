@@ -1722,6 +1722,9 @@ class PlayerViewModelTest {
                 video = listOf("https://cdn1.example/v.m4s", "https://cdn2.example/v.m4s"),
                 audio = listOf("https://cdn1.example/a.m4s"),
             )
+            // 正在看的时候线路报错：换线后要接着播。落下意图时播放器记了一次 start()，先清掉再验换线
+            wantPlayback()
+            clearMocks(mockPlayer, answers = false, recordedCalls = true)
 
             getVideoPlayerListener().onError(IOException("source error"))
 
@@ -4556,6 +4559,8 @@ class PlayerViewModelTest {
             // 出错后播放器的位置已经不可靠；进度条记着出错时的位置
             every { mockPlayer.currentPosition } returns 0L
             setSeekerTime(120_000L)
+            // 播放器里装的就是这个视频，它的进度才是有效的续播点
+            setLoadedVideo(aid = 1L, cid = 2L)
             stubApiSpecificStreams()
             updateUiState { it.copy(aid = 1L, cid = 2L, playerState = PlayerState.Error("线路异常")) }
 
@@ -4689,4 +4694,203 @@ class PlayerViewModelTest {
         val state = field.get(viewModel) as MutableStateFlow<SeekerState>
         state.value = state.value.copy(currentTime = timeMs)
     }
+
+    /** 直接改写进度条记录的总时长（毫秒）。 */
+    private fun setSeekerDuration(durationMs: Long) {
+        val field = PlayerViewModel::class.java.getDeclaredField("_seekerState")
+        field.isAccessible = true
+        @Suppress("UNCHECKED_CAST")
+        val state = field.get(viewModel) as MutableStateFlow<SeekerState>
+        state.value = state.value.copy(totalDuration = durationMs)
+    }
+
+    /** 直接改写「播放器当前装载的视频」。 */
+    private fun setLoadedVideo(
+        aid: Long,
+        cid: Long,
+    ) {
+        val field = PlayerViewModel::class.java.getDeclaredField("loadedVideo")
+        field.isAccessible = true
+        field.set(viewModel, aid to cid)
+    }
+
+    // ── 回退与重试沿用播放意图 ────────────────────────────────
+
+    @Test
+    fun `onError CDN fallback keeps the video paused when the user paused before the error`() =
+        runTest(testDispatcher) {
+            setVideoPlayer(mockPlayer)
+            every { mockPlayer.currentPosition } returns 5000L
+            setCdnCandidates(
+                video = listOf("https://cdn1.example/v.m4s", "https://cdn2.example/v.m4s"),
+                audio = listOf("https://cdn1.example/a.m4s"),
+            )
+
+            // Given: 用户先暂停了，之后线路报错
+            viewModel.pausePlayback()
+
+            // When
+            getVideoPlayerListener().onError(IOException("source error"))
+
+            // Then: 线照样换，但不能把用户暂停的视频拉起来
+            verify { mockPlayer.playUrl("https://cdn2.example/v.m4s", "https://cdn1.example/a.m4s") }
+            verify { mockPlayer.prepare() }
+            verify(exactly = 0) { mockPlayer.start() }
+            assertThat(viewModel.wantsPlayback).isFalse()
+            assertThat(viewModel.uiState.value.playerState).isEqualTo(PlayerState.Paused)
+        }
+
+    @Test
+    fun `decode fallback is dropped when the user switches episode while it resolves urls`() =
+        runPlayerTest {
+            setVideoPlayer(mockPlayer)
+            every { mockPlayer.currentPosition } returns 1000L
+            every { Prefs.autoSelectCdn } returns true
+            setPlayData(
+                PlayData(
+                    dashVideos =
+                        listOf(
+                            dashVideo(120, 7, "avc1.640034", 2160, 3840),
+                            dashVideo(120, 12, "hev1.1.6.L153.90", 2160, 3840),
+                        ),
+                    dashAudios = emptyList(),
+                ),
+            )
+            updateUiState {
+                it.copy(
+                    aid = 1L,
+                    cid = 11L,
+                    mediaProfileState =
+                        MediaProfileState(
+                            qualityId = 120,
+                            videoCodec = VideoCodec.AVC,
+                            audio = Audio.A192K,
+                        ),
+                )
+            }
+            every { videoCapabilityProvider.isDecodable(match { it.codec == VideoCodec.AVC }) } returns false
+            every { videoCapabilityProvider.isDecodable(match { it.codec == VideoCodec.HEVC }) } returns true
+            // Given: 回退解析新地址要等测速，卡在这一步
+            val ranking = CompletableDeferred<List<String>>()
+            coEvery { cdnSelector.rank(any()) } coAnswers { ranking.await() }
+            coEvery { videoPlayRepository.getPlayData(any(), any(), any()) } coAnswers {
+                delay(Long.MAX_VALUE)
+                error("unreachable")
+            }
+
+            getVideoPlayerListener().onVideoDecodeUnsupported()
+            runCurrent()
+
+            // When: 用户切到了第二集，回退这才解析完
+            viewModel.playNewVideo(VideoListItem(aid = 2L, cid = 22L, title = "第二集"))
+            runCurrent()
+            ranking.complete(listOf("https://cdn.example/v.m4s"))
+            advanceUntilIdle()
+
+            // Then: 旧视频的地址不能拿出来重播，否则刚切过去的新视频被顶掉
+            verify(exactly = 0) { mockPlayer.playUrl(any(), any()) }
+        }
+
+    @Test
+    fun `quality change keeps a paused video paused`() =
+        runTest(testDispatcher) {
+            setVideoPlayer(mockPlayer)
+            every { mockPlayer.currentPosition } returns 42_000L
+            setPlayData(
+                PlayData(
+                    dashVideos = listOf(dashVideo(120, 7, "avc1.640034", 2160, 3840)),
+                    dashAudios = listOf(dashAudio(30280)),
+                ),
+            )
+            // Given: 暂停着打开菜单换画质
+            viewModel.pausePlayback()
+
+            // When
+            viewModel.updateMediaProfile(MediaProfileSettingAction.SetQuality(120))
+            advanceUntilIdle()
+
+            // Then: 换完还停在暂停
+            verify { mockPlayer.playUrl(any(), any()) }
+            verify(exactly = 0) { mockPlayer.start() }
+            assertThat(viewModel.uiState.value.playerState).isEqualTo(PlayerState.Paused)
+        }
+
+    @Test
+    fun `retry after a failed episode switch does not resume from the previous episode`() =
+        runTest(testDispatcher) {
+            setVideoPlayer(mockPlayer)
+            every { mockPlayer.currentPosition } returns 300_000L
+            setLoadedVideo(aid = 1L, cid = 11L)
+            setSeekerTime(300_000L)
+            // Given: 已经切到第二集，新地址还没解析出来就失败了
+            updateUiState { it.copy(aid = 2L, cid = 22L) }
+            coEvery { videoPlayRepository.getPlayData(any(), any(), any()) } coAnswers {
+                delay(Long.MAX_VALUE)
+                error("unreachable")
+            }
+
+            // When
+            viewModel.retryPlayback()
+            runCurrent()
+
+            // Then: 5 分钟是上一集的进度，不能当成第二集的续播点
+            assertThat(viewModel.uiState.value.lastPlayed).isEqualTo(0)
+        }
+
+    @Test
+    fun `retry keeps the position when the player holds the current video`() =
+        runTest(testDispatcher) {
+            setVideoPlayer(mockPlayer)
+            every { mockPlayer.currentPosition } returns 300_000L
+            setLoadedVideo(aid = 1L, cid = 11L)
+            setSeekerTime(290_000L)
+            updateUiState { it.copy(aid = 1L, cid = 11L) }
+            coEvery { videoPlayRepository.getPlayData(any(), any(), any()) } coAnswers {
+                delay(Long.MAX_VALUE)
+                error("unreachable")
+            }
+
+            viewModel.retryPlayback()
+            runCurrent()
+
+            // 历史接口和 UiState 以秒保存进度
+            assertThat(viewModel.uiState.value.lastPlayed).isEqualTo(300)
+        }
+
+    @Test
+    fun `play key after the video ended replays from the start`() =
+        runTest(testDispatcher) {
+            setVideoPlayer(mockPlayer)
+            every { mockPlayer.isPlaying } returns false
+            // Given: 播放结束（ActionAfterPlay.Pause，或取消连播之后）
+            getVideoPlayerListener().onEnd()
+            assertThat(viewModel.uiState.value.playerState).isEqualTo(PlayerState.Ended)
+
+            // When
+            viewModel.togglePlayPause()
+
+            // Then: 播完的播放器停在末尾，要先回到开头才播得动
+            verifyOrder {
+                mockPlayer.seekTo(0)
+                mockPlayer.start()
+            }
+            assertThat(viewModel.wantsPlayback).isTrue()
+        }
+
+    @Test
+    fun `playNewVideo resets the seeker so left right cannot seek on the previous timeline`() =
+        runTest(testDispatcher) {
+            setSeekerTime(300_000L)
+            setSeekerDuration(600_000L)
+            coEvery { videoPlayRepository.getPlayData(any(), any(), any()) } coAnswers {
+                delay(Long.MAX_VALUE)
+                error("unreachable")
+            }
+
+            viewModel.playNewVideo(VideoListItem(aid = 2L, cid = 22L, title = "第二集"))
+            runCurrent()
+
+            assertThat(viewModel.seekerState.value.currentTime).isEqualTo(0L)
+            assertThat(viewModel.seekerState.value.totalDuration).isEqualTo(0L)
+        }
 }
