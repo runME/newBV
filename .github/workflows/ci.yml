@@ -20,8 +20,8 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  verify:
-    name: Lint & Unit Test
+  static:
+    name: Lint & Static analysis
     runs-on: ubuntu-latest
     timeout-minutes: 45
 
@@ -48,6 +48,49 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
+      # Android Lint 查的是 ktlint / detekt 查不到的那一类：minSdk 21 下调用高版本 API
+      # （NewApi）、Media3 的 UnstableApi 未 OptIn 等。单元测试只编译 debug 变体，
+      # 这些问题以前要到发版构建时才第一次暴露。
+      - name: Static analysis (ktlint + detekt + Android Lint)
+        run: ./gradlew ktlintCheck detekt lint
+
+      - name: Upload reports
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-static-reports
+          path: |
+            **/build/reports/ktlint/**
+            **/build/reports/detekt/**
+            **/build/reports/lint-results-*.html
+            **/build/reports/lint-results-*.xml
+          retention-days: 7
+
+  unit-test:
+    name: Unit test & coverage
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: 'platform-tools platforms;android-36 build-tools;36.0.0'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
       # Robolectric 会按需下载 android-all-instrumented（每个 SDK 约 100MB），缓存下来
       - name: Cache Robolectric runtime jars
         uses: actions/cache@v4
@@ -56,20 +99,67 @@ jobs:
           key: robolectric-${{ runner.os }}-${{ hashFiles('**/robolectric.properties', 'gradle/libs.versions.toml') }}
           restore-keys: robolectric-${{ runner.os }}-
 
-      - name: Static analysis (ktlint + detekt)
-        run: ./gradlew ktlintCheck detekt
+      - name: Unit tests with coverage
+        run: ./gradlew test jacocoAggregatedReport
 
-      - name: Unit tests
-        run: ./gradlew test
+      # 低于目标只告警、不阻断（AGENTS.md §5.5.3）；表格写进 Step Summary
+      - name: Coverage vs targets
+        run: python3 .github/scripts/coverage_summary.py build/reports/jacoco/jacocoAggregatedReport/jacocoAggregatedReport.xml "$GITHUB_STEP_SUMMARY"
 
       - name: Upload reports
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: ci-reports
+          name: ci-test-reports
           path: |
             **/build/reports/tests/**
             **/build/test-results/**
-            **/build/reports/ktlint/**
-            **/build/reports/detekt/**
           retention-days: 7
+
+      - name: Upload coverage report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-report
+          path: build/reports/jacoco/jacocoAggregatedReport/html
+          retention-days: 14
+
+  minified-build:
+    name: Minified build
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: 'platform-tools platforms;android-36 build-tools;36.0.0'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      # 单元测试只编译 debug 变体。混淆、内联、裁剪之后才暴露的问题（反射、序列化、被优化掉的
+      # when 分支、Baseline Profile 规则）以前要等打 tag 跑 release.yml 时才第一次编译发现。
+      # preview 与 release 走同一套 R8 和资源压缩，签 debug 签名，不需要任何 secret。
+      - name: Build minified APK (preview)
+        run: ./gradlew assemblePreview
+
+      # 这个包用的是 CI 机器上临时生成的 debug 签名，和本机的 debug 签名不同，
+      # 覆盖安装会因签名不一致失败：只用来确认构建能过，不作为可安装产物发布
+      - name: Check APK
+        run: |
+          APK=$(ls app/build/outputs/apk/preview/*.apk | head -n 1)
+          echo "built: $APK ($(stat -c%s "$APK") bytes)"
+          unzip -l "$APK" | grep -E 'assets/dexopt/baseline\.prof' \
+            || { echo "::error::APK 里没有 Baseline Profile（assets/dexopt/baseline.prof）"; exit 1; }
