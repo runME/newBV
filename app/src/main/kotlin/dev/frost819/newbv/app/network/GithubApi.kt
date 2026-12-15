@@ -1,8 +1,10 @@
 package dev.frost819.newbv.app.network
 
+import dev.frost819.newbv.BuildConfig
 import dev.frost819.newbv.app.network.entity.GithubRelease
 import dev.frost819.newbv.biliapi.http.util.useSharedBiliClient
 import dev.frost819.newbv.core.log.Loggers
+import dev.frost819.newbv.core.util.onFailureExceptCancellation
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.okhttp.OkHttp
 import io.ktor.client.plugins.BrowserUserAgent
@@ -24,6 +26,8 @@ import io.ktor.http.isSuccess
 import io.ktor.serialization.kotlinx.json.json
 import io.ktor.utils.io.jvm.javaio.copyTo
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
@@ -110,13 +114,26 @@ internal fun GithubRelease.Asset.apkIntegrity(): ApkIntegrity =
  * @param integrity 取自 GitHub API 的长度与摘要
  * @return 不一致的原因；通过时为 null
  */
-internal fun File.verifyApkIntegrity(integrity: ApkIntegrity): String? {
-    if (!isApkLike()) return "内容不是 APK"
-    if (integrity.expectedSize > 0 && length() != integrity.expectedSize) {
-        return "长度不符：实际 ${length()} 字节，应为 ${integrity.expectedSize} 字节"
+internal fun File.verifyApkIntegrity(integrity: ApkIntegrity): String? =
+    verifyIntegrity(this, integrity, requireApkLike = true)
+
+/**
+ * 校验已下载文件与 GitHub API 给的长度 / 摘要是否一致；[requireApkLike] 时还要求内容是 APK。
+ *
+ * @param integrity 取自 GitHub API 的长度与摘要
+ * @return 不一致的原因；通过时为 null
+ */
+internal fun verifyIntegrity(
+    file: File,
+    integrity: ApkIntegrity,
+    requireApkLike: Boolean,
+): String? {
+    if (requireApkLike && !file.isApkLike()) return "内容不是 APK"
+    if (integrity.expectedSize > 0 && file.length() != integrity.expectedSize) {
+        return "长度不符：实际 ${file.length()} 字节，应为 ${integrity.expectedSize} 字节"
     }
     val expected = integrity.expectedSha256 ?: return null
-    val actual = sha256Hex()
+    val actual = file.sha256Hex()
     return if (actual == expected) null else "SHA-256 不符：实际 $actual"
 }
 
@@ -225,13 +242,16 @@ object GithubApi {
      *
      * @param release Release 信息。
      * @param file 目标文件路径。
-     * @param onProgress 下载进度回调（已下载字节, 总字节）。
+     * @param onProgress 下载进度回调（已下载字节, 总字节)。
+     * @param installedApk 当前安装的 APK（`applicationInfo.sourceDir`）：给得到且 Release 里有对应 `.bsdiff` 时
+     * 先走差量下载（见 [downloadUpdateByDelta]），差量路径上任何一步失败都回退到整包
      * @throws IllegalStateException 所有下载源都失败，或没有可用的 APK 附件
      */
     suspend fun downloadUpdate(
         release: GithubRelease,
         file: File,
         onProgress: (downloaded: Long, total: Long) -> Unit = { _, _ -> },
+        installedApk: File? = null,
     ) {
         // 与版本检查取同一个附件，保证下载的就是检查时比较过的那个包
         val asset =
@@ -239,13 +259,89 @@ object GithubApi {
                 ?: throw IllegalStateException("Didn't find download url")
         val integrity = asset.apkIntegrity()
 
+        if (installedApk != null) {
+            val byDelta =
+                runCatching {
+                    downloadUpdateByDelta(release, installedApk, file, integrity, onProgress)
+                }.onFailureExceptCancellation { error ->
+                    logger.warn(error) { "差量更新失败，回退整包下载" }
+                }.isSuccess
+            if (byDelta) return
+        }
+
+        downloadAssetWithFallback(asset, file, integrity, requireApkLike = true, onProgress = onProgress)
+    }
+
+    /**
+     * 差量更新：下载 Release 里对应的 `.bsdiff`，套在当前安装的 APK 上得到新 APK。
+     *
+     * 成功的条件很严：差量包按 GitHub 给的长度 / SHA-256 校验通过；套出来的新 APK 再按正式 APK 附件的
+     * 长度 / SHA-256 校验（见 [verifyApkIntegrity]）。任何一步不满足都抛异常，由 [downloadUpdate] 回退整包。
+     * 旧 APK 读的是 `applicationInfo.sourceDir`，系统保证应用对自身 APK 可读，不需要额外权限。
+     *
+     * @param installedApk 当前安装的 APK
+     * @param file 目标文件，合成的新包写在这里
+     * @param integrity 正式 APK 附件的长度与摘要
+     * @param onProgress 差量包的下载进度
+     * @throws IllegalStateException Release 没有给当前版本提供差量包
+     */
+    private suspend fun downloadUpdateByDelta(
+        release: GithubRelease,
+        installedApk: File,
+        file: File,
+        integrity: ApkIntegrity,
+        onProgress: (downloaded: Long, total: Long) -> Unit,
+    ) {
+        val installedVersionCode = BuildConfig.VERSION_CODE
+        val delta =
+            release.releaseDelta(installedVersionCode)
+                ?: throw IllegalStateException("Release 没有从 $installedVersionCode 出发的差量包")
+        check(installedApk.isFile && installedApk.canRead()) { "当前安装的 APK 不可读：$installedApk" }
+
+        val deltaFile = File(file.parentFile, file.name + ".bsdiff")
+        try {
+            downloadAssetWithFallback(
+                delta,
+                deltaFile,
+                delta.apkIntegrity(),
+                requireApkLike = false,
+                onProgress = onProgress,
+            )
+            // 合成是 CPU 活：8 MB 的包逐字节加法，放到 Default 线程
+            val patched =
+                withContext(Dispatchers.Default) {
+                    Bspatch.apply(installedApk.readBytes(), deltaFile.readBytes())
+                }
+            file.writeBytes(patched)
+            file.verifyApkIntegrity(integrity)?.let { reason ->
+                error("差量合成的新包校验未通过：$reason")
+            }
+            logger.info { "差量更新成功：差量 ${deltaFile.length()} 字节 → 新包 ${file.length()} 字节" }
+        } finally {
+            deltaFile.delete()
+        }
+    }
+
+    /**
+     * 按 [buildDownloadUrls] 的顺序依次尝试镜像下载一个附件并校验。
+     *
+     * @param requireApkLike 是否要求内容是 APK（差量包不是，只核长度与摘要）
+     * @throws IllegalStateException 所有下载源都失败
+     */
+    private suspend fun downloadAssetWithFallback(
+        asset: GithubRelease.Asset,
+        file: File,
+        integrity: ApkIntegrity,
+        requireApkLike: Boolean,
+        onProgress: (downloaded: Long, total: Long) -> Unit,
+    ) {
         var lastError: Throwable? = null
         for (url in buildDownloadUrls(asset.browserDownloadUrl)) {
             logger.info { "下载更新：${downloadSourceLabel(url)} $url" }
             try {
                 downloadFrom(url, file, onProgress)
                 // 镜像站能返回任意内容：长度和摘要都只信 GitHub API 给的
-                file.verifyApkIntegrity(integrity)?.let { reason ->
+                verifyIntegrity(file, integrity, requireApkLike)?.let { reason ->
                     error("更新包校验未通过：$reason")
                 }
                 val digestNote = if (integrity.expectedSha256 != null) "SHA-256 一致" else "无摘要，只核对了长度"

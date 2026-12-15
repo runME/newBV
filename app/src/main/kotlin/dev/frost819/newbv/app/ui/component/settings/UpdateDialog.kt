@@ -37,6 +37,7 @@ import androidx.tv.material3.Text
 import dev.frost819.newbv.BuildConfig
 import dev.frost819.newbv.app.network.GithubApi
 import dev.frost819.newbv.app.network.entity.GithubRelease
+import dev.frost819.newbv.app.network.installedApkFile
 import dev.frost819.newbv.app.network.releaseApk
 import dev.frost819.newbv.app.network.releaseApkVersionCode
 import dev.frost819.newbv.app.ui.component.ScrollableText
@@ -214,6 +215,9 @@ fun UpdateDialog(
                     GithubApi.downloadUpdate(
                         release = release,
                         file = tempFile,
+                        // Release 里有从当前版本出发的 .bsdiff 时先走差量（通常只有整包的 5%–15%），
+                        // 失败自动回退整包；拿不到已安装 APK 时直接整包
+                        installedApk = context.installedApkFile(),
                         onProgress = { downloaded, total ->
                             bytesSentTotal = downloaded
                             contentLength = total

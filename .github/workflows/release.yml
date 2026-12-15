@@ -81,6 +81,33 @@ jobs:
           echo "versionCode=$(jq -r '.elements[0].versionCode' "$META")" >> "$GITHUB_ENV"
           echo "versionName=$(jq -r '.elements[0].versionName' "$META")" >> "$GITHUB_ENV"
 
+      # 差量包：已装着上一个版本的用户只下整包 5%–15% 的流量（bsdiff）。客户端按文件名
+      # `newBV_<旧 versionCode>_to_<新 versionCode>.bsdiff` 找（GithubReleaseExt.releaseDelta），
+      # 合成后再按整包的 SHA-256 校验。首发 / 拿不到上一个 APK / bsdiff 失败都跳过，客户端自动走整包
+      - name: Build bsdiff delta against the previous release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          APK=$(ls app/build/outputs/apk/release/newBV_*_release.apk | head -n 1)
+          PREV_TAG=$(git tag --sort=-v:refname | grep -vxF "$TAG" | head -n 1 || true)
+          if [ -z "$PREV_TAG" ]; then echo "::notice::没有上一个 tag，跳过差量包"; exit 0; fi
+          mkdir -p /tmp/prev
+          if ! gh release download "$PREV_TAG" -p '*_release.apk' -D /tmp/prev; then
+            echo "::warning::下载不到 $PREV_TAG 的 APK，跳过差量包"; exit 0
+          fi
+          PREV_APK=$(ls /tmp/prev/*_release.apk | head -n 1)
+          OLD_VC=$(basename "$PREV_APK" | cut -d_ -f2)
+          NEW_VC=$(basename "$APK" | cut -d_ -f2)
+          if ! [[ "$OLD_VC" =~ ^[0-9]+$ && "$NEW_VC" =~ ^[0-9]+$ ]]; then
+            echo "::warning::文件名里的 versionCode 不是数字（$OLD_VC / $NEW_VC），跳过差量包"; exit 0
+          fi
+          sudo apt-get install -y bsdiff
+          DELTA="app/build/outputs/apk/release/newBV_${OLD_VC}_to_${NEW_VC}.bsdiff"
+          bsdiff "$PREV_APK" "$APK" "$DELTA"
+          echo "delta: $(basename "$DELTA") $(stat -c%s "$DELTA") bytes（整包 $(stat -c%s "$APK") bytes）"
+
       # WORKER_ADMIN_TOKEN 为 Worker 管理端 ADMIN_TOKEN；APK 内使用的是 CRASH_REPORT_TOKEN
       - name: Upload mapping to crash backend
         env:
@@ -112,6 +139,7 @@ jobs:
         with:
           files: |
             app/build/outputs/apk/release/newBV_${{ env.versionCode }}_${{ env.versionName }}_release.apk
+            app/build/outputs/apk/release/newBV_*_to_*.bsdiff
           tag_name: ${{ github.ref_name }}
           name: newBV ${{ env.versionName }}
           body_path: release_body.md

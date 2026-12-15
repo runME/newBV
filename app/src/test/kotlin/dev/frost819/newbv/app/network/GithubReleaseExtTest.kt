@@ -72,4 +72,56 @@ class GithubReleaseExtTest {
         assertThat(release("newBV_release.apk").releaseApkVersionCode()).isNull()
         assertThat(release("newBV_beta_release.apk").releaseApkVersionCode()).isNull()
     }
+
+    // ===== 差量包附件 =====
+
+    @Test
+    fun `picks the bsdiff that starts from the installed version and targets the release`() {
+        val release =
+            release(
+                "newBV_230_to_232.bsdiff",
+                "newBV_231_to_232.bsdiff",
+                "newBV_231_to_233.bsdiff",
+                "newBV_232_1.2.2.r232.dd6a8f5e_release.apk",
+            )
+
+        assertThat(release.releaseDelta(231)?.name).isEqualTo("newBV_231_to_232.bsdiff")
+        assertThat(release.releaseDelta(230)?.name).isEqualTo("newBV_230_to_232.bsdiff")
+    }
+
+    @Test
+    fun `returns null when no delta matches the installed version`() {
+        val release = release("newBV_231_to_232.bsdiff", "newBV_232_1.2.2.r232.dd6a8f5e_release.apk")
+
+        assertThat(release.releaseDelta(229)).isNull()
+    }
+
+    @Test
+    fun `a delta targeting another release is ignored`() {
+        // 旧版本号对得上，新版本号不是这个 Release 的 APK：Release 一定是被改过或拼错了
+        val release = release("newBV_231_to_233.bsdiff", "newBV_232_1.2.2.r232.dd6a8f5e_release.apk")
+
+        assertThat(release.releaseDelta(231)).isNull()
+    }
+
+    @Test
+    fun `delta assets are never mistaken for the release apk`() {
+        val release = release("newBV_231_to_232.bsdiff")
+
+        assertThat(release.releaseApk()).isNull()
+        assertThat(release.releaseApkVersionCode()).isNull()
+    }
+
+    @Test
+    fun `oddly named deltas are ignored`() {
+        val release =
+            release(
+                "newBV_x_to_232.bsdiff",
+                "newBV_231_to_232.bsdiff.zip",
+                "newBV_231_to_232_release.bsdiff",
+                "newBV_232_1.2.2.r232.dd6a8f5e_release.apk",
+            )
+
+        assertThat(release.releaseDelta(231)).isNull()
+    }
 }
