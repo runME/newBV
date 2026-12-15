@@ -17,8 +17,11 @@
 | [`docs/agents/testing.md`](docs/agents/testing.md) | §5 测试规范（全文）、§11.5 测试踩坑、§11.9 bili-api 集成测试与单元测试分离 | 写测试、跑测试、测试挂了 |
 | [`docs/agents/patterns.md`](docs/agents/patterns.md) | §8 常见模式参考 | 写 ViewModel / Repository |
 | [`docs/agents/pitfalls/ui.md`](docs/agents/pitfalls/ui.md) | §11.1 Android TV 适配、§11.2 Compose TV 焦点管理、§11.3 StateFlow 与 Compose、§11.11 TV Material3 触屏适配、§11.14 主题与背景、§11.17 图片按显示尺寸向 CDN 请求 | 改任何界面 |
-| [`docs/agents/pitfalls/player.md`](docs/agents/pitfalls/player.md) | §11.10 播放器多 ViewModel 协调与切集时序、§11.12 直播播放器与弹幕 WebSocket、§11.16 Media3 视频效果 | 改播放器、直播、画质增强 |
-| [`docs/agents/pitfalls/danmaku.md`](docs/agents/pitfalls/danmaku.md) | §11.13 弹幕分段加载与引擎收编 | 改弹幕 |
+| [`docs/agents/pitfalls/player.md`](docs/agents/pitfalls/player.md) | §11.10 播放器多 ViewModel 协调与切集时序、§11.12 直播播放器与弹幕 WebSocket、§11.16 Media3 视频效果、§11.19 跳过片头片尾 / 定时关闭 / 长按倍速 / AI 总结 | 改播放器、直播、画质增强 |
+| [`docs/agents/pitfalls/danmaku.md`](docs/agents/pitfalls/danmaku.md) | §11.13 弹幕分段加载与引擎收编、高能进度条 | 改弹幕 |
+| [`docs/agents/pitfalls/cast.md`](docs/agents/pitfalls/cast.md) | §11.18 投屏接收端（SSDP + NVA） | 改投屏、局域网发现、`app/network/cast/` |
+| [`docs/agents/pitfalls/block.md`](docs/agents/pitfalls/block.md) | §11.21 用户黑名单与屏蔽备份 | 改屏蔽、黑名单、规则备份、`app/data/BlockRepository.kt` |
+| [`docs/agents/pitfalls/diagnostics.md`](docs/agents/pitfalls/diagnostics.md) | §11.22 诊断包一键导出 | 改诊断包（`app/.../diagnostics/`）、局域网日志页的导出 / 下载路由 |
 | [`docs/agents/pitfalls/build-and-data.md`](docs/agents/pitfalls/build-and-data.md) | §11.4 第三方库迁移注意事项、§11.6 构建与部署、§11.7 Prefs 与 DataStore | 动依赖、构建配置、数据存储 |
 
 ---
@@ -90,6 +93,8 @@ newBV/
 ```bash
 # 验证
 java -version  # 应显示 17.x
+# 注意：用更新的 JDK（如 25）跑测试时 MockK 的 mockkObject 会静默失效（见 docs/agents/testing.md §11.5.21），
+# bili-api 会一下子挂几十个用例；先 export JAVA_HOME 指向 JDK 17 再跑
 
 # 若系统无默认 Java，手动指定（示例）
 export JAVA_HOME="/path/to/jdk-17"
@@ -141,6 +146,13 @@ export http_proxy=http://127.0.0.1:7890
 
 # 依赖版本检查
 ./gradlew dependencyUpdates
+
+# 性能基准（Macrobenchmark + Gradle Managed Device，CI 的回归门禁用同一套，见 docs/agents/pitfalls/build-and-data.md §11.6.11）
+./gradlew :benchmark:pixel2api34BenchmarkReleaseAndroidTest
+./gradlew :app:generateReleaseBaselineProfile
+
+# Compose 编译器报告（类稳定性 / 重组统计）到 <模块>/build/compose-reports/
+./gradlew :app:compileDebugKotlin -PcomposeCompilerReports=true
 ```
 
 ### 2.3 测试凭证配置
@@ -309,7 +321,7 @@ dev.frost819.newbv/
 [docs/agents/testing.md](docs/agents/testing.md) 的 §5，写测试前读一遍。下面几条任何时候都不能破：
 
 - **所有新增代码必须有对应测试**，覆盖率目标 ≥ 80%（各模块目标见 §5.5.2；`./gradlew test jacocoAggregatedReport`）
-- 单元测试用 JUnit 5 + MockK + Turbine + Truth；插桩测试用 AndroidJUnit4 + Compose Test
+- 单元测试用 JUnit 5 + MockK + Turbine + Truth；插桩测试用 AndroidJUnit4 + Compose Test；纯函数（编码转换、签名、解析器）另加 Kotest 属性测试 / fuzz，坏数据不崩（docs/agents/testing.md §5.6）
 - 测试命名用反引号描述行为，结构按 Given / When / Then；每个测试相互独立，`@BeforeEach` 初始化，不依赖测试顺序
 - 断言用 Truth（`assertThat`）或 kotlin-test，不用 JUnit `assertEquals`；协程用 `runTest`，`StateFlow` / `SharedFlow` 用 Turbine
 - 每个公开函数至少 1 个正常 + 1 个异常 case

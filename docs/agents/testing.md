@@ -238,6 +238,38 @@ class SmallVideoCardTest {
 - 覆盖率低于目标时 PR 标记警告（不强制阻断，但需说明原因）
 - 插桩测试在 CI 上用模拟器运行（可选，本地开发必须跑）
 
+### 5.6 属性测试与模糊测试
+
+纯函数（编码转换、签名、解析器）除了手写用例，还要用 Kotest 的属性测试跑一批随机输入，断言的是**不变量**和**坏数据不崩**。依赖：`io.kotest:kotest-property`（`libs.kotest.property`），`forAll` 是挂起函数，用例写在 `runTest { }` 里。
+
+```kotlin
+@Test
+fun `av2bv then bv2av round-trips any aid below 2 to the 51st`() {
+    runTest {
+        forAll(Arb.long(1L until MAX_AID)) { aid ->
+            AvBvConverter.bv2av(AvBvConverter.av2bv(aid)) == aid
+        }
+    }
+}
+```
+
+写法上的坑（Kotest 6.2）：
+
+- `Arb.int` / `Arb.long` / `Arb.string` / `Arb.byteArray` / `Arb.map` / `Arb.list` / `Arb.bind` 都是扩展函数，必须 `import io.kotest.property.arbitrary.*`，否则报未解析引用
+- `Arb.byteArray(lengthArb, Arb.byte())`：第一个参数是长度生成器，第二个是元素生成器；`Arb.byteArray(range)` 这种写法不存在
+- 不加 `runTest` 直接调 `forAll` 编译不过（它是 `suspend`）
+
+已有的几组：
+
+| 被测对象 | 文件 | 断言 |
+|---|---|---|
+| BV/AV 互转 | `bili-api` `util/AvBvConverterTest` 末尾「属性测试」一组 | 任意 `< 2^51` 的 aid 往返不变、输出总是合法 bvid、不同 aid 不碰撞；base58 字母表之外的 `bv2av` 不抛异常 |
+| Wbi 签名 | `bili-api` `http/util/ApiSignTest` | `getMixinKey` 对任意长度输入都返回 32 位；`wbiRid` 对任意参数表都是 32 位十六进制 |
+| 弹幕 protobuf / seg.so | `bili-api` `http/entity/danmaku/DanmakuSegFuzzTest` | 任意字节串喂给 `DanmakuData.fromString` 不抛异常（解析不了返回 null，调用方 `?.let`）；`zlibDecompress` 对坏数据抛明确异常，Inflater 在 `finally` 里 `end()` |
+| 字幕解析 | `bili-subtitle` `SubtitleFuzzTest` | 任意文本喂给 `fromSrtString` 不抛异常（空串给空列表）；合法 SRT 的往返不变量 |
+
+与 §11.9 一样：这些用例不碰网络，跑在普通 `./gradlew test` 里。
+
 ---
 
 ### 11.5 测试踩坑
@@ -501,3 +533,7 @@ companion object {
     }
 }
 ```
+
+#### 11.5.21 必须用 JDK 17 跑测试：JDK 25 下 MockK 的对象 mock 静默失效
+
+项目锁定 JDK 17，但机器上默认的 `java` 可能是更新的 LTS（Mac 上 Homebrew 装的 OpenJDK 25）。用它跑 `./gradlew test` 时 **`mockkObject` 完全不生效**：`every { Prefs.xxx } returns …` 没有异常，读到的却是真实 DataStore 的值，`bili-api` 一下子挂 74 个用例，错误信息五花八门（找不到 `local.properties`、NPE、断言值不对），根本不像同一个原因。**跑任何测试前先 `export JAVA_HOME=<JDK 17 路径>`**（`java -version` 要看到 17.x），别去逐个修用例。

@@ -40,6 +40,10 @@ SingletonImageLoader.setSafe(imageLoader)
 - 这些字段在主线程写、在 OkHttp / gRPC 的请求线程读，必须 `@Volatile`，否则请求线程可能一直读到旧值
 - `HttpClient` 这类懒加载的单例用 `by lazy` 创建：手写的「为空就创建」在预热线程与首个请求并发时会各建一个实例，输家的连接池和线程一直留到进程结束
 
+#### 11.4.5 androidx.tv 的稳定版要 minSdk 23，升不升是产品决策
+
+2026-05 发布的 `androidx.tv:tv-material` 1.1.0 与 `tv-foundation` 1.0.0 声明 minSdk 23，并且依赖 Compose 1.10.3（Compose 1.10 起 minSdk 23）；minSdk 就是在 tv-material 1.1.0-beta01 抬上去的，1.0.1 与 1.1.0-alpha01 仍是 21。项目停在 `compose-tv = 1.1.0-alpha01` / `compose-tv-foundation = 1.0.0-alpha12`（§11.6.9 的上限）。已废弃的 `TvLazy*` 系列（alpha11 起）项目里一处都没在用，早就迁到了 Compose Foundation 的 lazy 布局，所以「迁移 TvLazy」这条没有工作量；剩下的只是版本号，而版本号卡在 minSdk 上。要升只有两条路：抬 minSdk 到 23（放弃 Android 5 / 6 设备），或退到 tv-material 1.0.1。两者都要用户拍板，别顺手改。
+
 ---
 
 ### 11.6 构建与部署
@@ -151,6 +155,46 @@ manifest 合并器（`processDebugMainManifest`）一次只报第一个 minSdk �
 - 经输入系统注入按键（`UiAutomation.injectInputEvent`）不要用 `sync=true`：焦点落不到任何窗口时事件永远收不到「已处理」，测试线程会卡到 keyDispatchingTimedOut。
 - 插桩测试方法名不能带空格：minSdk 21 对应的旧 DEX 格式不允许，D8 会报 `Space characters in SimpleName`。用下划线；单测跑在 JVM 上不受此限。
 
+#### 11.6.11 性能回归门禁：benchmark 模块 + Gradle Managed Device
+
+`:benchmark` 是 `com.android.test` 模块（Macrobenchmark 1.5.0），被测项目是 `:app`，跑在 Gradle Managed Device `pixel2api34`（Pixel 2 / API 34 / aosp 镜像）上。CI 的 `benchmark` job 跑完把结果交给 `.github/scripts/benchmark_gate.py` 与 `.github/benchmark-baseline.json` 比对，超容差（25%）就红；PR 打 `skip-benchmark` 标签可以跳过。
+
+```bash
+# 本地跑（Apple Silicon 可以，镜像会自动下载到 ~/.android/avd/gradle-managed/）
+./gradlew :benchmark:pixel2api34BenchmarkReleaseAndroidTest
+# 只跑一个类
+./gradlew :benchmark:pixel2api34BenchmarkReleaseAndroidTest \
+  -Pandroid.testInstrumentationRunnerArguments.class=dev.frost819.newbv.benchmark.ScrollBenchmark
+# Baseline Profile（CI 每周一在托管设备上重新生成，开 PR；见 regenerate.yml）
+./gradlew :app:generateReleaseBaselineProfile
+# 本地跑门禁脚本
+python3 .github/scripts/benchmark_gate.py <结果目录> .github/benchmark-baseline.json --summary /tmp/summary.md
+```
+
+- **任务名**：Macrobenchmark 是 `:benchmark:<设备名>Benchmark<被测变体>AndroidTest`，Baseline Profile 是 `:benchmark:<设备名>NonMinified<被测变体>AndroidTest`；被测变体是 `release`（没建 `benchmark` 构建类型，它会和没签名的 `release` 配对）。`app/build.gradle.kts` 用 `beforeVariants` 关掉了 `nonMinifiedPreview` / `benchmarkPreview` 这两个合成变体
+- **baselineprofile 插件的 DSL 两边不一样**：消费端（`app`）是 `baselineProfile { from(project(":benchmark")); saveInSrc = true; automaticGenerationDuringBuild = false; filter { include("release") } }`，生产端（`benchmark`）只有 `managedDevices += "pixel2api34"` 和 `useConnectedDevices = false`。AGP 9.1 的 GMD DSL 是 `testOptions.managedDevices.localDevices { create("pixel2api34") { … } }`
+- **托管模拟器上 Perfetto 没数据**：`FrameTimingMetric`、`TraceSectionMetric` 在 GMD 上跑出来全是 0（aosp 镜像不出 atrace / FrameTimeline），别用。滚动基准改成每个迭代 `dumpsys gfxinfo reset` → 滚 12 次 → 把 `dumpsys gfxinfo` 原文存到 `additionalTestOutputDir`（`homeFeedScroll_iterNNN_gfxinfo.txt`），门禁脚本从里面读 jankyFramePercent / P50 / P90 / P95
+- **模拟器要压掉 benchmark 的报错**：runner 参数 `androidx.benchmark.suppressErrors=EMULATOR`
+- **`StartupTimingMetric` 会在 measure 块前杀进程**：Activity 必须在 measure 块里 `startActivityAndWait`，放到 `setupBlock` 里会报 "Unable to read any metrics"。`metrics` 不能为空（`IllegalArgumentException`），`warmupIterations` 这个参数 1.5 没有，用 `iterations` + `CompilationMode` 控制；`BaselineProfileMode` 是顶层常量，`UiDevice.pressDPadDown()` 的 P 是大写
+- **门禁指标**：`coldStartupWithProfile/timeToInitialDisplayMs` 与 `homeFeedScroll/{jankyFramePercent,frameP50Ms,frameP90Ms,frameP95Ms}`（取各迭代中位数）；`coldStartupWithoutProfile` 只做参考不判定。基线为空时脚本只打印不判定，首次用 `workflow_dispatch` 跑 `regenerate.yml` 勾 `benchmark_baseline` 生成。托管机噪声大，容差别低于 0.2
+- **`adb forward tcp:9958` 会劫持 `CastHttpServerTest` 的默认端口**，跑测试前 `adb forward --remove-all`；手动起的模拟器和 GMD 抢端口，GMD 跑之前先关掉手动起的那个
+- **Baseline Profile 落在 `app/src/main/baseline-prof.txt`**（`saveInSrc`），CI 生成后开 PR，不直接推主干；CI 的 static job 另有一条核对 APK 里确实带了 `assets/dexopt/baseline.prof`
+
+#### 11.6.12 debug 包的诊断：LeakCanary、StrictMode、Compose 编译器报告
+
+- LeakCanary 是 `debugImplementation`（`libs.leakcanary`），装上 debug 包就在，不用配置
+- StrictMode 在 `DebugDiagnostics.installStrictMode()`（`app/.../DebugDiagnostics.kt`），`BVApplication.onCreate` 里只在 `BuildConfig.DEBUG` 时装：线程策略 `detectAll()`，VM 策略只开泄漏类检测（activity 泄漏、Closable、Sqlite、file:// 暴露），两边都**只 `penaltyLog()`**——盒子上的调试包不能因为一条磁盘读就闪退。`StrictModeTest`（插桩）核对装上之后的策略字符串
+- Compose 编译器报告：`./gradlew :app:compileDebugKotlin -PcomposeCompilerReports=true` 输出到 `app/build/compose-reports/`（`*-classes.txt` 看哪些类不稳定、`*-composables.csv` 看每个可组合项能否跳过 / 重启、`*-module.json` 给 CI 用）。各 Compose 模块（`app` / `core` / `danmaku` / `player`）的 `build.gradle.kts` 顶部各有一段同样的开关。CI 的 static job 加这个参数编译并上传 `compose-compiler-reports` 产物（存 14 天），只作排查用，不门禁
+- 这段开关**不能放进 buildSrc**：buildSrc 里依赖 KGP 会把 Kotlin Gradle 插件带到根工程的 buildscript classpath 上，和 `plugins` 块的版本声明冲突（"plugin already on the classpath with an unknown version"）
+
+#### 11.6.13 差量更新：bsdiff 包
+
+更新器（`app/.../network/GithubApi.kt` 的 `downloadUpdate`）先在 release 资产里找 `newBV_<已装 versionCode>_to_<新 versionCode>.bsdiff`（`GithubReleaseExt.kt` 的 `releaseDelta`），有就只下这个差量包，在本地用纯 Kotlin 的 BSDIFF40 实现（`Bspatch.kt`，bzip2 段走 commons-compress 的 `BZip2CompressorInputStream`，分块读、越界即 `IllegalArgumentException`）打到已装 APK（`Context.installedApkFile()`）上，得到的新 APK 按**完整包的 sha256** 校验；任何一步失败都退回完整下载。多源回退逻辑不变，只是多了一个「源」。
+
+- release workflow（`release.yml`）多了一步：`gh release download` 上一版的 APK，`apt-get install bsdiff` 后 `bsdiff` 出差量包，和完整包一起当资产发布；本机没装 `bsdiff`，这一步只在 CI 上验证过
+- 差量包自身的完整性用 `verifyIntegrity(…, requireApkLike = false)`（它不是 zip），最终以完整包的 sha256 为准
+- 坏的差量包（截断、控制块越界、校验和不符）在 `BspatchTest` 里都有用例：必须抛异常而不是产出半个 APK
+
 ---
 
 ### 11.7 Prefs 与 DataStore
@@ -220,3 +264,16 @@ val progress = if (nextExp > currentMin) {
 #### 11.7.6 App 接口的 gRPC 通道不在主线程上建
 
 `AccountRepositoryImpl.initFromPrefs` 跑在 Application 启动的主线程上，而建通道要加载 gRPC 的网络栈。冷启动由 `BVApplication` 在 IO 线程上建；登录、换号之后由 `AccountRepositoryImpl.connectChannel` 在 IO 线程上建，并且先建通道再更新账号状态——界面看到新账号时，通道已经换成新账号的。`syncToAuthRepository` 只写内存，不建通道。
+
+#### 11.7.7 登录凭证落盘加密
+
+`Prefs` 的 `sid` / `sessData` / `biliJct` / `accessToken` / `refreshToken` 用 `credential()` 委托（`data/datastore/Prefs.kt`），存取都经过 `CredentialCipher`（`data/security/CredentialCipher.kt`）：AES-256-GCM，密钥来自 AndroidKeyStore（别名 `newbv_credentials_v1`，`AndroidKeyStoreSecretKeySource`），落盘格式 `enc:v1:<base64 iv>:<base64 密文>`。账号表（Room）没动，仍是明文；范围就这五个 DataStore 字段。
+
+- **明文兼容是靠前缀判定的**：没有 `enc:v1:` 前缀的值当明文原样读回，下次写入自动变密文——升级上来的用户不用重新登录，API 21–22（没有 KeyStore 的 AES）和 KeyStore 不可用时也走这条路退化成明文。`Prefs.init` 末尾的 `migratePlaintextCredentials` 把升级前落盘的明文在启动后异步改写成密文（拿密钥要碰 KeyStore，不放在主线程的 `init` 里做）
+- **解不开的密文读成空串，不能抛**：密钥被清、备份恢复到别的设备、`enc:v1:` 后面的 base64 坏了——读凭证的地方在每次请求的拦截器里，抛就是每个请求都崩。空串等于未登录，用户重新扫码即可
+- **密钥只取一次、解密结果按密文缓存**：`Prefs.sessData` 每个 HTTP 请求都要读，不能每次都做一遍 GCM。密文只在写入时变，缓存一条就够
+- **加密时 IV 必须由 KeyStore 生成**：`AndroidKeyStore` 的密钥默认 `setRandomizedEncryptionRequired(true)`，`cipher.init(ENCRYPT_MODE, key, 自己的 GCMParameterSpec)` 会抛 `InvalidAlgorithmParameterException: Caller-provided IV not permitted`。要 `init(ENCRYPT_MODE, key)` 不传 IV，再从 `cipher.iv` 取出来落盘；解密时把 IV 传回去是允许的。第一版就是自己生成 IV 传进去，JVM 单测全绿（普通 AES 密钥允许传 IV），真机上登录即崩（2026-12-15，UGOOS AM6 / Android 9）
+- **`encrypt` 不抛异常**：写凭证的 `PrefDelegate.setValue` 在主线程上，加密失败只记警告、按明文落盘
+- Base64 用 Kotlin 的 `kotlin.io.encoding.Base64`，不是 `android.util.Base64`（后者在 JVM 单测里是 stub）
+- 「凭证不进备份」（§11.6.7）与加密是配套的：加密解决「落盘可读」，备份规则解决「被带到别的设备」——AndroidKeyStore 的密钥不随备份走，备份里的密文恢复出来也解不开，所以两者缺一不可。用例在 `CredentialCipherTest` 与 `PrefsTest` 末尾「凭证加密」一组（JVM 密钥）；KeyStore 那一侧由插桩测试 `data/src/androidTest/.../CredentialCipherKeyStoreTest` 在真机上验证，改这段代码必须在盒子上跑它：
+  `ANDROID_ADB_SERVER_PORT=5038 ./gradlew :data:connectedDebugAndroidTest -Pandroid.testInstrumentationRunnerArguments.class=dev.frost819.newbv.data.security.CredentialCipherKeyStoreTest`

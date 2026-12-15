@@ -236,3 +236,7 @@ if (sessData.isEmpty()) {
 **什么时候加载**：首帧出来之后（`PlayerViewModel.loadAuxiliaryResourcesOnce`），不和起播抢带宽；同一个视频只加载一次，换视频时清空。雪碧图是整张下载的（新形态每张 200 KB 上下），长视频十余张，这部分流量没省。
 
 **测试**：`VideoShotTest`（下载顺序与各种退化）、`VideoShotExtendsTest`（选帧与定位）、`VideoShotFrameDecodeTest`（插桩：合成雪碧图逐格验像素、缓存键、坏数据）、`PlayerViewModelTest` 的 `video shot and pages wait for the first frame`。
+
+#### 11.8.13 路径不含 `wbi` 但要 WBI 签名的接口：加进 `encApiSign` 的名单
+
+`ApiSign.kt` 的 `encApiSign` 拦截器按**路径里有没有 `wbi`** 决定要不要签 `w_rid`/`wts`，少数接口（`/pgc/player/web/playurl`、`/xlive/web-room/v1/index/getDanmuInfo`、`/x/web-interface/view/conclusion/get`）路径里没有这个词却要签。新接这类接口时记得在 `isWbiRequest` 里加一行，否则请求回 -403 或空数据，而且日志里看不出原因（只会看到「没有签名」）。
