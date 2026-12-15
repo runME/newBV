@@ -19,6 +19,7 @@ import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.FilterList
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
@@ -68,6 +69,7 @@ import dev.frost819.newbv.app.util.formatHourMinSec
 import dev.frost819.newbv.app.util.removeHtmlTags
 import dev.frost819.newbv.app.util.toWanString
 import dev.frost819.newbv.app.viewmodel.common.CollectWatchLaterEffects
+import dev.frost819.newbv.app.viewmodel.common.RemoteInputViewModel
 import dev.frost819.newbv.app.viewmodel.common.WatchLaterViewModel
 import dev.frost819.newbv.app.viewmodel.search.SearchResultViewModel
 import dev.frost819.newbv.biliapi.repositories.SearchType
@@ -111,6 +113,15 @@ fun SearchResultContent(
     val watchLaterViewModel: WatchLaterViewModel = hiltViewModel()
 
     CollectWatchLaterEffects(watchLaterViewModel)
+
+    // 人在这一页时手机也能接着发搜索词：搜索输入页已经不在屏幕上了，由结果页替手机输入留着本地服务。
+    // 服务本身由用户打开二维码时才启动；再往上压了详情页、播放器，这一页离开屏幕，也就不再收了
+    val remoteInput: RemoteInputViewModel = hiltViewModel()
+    DisposableEffect(remoteInput) {
+        val owner = Any()
+        remoteInput.service.retain(owner, search = true)
+        onDispose { remoteInput.service.release(owner) }
+    }
 
     val gridState = rememberLazyGridState()
     val tabRowFocusRequester = remember { FocusRequester() }

@@ -1,6 +1,7 @@
 package dev.frost819.newbv.app.network
 
 import com.google.common.truth.Truth.assertThat
+import dev.frost819.newbv.app.data.BlockedUser
 import kotlinx.serialization.json.Json
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
@@ -579,5 +580,246 @@ class HttpServerTest {
         } finally {
             conn.disconnect()
         }
+    }
+
+    // ── 手机辅助输入 ──────────────────────────────────────────────────
+
+    /** 手机输入在电视那一侧的替身：记下收到的调用，不碰任何真实的仓库。 */
+    private class FakeRemoteInput : RemoteInputApi {
+        var accepting = true
+        val searches = mutableListOf<String>()
+        val blocked = mutableListOf<BlockedUser>()
+        val removed = mutableListOf<Long>()
+
+        override suspend fun submitSearch(keyword: String): Boolean {
+            if (!accepting) return false
+            searches += keyword
+            return true
+        }
+
+        override fun acceptsSearch(): Boolean = accepting
+
+        override fun blockedUsers(): List<BlockedUser> = blocked.toList()
+
+        override suspend fun block(
+            mid: Long,
+            name: String,
+        ) {
+            blocked += BlockedUser(mid = mid, name = name)
+        }
+
+        override suspend fun unblock(mid: Long) {
+            removed += mid
+            blocked.removeAll { it.mid == mid }
+        }
+    }
+
+    /** 把当前这台换成配了 [remote] 的服务器；传 null 就是没配手机输入的普通服务器。 */
+    private fun useRemoteInput(remote: RemoteInputApi?) {
+        replaceServer(
+            HttpServer(
+                assetProvider = { null },
+                logFileProvider = { logFiles.toList() },
+                manualLogCreator = { null },
+                remoteInput = remote,
+            ),
+        )
+    }
+
+    /** 像手机页面那样带访问码发一个 JSON。 */
+    private fun postJson(
+        path: String,
+        body: String,
+        token: String? = server.getAccessToken(),
+    ): Reply {
+        val port = server.getPort() ?: return Reply(-1, "server not running", emptyMap())
+        val url =
+            if (token != null) {
+                "http://localhost:$port$path?$ACCESS_TOKEN_QUERY_PARAM=$token"
+            } else {
+                "http://localhost:$port$path"
+            }
+        val conn = URL(url).openConnection() as HttpURLConnection
+        return try {
+            conn.requestMethod = "POST"
+            conn.instanceFollowRedirects = false
+            conn.connectTimeout = 5000
+            conn.readTimeout = 5000
+            conn.doOutput = true
+            conn.setRequestProperty("Content-Type", "application/json")
+            conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+            val status = conn.responseCode
+            val text =
+                if (status in 200..299) {
+                    conn.inputStream.bufferedReader().use { it.readText() }
+                } else {
+                    conn.errorStream?.bufferedReader()?.use { it.readText() } ?: ""
+                }
+            Reply(status, text, emptyMap())
+        } catch (e: Exception) {
+            Reply(-1, e.message ?: "error", emptyMap())
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    @Test
+    fun `the phone input page is served without leaking the access code`() {
+        useRemoteInput(FakeRemoteInput())
+
+        val (status, body) = httpGet("/input")
+
+        assertThat(status).isEqualTo(200)
+        assertThat(body).contains("手机辅助输入")
+        assertThat(body).contains("/api/input/search")
+        assertThat(body).contains("/api/block/add")
+        // 名字一律用 textContent 写进页面，不拼 HTML
+        assertThat(body).doesNotContain("innerHTML")
+        assertThat(body).doesNotContain(server.getAccessToken() ?: "no-token")
+    }
+
+    @Test
+    fun `entering the input page with the token sets the cookie and drops the token from the address`() {
+        useRemoteInput(FakeRemoteInput())
+
+        val reply = exchange("GET", "/input", token = server.getAccessToken())
+
+        assertThat(reply.status).isEqualTo(302)
+        assertThat(reply.header("Location")).isEqualTo("/input")
+        assertThat(reply.header("Set-Cookie")).contains("$SESSION_COOKIE_NAME=${server.getAccessToken()}")
+    }
+
+    @Test
+    fun `the input page without a token offers the access code form and posts back to itself`() {
+        useRemoteInput(FakeRemoteInput())
+
+        val reply = exchange("GET", "/input", token = null)
+
+        assertThat(reply.status).isEqualTo(401)
+        assertThat(reply.body).contains("name=\"token\"")
+        assertThat(reply.body).contains("action=\"/input\"")
+        // 日志页的表单没被带过来
+        assertThat(reply.body).doesNotContain("action=\"/\"")
+    }
+
+    @Test
+    fun `remote input routes do not exist when it is not configured`() {
+        assertThat(httpGet("/input").first).isEqualTo(404)
+        assertThat(httpGet("/api/block/list").first).isEqualTo(404)
+        assertThat(postJson("/api/input/search", """{"text":"词"}""").status).isEqualTo(404)
+    }
+
+    private fun statusBody(): String = httpGet("/api/input/status").second
+
+    @Test
+    fun `search status says whether the tv is accepting`() {
+        val remote = FakeRemoteInput()
+        useRemoteInput(remote)
+
+        assertThat(statusBody()).isEqualTo("""{"acceptsSearch":true}""")
+
+        remote.accepting = false
+
+        assertThat(statusBody()).isEqualTo("""{"acceptsSearch":false}""")
+    }
+
+    @Test
+    fun `a keyword reaches the tv trimmed`() {
+        val remote = FakeRemoteInput()
+        useRemoteInput(remote)
+
+        val reply = postJson("/api/input/search", """{"text":"  海尔兄弟  "}""")
+
+        assertThat(reply.status).isEqualTo(200)
+        assertThat(reply.body).isEqualTo("""{"ok":true}""")
+        assertThat(remote.searches).containsExactly("海尔兄弟")
+    }
+
+    @Test
+    fun `blank and oversized keywords are rejected`() {
+        val remote = FakeRemoteInput()
+        useRemoteInput(remote)
+
+        assertThat(postJson("/api/input/search", """{"text":"   "}""").status).isEqualTo(400)
+        assertThat(postJson("/api/input/search", """{"text":"${"长".repeat(101)}"}""").status).isEqualTo(400)
+        assertThat(remote.searches).isEmpty()
+    }
+
+    @Test
+    fun `a keyword nobody is waiting for is refused with a reason`() {
+        val remote = FakeRemoteInput()
+        useRemoteInput(remote)
+        remote.accepting = false
+
+        val reply = postJson("/api/input/search", """{"text":"词"}""")
+
+        assertThat(reply.status).isEqualTo(409)
+        assertThat(reply.body).contains("重新扫一次二维码")
+        assertThat(remote.searches).isEmpty()
+    }
+
+    @Test
+    fun `requests that are not the expected json are rejected`() {
+        val remote = FakeRemoteInput()
+        useRemoteInput(remote)
+
+        assertThat(postJson("/api/input/search", "not json").status).isEqualTo(400)
+        assertThat(postJson("/api/input/search", """{"text":null}""").status).isEqualTo(400)
+        assertThat(postJson("/api/block/add", """["42"]""").status).isEqualTo(400)
+        assertThat(postJson("/api/input/search", """{"text":"${"长".repeat(5000)}"}""").status).isEqualTo(400)
+        assertThat(remote.searches).isEmpty()
+        assertThat(remote.blocked).isEmpty()
+    }
+
+    @Test
+    fun `GET on the write routes is 405 and changes nothing`() {
+        val remote = FakeRemoteInput()
+        useRemoteInput(remote)
+
+        assertThat(httpGet("/api/input/search").first).isEqualTo(405)
+        assertThat(httpGet("/api/block/add").first).isEqualTo(405)
+        assertThat(httpGet("/api/block/remove").first).isEqualTo(405)
+        assertThat(remote.searches).isEmpty()
+        assertThat(remote.blocked).isEmpty()
+    }
+
+    @Test
+    fun `the block list can be read, added to and removed from`() {
+        useRemoteInput(FakeRemoteInput())
+
+        assertThat(httpGet("/api/block/list").second).isEqualTo("""{"users":[]}""")
+
+        assertThat(postJson("/api/block/add", """{"mid":42,"name":"UP 甲"}""").status).isEqualTo(200)
+        assertThat(httpGet("/api/block/list").second).isEqualTo("""{"users":[{"mid":42,"name":"UP 甲"}]}""")
+
+        assertThat(postJson("/api/block/remove", """{"mid":42}""").status).isEqualTo(200)
+        assertThat(httpGet("/api/block/list").second).isEqualTo("""{"users":[]}""")
+    }
+
+    @Test
+    fun `block requests need a positive uid`() {
+        val remote = FakeRemoteInput()
+        useRemoteInput(remote)
+
+        assertThat(postJson("/api/block/add", """{"mid":0,"name":"x"}""").status).isEqualTo(400)
+        assertThat(postJson("/api/block/add", """{"name":"x"}""").status).isEqualTo(400)
+        assertThat(postJson("/api/block/add", """{"mid":-1}""").status).isEqualTo(400)
+        assertThat(postJson("/api/block/remove", """{"mid":0}""").status).isEqualTo(400)
+        assertThat(remote.blocked).isEmpty()
+        assertThat(remote.removed).isEmpty()
+    }
+
+    @Test
+    fun `remote input still needs the access code`() {
+        val remote = FakeRemoteInput()
+        useRemoteInput(remote)
+
+        assertThat(postJson("/api/input/search", """{"text":"词"}""", token = null).status).isEqualTo(401)
+        assertThat(postJson("/api/block/add", """{"mid":42}""", token = null).status).isEqualTo(401)
+        assertThat(postJson("/api/block/remove", """{"mid":42}""", token = null).status).isEqualTo(401)
+        assertThat(exchange("GET", "/api/block/list", token = null).status).isEqualTo(401)
+        assertThat(exchange("GET", "/api/input/status", token = null).status).isEqualTo(401)
+        assertThat(remote.searches).isEmpty()
+        assertThat(remote.blocked).isEmpty()
     }
 }

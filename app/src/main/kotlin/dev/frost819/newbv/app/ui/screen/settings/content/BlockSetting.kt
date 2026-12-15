@@ -11,14 +11,19 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Text
+import dev.frost819.newbv.app.ui.component.dialog.PhoneInputDialog
 import dev.frost819.newbv.app.ui.component.settings.SettingListItem
 import dev.frost819.newbv.app.ui.screen.settings.SettingsMenuNavItem
+import dev.frost819.newbv.app.viewmodel.common.RemoteInputViewModel
 import dev.frost819.newbv.app.viewmodel.settings.BlockViewModel
 
 /**
@@ -26,6 +31,9 @@ import dev.frost819.newbv.app.viewmodel.settings.BlockViewModel
  *
  * 黑名单只存本机，推荐 / 热门 / 搜索 / 相关视频里不再出现这些 UP。拉黑入口在播放器的交互弹窗（「屏蔽TA」）；
  * 黑名单和设置的备份在「备份与恢复」页。
+ *
+ * 遥控器上只能取消屏蔽，要拉黑得在播放器里对着视频操作。「用手机管理」给一个二维码，手机扫码后在网页里
+ * 按 UID 拉黑、取消屏蔽，改动立刻反映到下面的列表里（见 `RemoteInputService`）。
  *
  * @param modifier 修饰符
  * @param viewModel 页面 ViewModel
@@ -37,6 +45,8 @@ fun BlockSetting(
 ) {
     val scrollState = rememberScrollState()
     val blockedUsers by viewModel.blockedUsers.collectAsState()
+    val remoteInput: RemoteInputViewModel = hiltViewModel()
+    var showPhoneInput by rememberSaveable { mutableStateOf(false) }
 
     Column(
         modifier =
@@ -52,6 +62,12 @@ fun BlockSetting(
             style = MaterialTheme.typography.displaySmall,
         )
         Spacer(modifier = Modifier.height(12.dp))
+
+        SettingListItem(
+            title = "用手机管理",
+            supportText = "扫码后在手机上按 UID 拉黑、取消屏蔽；和搜索页的「手机输入」共用同一个局域网服务",
+            onClick = { showPhoneInput = true },
+        )
 
         Text(
             text = "已屏蔽的 UP（${blockedUsers.size}）",
@@ -73,5 +89,12 @@ fun BlockSetting(
                 onClick = { viewModel.unblock(user.mid) },
             )
         }
+    }
+
+    if (showPhoneInput) {
+        PhoneInputDialog(
+            viewModel = remoteInput,
+            onDismiss = { showPhoneInput = false },
+        )
     }
 }

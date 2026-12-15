@@ -28,24 +28,31 @@ import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.unit.dp
+import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.tv.material3.ButtonDefaults
 import androidx.tv.material3.Icon
 import androidx.tv.material3.IconButton
 import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Text
 import dev.frost819.newbv.app.ui.component.FocusSaver
+import dev.frost819.newbv.app.ui.component.dialog.PhoneInputButton
+import dev.frost819.newbv.app.ui.component.dialog.PhoneInputDialog
 import dev.frost819.newbv.app.ui.component.focusSaverItem
 import dev.frost819.newbv.app.ui.component.search.SearchKeyword
 import dev.frost819.newbv.app.ui.component.search.SoftKeyboard
+import dev.frost819.newbv.app.viewmodel.common.RemoteInputViewModel
 import dev.frost819.newbv.app.viewmodel.search.SearchInputViewModel
 import dev.frost819.newbv.core.focus.touchClickable
 import dev.frost819.newbv.data.datastore.Prefs
@@ -55,6 +62,9 @@ import dev.frost819.newbv.data.datastore.Prefs
  *
  * 三列水平布局：搜索框+软键盘 | 热词/建议 | 搜索历史。
  * 所有可聚焦元素接入 [FocusSaver]，从搜索结果页返回后恢复焦点。
+ *
+ * 搜索框旁边的「手机输入」按钮打开一个二维码，手机扫码后在网页里输入搜索词、点发送，电视直接去搜
+ * （见 `RemoteInputService`）。这一页在屏幕上的时候，手机发来的搜索词有人接；跳到结果页之后由结果页接着。
  *
  * @param focusRequester 内容区入口焦点请求器（由 MainScreen 传入）。
  * @param focusSaver 焦点恢复器（由 MainScreen 共享传入）。
@@ -69,6 +79,28 @@ fun SearchInputContent(
     onSearch: (String) -> Unit,
 ) {
     val uiState by viewModel.uiState.collectAsState()
+    val remoteInput: RemoteInputViewModel = hiltViewModel()
+    var showPhoneInput by rememberSaveable { mutableStateOf(false) }
+
+    // 这一页在，手机发来的搜索词就有人接。服务本身等用户打开二维码时才启动，不会因为选了搜索页就一直开着
+    DisposableEffect(remoteInput) {
+        val owner = Any()
+        remoteInput.service.retain(owner, search = true)
+        onDispose { remoteInput.service.release(owner) }
+    }
+    // 手机发来的词填进搜索框，和遥控器输入的一样能接着改；搜索本身由 AppNavHost 跳到结果页
+    LaunchedEffect(remoteInput) {
+        remoteInput.service.keywords.collect { viewModel.updateKeyword(it) }
+    }
+    // 回到这一页时把搜索历史刷一遍：人在结果页时用手机搜过的词是那边记的，这里的列表还不知道
+    LaunchedEffect(viewModel) { viewModel.refreshHistories() }
+
+    if (showPhoneInput) {
+        PhoneInputDialog(
+            viewModel = remoteInput,
+            onDismiss = { showPhoneInput = false },
+        )
+    }
 
     Row(
         modifier =
@@ -85,6 +117,7 @@ fun SearchInputContent(
             keyword = uiState.keyword,
             onKeywordChange = { viewModel.updateKeyword(it) },
             onSearch = { onSearch(uiState.keyword) },
+            onPhoneInput = { showPhoneInput = true },
         )
 
         // 列 2：热词或建议
@@ -120,6 +153,7 @@ private fun SearchInputColumn(
     keyword: String,
     onKeywordChange: (String) -> Unit,
     onSearch: () -> Unit,
+    onPhoneInput: () -> Unit,
 ) {
     androidx.compose.foundation.layout.Box(
         modifier =
@@ -133,22 +167,29 @@ private fun SearchInputColumn(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
-            OutlinedTextField(
+            Row(
                 modifier = Modifier.width(258.dp),
-                value = keyword,
-                onValueChange = onKeywordChange,
-                maxLines = 1,
-                shape = MaterialTheme.shapes.large,
-                colors =
-                    OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = MaterialTheme.colorScheme.primary,
-                        unfocusedBorderColor = MaterialTheme.colorScheme.border,
-                        focusedContainerColor = MaterialTheme.colorScheme.surfaceVariant,
-                        unfocusedContainerColor = MaterialTheme.colorScheme.surfaceVariant,
-                        cursorColor = MaterialTheme.colorScheme.primary,
-                    ),
-                placeholder = { Text("搜索") },
-            )
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                OutlinedTextField(
+                    modifier = Modifier.weight(1f),
+                    value = keyword,
+                    onValueChange = onKeywordChange,
+                    maxLines = 1,
+                    shape = MaterialTheme.shapes.large,
+                    colors =
+                        OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = MaterialTheme.colorScheme.primary,
+                            unfocusedBorderColor = MaterialTheme.colorScheme.border,
+                            focusedContainerColor = MaterialTheme.colorScheme.surfaceVariant,
+                            unfocusedContainerColor = MaterialTheme.colorScheme.surfaceVariant,
+                            cursorColor = MaterialTheme.colorScheme.primary,
+                        ),
+                    placeholder = { Text("搜索") },
+                )
+                PhoneInputButton(onClick = onPhoneInput)
+            }
             SoftKeyboard(
                 firstButtonFocusRequester = focusRequester,
                 searchButtonModifier = modifier,

@@ -88,6 +88,15 @@ class SearchInputViewModel
             }
         }
 
+        /**
+         * 重新读一遍搜索历史。
+         *
+         * 历史也可能在别处被记下（手机辅助输入），回到搜索页时对一下，列表才不会少最近那一条。
+         */
+        fun refreshHistories() {
+            viewModelScope.launch { loadHistories() }
+        }
+
         /** 删除指定搜索历史。 */
         fun deleteHistory(keyword: String) {
             viewModelScope.launch {

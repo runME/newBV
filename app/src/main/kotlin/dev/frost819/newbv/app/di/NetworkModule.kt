@@ -11,6 +11,7 @@ import dev.frost819.newbv.app.data.AccountRepositoryImpl
 import dev.frost819.newbv.app.diagnostics.DiagnosticsCollector
 import dev.frost819.newbv.app.network.DiagnosticsBundleStore
 import dev.frost819.newbv.app.network.HttpServer
+import dev.frost819.newbv.app.network.RemoteInputService
 import dev.frost819.newbv.biliapi.http.BiliHttpApi
 import dev.frost819.newbv.biliapi.http.util.useSharedBiliClient
 import dev.frost819.newbv.biliapi.repositories.AuthRepository
@@ -388,6 +389,7 @@ object NetworkModule {
      * - 下载日志文件（手动/崩溃日志）
      * - 创建手动日志
      * - 生成 / 下载诊断包
+     * - 手机辅助输入（[RemoteInputService] 按页面的需要启动、停止同一个服务）
      *
      * 依赖 [CrashHandler]（日志文件读写）与 [DiagnosticsBundleStore]（诊断包）。
      * 由 [dev.frost819.newbv.app.BVApplication] 在应用启动时调用 [HttpServer.start] 启动。
@@ -398,6 +400,7 @@ object NetworkModule {
         @ApplicationContext context: Context,
         crashHandler: CrashHandler,
         diagnosticsBundleStore: DiagnosticsBundleStore,
+        remoteInputService: RemoteInputService,
     ): HttpServer {
         val assetProvider: (String) -> ByteArray? = { path ->
             runCatching {
@@ -418,6 +421,7 @@ object NetworkModule {
             logFileProvider = logFileProvider,
             manualLogCreator = manualLogCreator,
             diagnosticsBundleStore = diagnosticsBundleStore,
+            remoteInput = remoteInputService,
         )
     }
 }

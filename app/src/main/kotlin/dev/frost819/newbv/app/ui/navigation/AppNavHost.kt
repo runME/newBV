@@ -2,9 +2,11 @@ package dev.frost819.newbv.app.ui.navigation
 
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.navigation.NavDestination.Companion.hasRoute
 import androidx.navigation.NavHostController
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.rememberNavController
+import dev.frost819.newbv.app.network.RemoteInputService
 import dev.frost819.newbv.app.network.cast.CastCommand
 import dev.frost819.newbv.app.network.cast.CastCommandBus
 import dev.frost819.newbv.app.ui.screen.detail.videoDetailScreen
@@ -32,15 +34,21 @@ import dev.frost819.newbv.core.log.Loggers
  * 投屏的「播放」指令也在这里落地：手机端发来的 [CastCommand.PlayVideo] / [CastCommand.PlayLive]
  * 从任何页面都能直接打开播放器，与从卡片点进去走同一个入口。
  *
+ * 手机辅助输入发来的搜索词也在这里落地（[RemoteInputService.keywords]）：搜索输入页跳到结果页之后自己就不在
+ * 屏幕上了，只有这个宿主是一直在组合树里的，所以由它来收集。服务只在搜索输入页、搜索结果页在屏幕上时才收搜索词
+ * （见 `RemoteInputService.retain`），不会把人从播放器、详情页里拽出来。
+ *
  * @param navController 导航控制器，默认使用 [rememberNavController]
  * @param startDestination 起始路由，默认 [HomeRoute]
  * @param castCommandBus 投屏指令总线；由 [dev.frost819.newbv.app.MainActivity] 注入，预览 / 测试可不传
+ * @param remoteInput 手机辅助输入；同上，预览 / 测试可不传
  */
 @Composable
 fun AppNavHost(
     navController: NavHostController = rememberNavController(),
     startDestination: Any = HomeRoute,
     castCommandBus: CastCommandBus? = null,
+    remoteInput: RemoteInputService? = null,
 ) {
     val logger = Loggers.get("AppNavHost")
 
@@ -66,6 +74,20 @@ fun AppNavHost(
 
                 // 暂停 / 继续 / 跳转 / 停止 / 弹幕开关由播放器处理
                 else -> Unit
+            }
+        }
+    }
+
+    LaunchedEffect(remoteInput, navController) {
+        val service = remoteInput ?: return@LaunchedEffect
+        service.keywords.collect { keyword ->
+            logger.info { "[INPUT] search from phone, length=${keyword.length}" }
+            navController.navigate(SearchResultRoute(keyword = keyword)) {
+                launchSingleTop = true
+                // 已经在结果页上就把它换掉，不然手机每发一个词都压一层，返回时要一层一层退
+                if (navController.currentDestination?.hasRoute(SearchResultRoute::class) == true) {
+                    popUpTo<SearchResultRoute> { inclusive = true }
+                }
             }
         }
     }

@@ -13,6 +13,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import dagger.hilt.android.AndroidEntryPoint
+import dev.frost819.newbv.app.network.RemoteInputService
 import dev.frost819.newbv.app.network.cast.CastCommandBus
 import dev.frost819.newbv.app.ui.navigation.AppNavHost
 import dev.frost819.newbv.app.ui.navigation.HomeRoute
@@ -47,6 +48,10 @@ class MainActivity : ComponentActivity() {
     @Inject
     lateinit var castCommandBus: CastCommandBus
 
+    /** 手机辅助输入：手机发来的搜索词由 [AppNavHost] 落成跳转。 */
+    @Inject
+    lateinit var remoteInputService: RemoteInputService
+
     override fun onCreate(savedInstanceState: Bundle?) {
         installSplashScreen()
         super.onCreate(savedInstanceState)
@@ -69,7 +74,11 @@ class MainActivity : ComponentActivity() {
                     LocalInteractionTracker provides interactionTracker,
                 ) {
                     Surface(modifier = Modifier.fillMaxSize()) {
-                        AppNavHost(startDestination = HomeRoute, castCommandBus = castCommandBus)
+                        AppNavHost(
+                            startDestination = HomeRoute,
+                            castCommandBus = castCommandBus,
+                            remoteInput = remoteInputService,
+                        )
                     }
                 }
             }
