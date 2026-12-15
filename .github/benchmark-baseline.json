@@ -1,0 +1,6 @@
+{
+  "_comment": "Macrobenchmark 基线：Gradle Managed Device pixel2api34（aosp API 34 x86_64）。metrics 为空时门禁只打印不判定；首次用 workflow_dispatch 跑 CI 并勾选 update_baseline 生成，之后由 benchmark_gate.py 维护。托管机噪声大，tolerance 不要低于 0.2；对照组 coldStartupWithoutProfile 不进门禁，只做参考",
+  "tolerance": 0.25,
+  "metrics": {},
+  "reference": {}
+}

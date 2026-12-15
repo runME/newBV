@@ -32,3 +32,5 @@ include(":danmaku")
 include(":danmaku-engine")
 include(":core")
 include(":data")
+// Macrobenchmark + Baseline Profile 生成器：只在 CI 的 Gradle Managed Device 上跑，不进任何 APK
+include(":benchmark")

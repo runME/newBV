@@ -1,0 +1,155 @@
+name: Regenerate profiles
+
+# 两样东西都该由机器定期重录，而不是某个人在真机上录一次就放着：
+# - Baseline Profile：代码在变，录过的 profile 会越来越不准。每周在托管设备上重录一次，以 PR 形式提交
+# - Macrobenchmark 基线：首次要在这里生成（ci.yml 的门禁只读），之后也定期刷新
+# 都需要 KVM 模拟器，一次十几二十分钟，所以不挂在 PR 上。
+
+on:
+  schedule:
+    - cron: '0 3 * * 1' # 每周一 03:00 UTC
+  workflow_dispatch:
+    inputs:
+      baseline_profile:
+        description: '重新生成 Baseline Profile 并提 PR'
+        type: boolean
+        default: true
+      benchmark_baseline:
+        description: '重新生成 Macrobenchmark 基线并直接提交到当前分支'
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: regenerate-profiles
+  cancel-in-progress: true
+
+jobs:
+  baseline-profile:
+    name: Baseline Profile
+    if: ${{ github.event_name == 'schedule' || inputs.baseline_profile }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: 'platform-tools platforms;android-36 build-tools;36.0.0 emulator'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      # 录制器在 :benchmark 模块（BaselineProfileGenerator），跑在 pixel2api34 托管设备上；
+      # 产物经 app 的 baselineProfile.saveInSrc 写回 app/src/main/baseline-prof.txt
+      - name: Generate Baseline Profile on managed device
+        run: ./gradlew :app:generateReleaseBaselineProfile
+
+      - name: Sanity check
+        run: |
+          test -s app/src/main/baseline-prof.txt || { echo "::error::没有生成 app/src/main/baseline-prof.txt"; exit 1; }
+          LINES=$(wc -l < app/src/main/baseline-prof.txt)
+          echo "profile lines: $LINES"
+          # 一份正常的 profile 至少几百条规则；只剩几行说明录制路径没跑到
+          [ "$LINES" -ge 100 ] || { echo "::warning::profile 只有 $LINES 行，录制路径可能没覆盖到首页"; }
+          head -n 3 app/src/main/baseline-prof.txt
+
+      - name: Upload profile
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: baseline-prof
+          path: app/src/main/baseline-prof.txt
+          retention-days: 14
+
+      # 直接提 PR 而不是推 main：profile 是「录出来的」，偶尔会因为录制机状态录歪，合并前留一道眼看
+      - name: Create pull request
+        uses: peter-evans/create-pull-request@v6
+        with:
+          branch: bot/baseline-profile
+          delete-branch: true
+          add-paths: app/src/main/baseline-prof.txt
+          commit-message: 'chore(baseline): 在 CI 托管设备上重新生成 Baseline Profile'
+          title: 'chore(baseline): 重新生成 Baseline Profile（CI 托管设备）'
+          body: |
+            由 `regenerate.yml` 在 Gradle Managed Device（pixel2api34，aosp API 34）上用
+            `./gradlew :app:generateReleaseBaselineProfile` 录制，路径见 `benchmark/.../BaselineProfileGenerator.kt`。
+
+            合并前看一眼 diff 的量级：只有几十行变化属于正常漂移；整份被替换或行数骤降，说明录制没跑到首页，不要合并。
+          labels: |
+            baseline-profile
+            automated
+
+  benchmark-baseline:
+    name: Macrobenchmark baseline
+    if: ${{ github.event_name == 'schedule' || inputs.benchmark_baseline }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: 'platform-tools platforms;android-36 build-tools;36.0.0 emulator'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Run Macrobenchmark on managed device
+        run: ./gradlew :benchmark:pixel2api34BenchmarkReleaseAndroidTest
+
+      - name: Write baseline
+        run: |
+          RESULTS=$(find benchmark/build/outputs -type d -path '*additional_output*' -print -quit)
+          python3 .github/scripts/benchmark_gate.py "$RESULTS" .github/benchmark-baseline.json \
+            --summary "$GITHUB_STEP_SUMMARY" --update-baseline
+          cat .github/benchmark-baseline.json
+
+      - name: Commit baseline
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add .github/benchmark-baseline.json
+          if git diff --cached --quiet; then
+            echo '基线没有变化'
+          else
+            git commit -m 'chore(ci): 刷新 Macrobenchmark 基线'
+            git push
+          fi

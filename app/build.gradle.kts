@@ -9,6 +9,29 @@ plugins {
     alias(libs.plugins.google.ksp)
     alias(libs.plugins.kotlin.serialization)
     alias(libs.plugins.hilt)
+    // Baseline Profile 生成（CI 托管设备上录，见 :benchmark 模块）。
+    // 它在 app 里自动创建 nonMinifiedRelease / benchmarkRelease 两个变体，下面 androidComponents 里把 preview 一侧的同名变体关掉
+    alias(libs.plugins.androidx.baselineprofile)
+}
+
+// -PcomposeCompilerReports=true 时输出 Compose 稳定性 / 重组报告到 build/compose-reports（CI 存档，见 ci.yml）。
+// 不能放进 buildSrc：那会把 KGP 带到根工程的 buildscript classpath 上，和 plugins 块的版本声明冲突
+if ((findProperty("composeCompilerReports") as String?)?.equals("true", ignoreCase = true) == true) {
+    val reportsDir =
+        layout.buildDirectory
+            .dir("compose-reports")
+            .get()
+            .asFile
+    kotlin {
+        compilerOptions {
+            freeCompilerArgs.addAll(
+                "-P",
+                "plugin:androidx.compose.compiler.plugins.kotlin:reportsDestination=$reportsDir",
+                "-P",
+                "plugin:androidx.compose.compiler.plugins.kotlin:metricsDestination=$reportsDir",
+            )
+        }
+    }
 }
 
 val localProperties = Properties()
@@ -99,6 +122,10 @@ android {
             (variantBuilder as HasUnitTestBuilder).enableUnitTest = false
             variantBuilder.enableAndroidTest = false
         }
+        // baselineprofile 插件给每个非 debug 构建类型都配了 nonMinified* / benchmark* 两个合成变体，
+        // preview 是真机验证用的，没必要再为它录 profile、编两份 APK
+        beforeVariants(selector().withBuildType("nonMinifiedPreview")) { it.enable = false }
+        beforeVariants(selector().withBuildType("benchmarkPreview")) { it.enable = false }
         onVariants { variant ->
             variant.outputs.forEach { output ->
                 if (output is com.android.build.api.variant.impl.VariantOutputImpl) {
@@ -135,6 +162,17 @@ android {
 
 ksp {
     arg("room.schemaLocation", "$projectDir/schemas")
+}
+
+baselineProfile {
+    // 录 profile 的模块是 :benchmark；不写这行 generateReleaseBaselineProfile 只会合并已有的 profile，不会起模拟器去录
+    from(project(":benchmark"))
+    // 录好的 profile 写回源码目录随仓库走（CI 的 baseline-profile.yml 重新生成后提 PR），
+    // 发版构建不现场录制——那要模拟器，release.yml 的任务里没有
+    saveInSrc = true
+    automaticGenerationDuringBuild = false
+    // 只给 release 录：preview 是真机验证用的同源变体，debug 没经过 R8，录了也没意义
+    filter { include("release") }
 }
 
 dependencies {
@@ -216,6 +254,8 @@ dependencies {
     implementation(libs.ktor.server.cio)
     implementation(libs.okhttp)
     implementation(libs.okio)
+    // 差量更新：bspatch 的 bzip2 解压（见 network/Bspatch.kt）
+    implementation(libs.commons.compress)
 
     // === Kotlin ===
     implementation(libs.kotlinx.coroutines)

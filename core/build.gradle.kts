@@ -5,6 +5,26 @@ plugins {
     alias(libs.plugins.compose.compiler)
 }
 
+// -PcomposeCompilerReports=true 时输出 Compose 稳定性 / 重组报告到 build/compose-reports（CI 存档，见 ci.yml）。
+// 不能放进 buildSrc：那会把 KGP 带到根工程的 buildscript classpath 上，和 plugins 块的版本声明冲突
+if ((findProperty("composeCompilerReports") as String?)?.equals("true", ignoreCase = true) == true) {
+    val reportsDir =
+        layout.buildDirectory
+            .dir("compose-reports")
+            .get()
+            .asFile
+    kotlin {
+        compilerOptions {
+            freeCompilerArgs.addAll(
+                "-P",
+                "plugin:androidx.compose.compiler.plugins.kotlin:reportsDestination=$reportsDir",
+                "-P",
+                "plugin:androidx.compose.compiler.plugins.kotlin:metricsDestination=$reportsDir",
+            )
+        }
+    }
+}
+
 android {
     namespace = "${AppConfiguration.appId}.core"
     compileSdk = AppConfiguration.compileSdk
