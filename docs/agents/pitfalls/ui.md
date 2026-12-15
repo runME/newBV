@@ -183,6 +183,44 @@ Box(
 - 滚动方向上还有内容才消费按键，到头后返回 `false` 交给列表移动焦点
 - 按住不放时系统连发 KeyDown（`repeatCount > 0`），此时改为逐行推进而不是每次翻一屏
 
+#### 11.2.9 确认键：手写按键处理用 `isConfirm()`，不要自己列键
+
+**问题**：同一屏里，普通的 TV Material 按钮按得动，播放器和设置菜单却对遥控器的 OK 键没反应；换一个遥控器又都正常。
+
+**原因**：遥控器、飞鼠、带键盘的遥控器，OK 键发的不一定是 D-Pad 中心或 Enter，有的是**数字键盘 Enter**（keycode 160）。Compose Foundation 的 `clickable` 和 TV Material 的 `Surface(onClick)` 都认它（TV Material 1.1.0 的 `acceptableEnterClickKeys` 是 `[DPAD_CENTER, ENTER, NUMPAD_ENTER]`），所以普通按钮没问题。`onKeyEvent` / `onPreviewKeyEvent` 里手写的判断则各写一份 `listOf(Key.Enter, Key.DirectionCenter)`，数字键盘 Enter 落不进任何分支；「非确认键的 KeyUp 吞掉」那种写法还会把它的 KeyUp 一起吞了，被聚焦的普通按钮也跟着点不动。
+
+**解决方案**：
+
+- 确认键只在 `core/focus/KeyEventExt.kt` 定义一份：`CONFIRM_KEYS`（D-Pad 中心、Enter、数字键盘 Enter），播放控制另加空格是 `PLAY_CONTROL_CONFIRM_KEYS`。判断用 `event.isConfirm()` / `event.isConfirmOrSpace()`；要在 `when (key)` 里枚举的用 `in CONFIRM_KEYS`。按键处理里不要出现 `Key.Enter`、`Key.DirectionCenter` 的字面比较——`grep -rn 'Key\.\(DirectionCenter\|Enter\)' app/src/main` 应该没有结果
+- 「放行确认键的 KeyUp、吞掉其余 KeyUp」的预览处理，放行条件也用 `isConfirm()`：菜单项的点击靠 KeyUp 触发，这里少放行一个键，聚焦的项就收不到
+- 回归测试是 `core` 的 `KeyEventExtTest`：用 MockK 造 `android.view.KeyEvent`，走的是和真机一样的「Android 键码 → Compose `Key`」映射，JVM 上跑
+
+#### 11.2.10 焦点 key 跟着内容走，位置只当退路
+
+**问题**：在历史页第 12 个卡片上打开视频，在播放器里又从 UP 主页看了别的视频（或用「播放全部」连看几集），回到历史页，焦点落在上面第几个卡片上，而不是刚才看的那一条。
+
+**原因**：key 用下标（`"history_$index"`）时，`FocusSaver` 存的是「当时第几项」。离开页面期间列表变了——`mergeHistory` 把新记录插到最前面、已有记录保持原位——同一个下标上换成了别的内容，焦点就恢复到邻居身上。
+
+只换成内容 key 也不够：内容本身没了（取消收藏、从稍后再看删除）之后，`RestoreFocus` 找不到对应的 requester，什么都不做，页面里就没有节点持有焦点。下标写法在这种场景下反而是对的（焦点落在补到这一格的项上）。两种写法各对一半，所以每一项两个 key 都要。
+
+**解决方案**：会变动的列表，每一项都写两个 key。
+
+```kotlin
+modifier =
+    Modifier.focusSaverItem(
+        focusSaver,
+        "history_${item.stableKey}",      // 内容 key：这一条内容是谁
+        slotKey = "history_slot_$index",   // 位置 key：它在列表的第几格
+    )
+```
+
+恢复时内容 key 还在就回原内容；不在了就回占着这一格的项；这一格也没了就不动。位置标识和内容 key 要用不同的前缀，两者登记在同一张表里。
+
+- 内容身份用现成的：历史的 `HistoryItem.stableKey`、稍后再看的 `oid`、收藏的 `id`、关注的 `mid`、搜索历史的词。同一个 `FocusSaver` 被多个列表共用时（主页各 Tab 共用一个），前缀里带上列表名
+- 推荐流、热门这类拉取之后内容不会换位的信息流，继续用下标没有问题
+- 页面停留期间的删除不用管：`mutableStateListOf` 原地增删，Compose 自己会把焦点留在同一位置（见 `ToViewScreen` 的注释）
+- 测试是 `FocusSaverTest`（JVM，把「请求焦点」换成记录器，看它挑了谁）
+
 ---
 
 ### 11.3 StateFlow 与 Compose
