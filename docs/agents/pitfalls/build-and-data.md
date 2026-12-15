@@ -286,3 +286,31 @@ val progress = if (nextExp > currentMin) {
 - 导入时这些键即使出现在文件里也不认（`Prefs.importSettings` 再过滤一遍），所以手改过的备份塞不进别人的凭证
 - **新加的偏好只要换了设备就没意义、或者泄露了有后果，就必须用 `localOnlyPref`**。`PrefsBackupTest` 里有一条用例核对 `PrefKeys` 的每个键不是在导出里、就是在 `localOnlyKeys` 里，漏归类会直接红——但用普通的 `pref` 声明一个凭证它拦不住，靠的是声明处的约定：写凭证时照着旁边那几行抄
 - 值的持久化类型只能是 Boolean / Int / Long / Float / String（现有的都是），别的类型导出时会被跳过
+
+#### 11.7.9 登录凭证自动续期：只有 Web 扫码登录的 Cookie 能续
+
+`BVApplication` 启动 15 秒后调一次 `AccountRepositoryImpl.renewCredentials()`，之后每 24 小时一次，在 IO 线程上跑。
+它不会抛异常（循环在应用进程里一直活着，抛出来就是整个应用退），结果有四种：不用做、已续期、续期失败、快到期。
+只有后两种会提示用户，而且只在启动后的第一次检查时弹 Toast——之后每天查的时候应用多半在后台，Toast 会盖在别的应用上面。
+
+- **能续的只有 Web 扫码登录的 Cookie**，按社区文档「Web 端 Cookie 刷新」走四步：`cookie/info`（要不要刷）→
+  取对应页面里的实时刷新口令 → `cookie/refresh`（换新 Cookie）→ `confirm/refresh`（让旧的作废）。
+  要不要刷由服务端说，本机只负责照做
+- **Web 扫码登录的 `data.refresh_token` 是 Cookie 的刷新口令**（网页上存在 localStorage 的 `ac_time_value` 里），
+  原先 `checkWebQrLoginState` 把它丢掉了，现在存进 `AuthData.refreshToken`。这个功能上线之前做的 Web 登录没有它，
+  续不了，只能到期提醒；重新扫一次码就好
+- **TV 扫码登录的 access_token 续不了**：它的 `refresh_token` 是 App 的，2026-12-16 查了社区分支的全部登录文档，
+  没有对应的刷新接口，凭证固定 180 天。不要拿 Web 的流程去套，也不要试没文档的接口——弄错了是把用户的登录态弄失效。
+  这种账号从到期前 14 天起提醒重新登录
+- **先存再确认**：`confirm/refresh` 之后旧 Cookie 作废，而新 Cookie 这时候还只在内存里。所以拿到新 Cookie 先写进
+  Room、Prefs 和请求层，再去确认；确认失败不算续期失败（新 Cookie 能用，旧的只是没被作废）。存之前核对账号
+  还是同一个：等响应的这段时间里用户可能已经退出或切换了账号，新 Cookie 是上一个账号的
+- 换到新 Cookie 之前失败（口令对不上 86095、超时）不影响旧 Cookie——服务端没收到确认，旧的还能用
+- **`getResponseData()` 只看业务码**：被拒绝的响应里没有新 Cookie，`renewWebCookie` 要先 `getResponseData()`
+  再解析 Cookie，反过来会把「被拒绝」盖成「Cookie 缺字段」的 `IllegalArgumentException`
+- `correspondPath` 是 RSA-OAEP（SHA-256，MGF1 也是 SHA-256）加密 `refresh_<毫秒时间戳>` 再转小写十六进制。
+  `Cipher.getInstance("RSA/ECB/OAEPPadding")` 之后**必须显式传 `OAEPParameterSpec`**，有的实现默认 MGF1 用 SHA-1。
+  解公钥用 okio 的 `decodeBase64()`：文档示例里的 `java.util.Base64` 要 API 26。测试里拿自己生成的密钥对
+  解回去验证参数（`CorrespondPathTest`），B 站那把公钥只有公钥一半，解不开
+- 这条流程**没有在真实账号上跑通过**（2026-12-16）：续期会消耗刷新口令，得用户同意才能拿登录着的账号试。
+  单测覆盖的是每一步的接线（`LoginRepositoryUnitTest`、`AccountRepositoryImplTest` 的「凭证自动续期」一组）

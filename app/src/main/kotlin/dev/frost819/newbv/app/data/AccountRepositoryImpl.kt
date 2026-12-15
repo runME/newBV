@@ -1,10 +1,14 @@
 package dev.frost819.newbv.app.data
 
 import dev.frost819.newbv.app.data.danmaku.DanmakuFilterRepository
+import dev.frost819.newbv.biliapi.entity.login.WebCookieRenewal
+import dev.frost819.newbv.biliapi.entity.login.WebCookies
+import dev.frost819.newbv.biliapi.entity.login.WebCredentials
 import dev.frost819.newbv.biliapi.http.BiliHttpApi
 import dev.frost819.newbv.biliapi.http.entity.user.MyInfoData
 import dev.frost819.newbv.biliapi.repositories.AuthRepository
 import dev.frost819.newbv.biliapi.repositories.ChannelRepository
+import dev.frost819.newbv.biliapi.repositories.LoginRepository
 import dev.frost819.newbv.core.log.Loggers
 import dev.frost819.newbv.core.util.onFailureExceptCancellation
 import dev.frost819.newbv.data.datastore.Prefs
@@ -17,6 +21,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.withContext
+import java.util.Date
+import java.util.concurrent.TimeUnit
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -34,6 +40,7 @@ import javax.inject.Singleton
  * @property authRepository bili-api 鉴权状态。
  * @property danmakuFilterRepository 账号云端弹幕屏蔽规则缓存（账号变化时通知失效）。
  * @property videoInfoRepository 进程级的视频共享状态（点赞 / 投币 / 收藏、观看进度、播放列表），账号变化时清空。
+ * @property loginRepository 登录接口；[renewCredentials] 续期 Cookie 时用。
  */
 @Singleton
 class AccountRepositoryImpl
@@ -44,6 +51,7 @@ class AccountRepositoryImpl
         private val channelRepository: ChannelRepository,
         private val danmakuFilterRepository: DanmakuFilterRepository,
         private val videoInfoRepository: VideoInfoRepository,
+        private val loginRepository: LoginRepository,
     ) : AccountRepository {
         private val logger = Loggers.get("AccountRepository")
 
@@ -321,7 +329,160 @@ class AccountRepositoryImpl
             Prefs.incognitoMode = !Prefs.incognitoMode
             _uiState.update { it.copy(incognitoMode = Prefs.incognitoMode) }
         }
+
+        // ===== 凭证自动续期 =====
+
+        /**
+         * 登录凭证自动续期，在后台调用。
+         *
+         * 只有一种凭证能自动续期：Web 扫码登录的 Cookie，走接口文档「Web 端 Cookie 刷新」的流程，要不要刷由服务端说。
+         * TV 扫码登录拿到的 access_token 没有公开的续期接口，固定 180 天，只能在到期前提醒重新登录；
+         * 这个功能上线之前做的 Web 扫码登录没存刷新口令，同样只能提醒。
+         *
+         * 换到新 Cookie 先存下来，再去「确认更新」：确认之后旧的作废，新 Cookie 那时候还只在内存里的话，
+         * 中间出任何问题都是把自己锁在外面。等响应的这段时间里用户可能已经退出或切换了账号，存之前再核对一遍。
+         *
+         * @param now 当前时间（毫秒），测试时固定
+         * @return 见 [CredentialRenewal]
+         */
+        suspend fun renewCredentials(now: Long = System.currentTimeMillis()): CredentialRenewal {
+            if (!Prefs.isLogin) return CredentialRenewal.NothingToDo
+
+            val refreshToken = Prefs.refreshToken
+            // Web 扫码登录才有 Cookie 的刷新口令；TV 扫码登录存的 refresh_token 是 App 的，用不上
+            if (Prefs.accessToken.isBlank() && refreshToken.isNotBlank()) {
+                val requestedUid = Prefs.uid
+                val renewed =
+                    runCatching { loginRepository.renewWebCookie(WebCredentials(currentWebCookies(), refreshToken)) }
+                        .onFailureExceptCancellation { error ->
+                            logger.warn(error) { "Failed to renew web cookies" }
+                        }.getOrElse {
+                            // 旧的凭证原样留着：服务端没收到确认，它们还能用
+                            return CredentialRenewal.Failed
+                        }
+                if (renewed !is WebCookieRenewal.Refreshed) return CredentialRenewal.NothingToDo
+
+                // 账号已经换了（退出、切换）时 storeCredentials 会拒收：这套新 Cookie 是上一个账号的
+                val stored =
+                    runCatching { storeCredentials(renewed.toAuthData(requestedUid)) }
+                        .onFailureExceptCancellation { error ->
+                            logger.warn(error) { "Failed to store renewed web cookies" }
+                        }.getOrDefault(false)
+                if (!stored) return CredentialRenewal.NothingToDo
+
+                // 确认失败不算续期失败：新 Cookie 已经存好、能用，只是旧的没被作废
+                val confirmed =
+                    runCatching {
+                        loginRepository.confirmWebCookieRenewal(
+                            credentials = WebCredentials(renewed.cookies, renewed.refreshToken),
+                            oldRefreshToken = refreshToken,
+                        )
+                    }.onFailureExceptCancellation { error ->
+                        logger.warn(error) { "Failed to confirm the web cookie renewal" }
+                    }.getOrDefault(false)
+                if (confirmed) {
+                    logger.info { "Web cookies renewed" }
+                } else {
+                    logger.warn { "Web cookies renewed, but the old ones were not retired" }
+                }
+                return CredentialRenewal.Renewed
+            }
+
+            return expiringIn(now, Prefs.tokenExpiredDate.time)
+        }
+
+        /** 当前账号在 Prefs 里的 Web Cookie。 */
+        private fun currentWebCookies(): WebCookies =
+            WebCookies(
+                dedeUserId = Prefs.uid,
+                dedeUserIdCkMd5 = Prefs.uidCkMd5,
+                sid = Prefs.sid,
+                biliJct = Prefs.biliJct,
+                sessData = Prefs.sessData,
+                expiredDate = Date(Prefs.tokenExpiredDate.time),
+            )
+
+        /** 续期拿到的凭证。账号不变，access_token 仍是空的（Web 登录没有）。 */
+        private fun WebCookieRenewal.Refreshed.toAuthData(requestedUid: Long): AuthData =
+            AuthData(
+                uid = requestedUid,
+                uidCkMd5 = cookies.dedeUserIdCkMd5,
+                sid = cookies.sid,
+                biliJct = cookies.biliJct,
+                sessData = cookies.sessData,
+                tokenExpiredDate = cookies.expiredDate.time,
+                accessToken = "",
+                refreshToken = refreshToken,
+            )
+
+        /**
+         * 把续期后的凭证写进 Room、Prefs 和请求层。
+         *
+         * @return 是否写了；账号已经不是这个了（退出、切换）或者换回来的不是同一个账号时返回 false
+         */
+        private suspend fun storeCredentials(authData: AuthData): Boolean {
+            val sameAccount = Prefs.isLogin && Prefs.uid == authData.uid && authData.uidCkMd5 == Prefs.uidCkMd5
+            if (!sameAccount) {
+                logger.warn { "Account changed while renewing cookies, renewed credentials dropped" }
+                return false
+            }
+            // 多账号表里也要换：切走再切回来时用的是这里存的凭证
+            userDao.findUserByUid(authData.uid)?.let { user ->
+                user.auth = authData.toJson()
+                userDao.update(user)
+            }
+            authData.saveToPrefs()
+            syncToAuthRepository(
+                uid = authData.uid,
+                sessData = authData.sessData,
+                biliJct = authData.biliJct,
+                accessToken = authData.accessToken,
+            )
+            return true
+        }
+
+        /** 没法自动续期的凭证快到期了：从到期前 [EXPIRY_REMIND_DAYS] 天起提醒。 */
+        private fun expiringIn(
+            now: Long,
+            expiresAt: Long,
+        ): CredentialRenewal {
+            if (expiresAt <= 0L) return CredentialRenewal.NothingToDo
+            val daysLeft = TimeUnit.MILLISECONDS.toDays(expiresAt - now)
+            return if (daysLeft in 0..EXPIRY_REMIND_DAYS.toLong()) {
+                CredentialRenewal.Expiring(daysLeft.toInt())
+            } else {
+                CredentialRenewal.NothingToDo
+            }
+        }
+
+        private companion object {
+            /** 没法自动续期的凭证，从到期前这么多天开始提醒。 */
+            const val EXPIRY_REMIND_DAYS = 14
+        }
     }
+
+/**
+ * 登录凭证续期的结果，见 [AccountRepositoryImpl.renewCredentials]。
+ */
+sealed interface CredentialRenewal {
+    /** 不用做什么。 */
+    data object NothingToDo : CredentialRenewal
+
+    /** Cookie 已经换成新的，也存下来了。 */
+    data object Renewed : CredentialRenewal
+
+    /** 服务端要求续期但没成功，或者凭证已经失效：旧的原样留着，但随时可能不能用，要重新登录。 */
+    data object Failed : CredentialRenewal
+
+    /**
+     * 没法自动续期的凭证快到期了。
+     *
+     * @property daysLeft 还剩几天，0 表示今天到期
+     */
+    data class Expiring(
+        val daysLeft: Int,
+    ) : CredentialRenewal
+}
 
 /**
  * 账户 UI 状态。

@@ -12,10 +12,13 @@ import coil3.network.okhttp.OkHttpNetworkFetcherFactory
 import coil3.request.crossfade
 import dagger.hilt.android.HiltAndroidApp
 import dev.frost819.newbv.BuildConfig
+import dev.frost819.newbv.app.data.AccountRepositoryImpl
+import dev.frost819.newbv.app.data.CredentialRenewal
 import dev.frost819.newbv.app.data.danmaku.DanmakuFilterRepository
 import dev.frost819.newbv.app.network.HttpServer
 import dev.frost819.newbv.app.network.cast.CastReceiver
 import dev.frost819.newbv.app.util.CacheManager
+import dev.frost819.newbv.app.util.ToastUtils
 import dev.frost819.newbv.biliapi.http.BiliHttpApi
 import dev.frost819.newbv.biliapi.http.util.BiliNetworkConfig
 import dev.frost819.newbv.biliapi.http.util.BiliOkHttpClient
@@ -26,11 +29,14 @@ import dev.frost819.newbv.biliapi.util.BiliLogger
 import dev.frost819.newbv.core.log.CrashHandler
 import dev.frost819.newbv.core.log.CrashUploader
 import dev.frost819.newbv.core.log.Loggers
+import dev.frost819.newbv.core.util.onFailureExceptCancellation
 import dev.frost819.newbv.data.datastore.Prefs
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okio.Path.Companion.toPath
 import java.io.File
@@ -83,6 +89,10 @@ class BVApplication : Application() {
      */
     @Inject
     lateinit var playerHttpClientProvider: Provider<OkHttpClient>
+
+    /** 账号仓库用 [Provider] 延迟解析：`Prefs.init` 之前不能构造它，续期检查在 IO 线程上取。 */
+    @Inject
+    lateinit var accountRepositoryProvider: Provider<AccountRepositoryImpl>
 
     override fun onCreate() {
         super.onCreate()
@@ -141,6 +151,40 @@ class BVApplication : Application() {
                     BiliHttpApi.buvid3 = spiResult.buvid3
                     BiliHttpApi.deviceCookies = spiResult.deviceCookies
                 }
+            }
+        }
+
+        // 登录凭证自动续期：启动一会儿之后查一次，之后每天查一次（做什么、为什么见 AccountRepositoryImpl.renewCredentials）。
+        // 仓库在 IO 线程上取：它的依赖链里有数据库和一堆仓库，不在主线程上构造。
+        CoroutineScope(Dispatchers.IO + SupervisorJob()).launch {
+            val accountRepository = accountRepositoryProvider.get()
+            delay(CREDENTIAL_CHECK_DELAY_MS)
+            var notify = true
+            while (true) {
+                // 这个循环在应用进程里一直跑：里面任何一处抛出来都是未捕获异常，整个应用跟着退
+                val message =
+                    when (
+                        val renewal =
+                            runCatching { accountRepository.renewCredentials() }
+                                .onFailureExceptCancellation { error ->
+                                    logger.warn(error) { "Credential renewal check failed" }
+                                }.getOrNull()
+                    ) {
+                        is CredentialRenewal.Expiring ->
+                            if (renewal.daysLeft <= 0) {
+                                "登录凭证今天过期，请重新扫码登录"
+                            } else {
+                                "登录凭证 ${renewal.daysLeft} 天后过期，请重新扫码登录"
+                            }
+                        CredentialRenewal.Failed -> "登录凭证需要续期但没有成功，请重新扫码登录"
+                        else -> null
+                    }
+                // 只在启动后的这一次提醒：之后每天查的时候应用多半早就退到后台了，Toast 会盖在别的应用上面
+                if (message != null && notify) {
+                    withContext(Dispatchers.Main) { ToastUtils.show(this@BVApplication, message) }
+                }
+                notify = false
+                delay(CREDENTIAL_CHECK_INTERVAL_MS)
             }
         }
 
@@ -244,5 +288,11 @@ class BVApplication : Application() {
 
     companion object {
         private const val TAG = "BVApplication"
+
+        /** 启动后多久第一次查登录凭证：让开启动时扎堆的网络请求。 */
+        private const val CREDENTIAL_CHECK_DELAY_MS = 15_000L
+
+        /** 之后每隔多久再查一次。 */
+        private const val CREDENTIAL_CHECK_INTERVAL_MS = 24L * 60 * 60 * 1000
     }
 }

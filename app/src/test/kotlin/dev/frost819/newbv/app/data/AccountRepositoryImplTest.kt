@@ -5,12 +5,17 @@ import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.datastore.preferences.core.Preferences
 import com.google.common.truth.Truth.assertThat
 import dev.frost819.newbv.app.data.danmaku.DanmakuFilterRepository
+import dev.frost819.newbv.biliapi.entity.login.WebCookieRenewal
+import dev.frost819.newbv.biliapi.entity.login.WebCookies
+import dev.frost819.newbv.biliapi.entity.login.WebCredentials
 import dev.frost819.newbv.biliapi.http.BiliHttpApi
+import dev.frost819.newbv.biliapi.http.entity.AuthFailureException
 import dev.frost819.newbv.biliapi.http.entity.BiliResponse
 import dev.frost819.newbv.biliapi.http.entity.user.LevelInfo
 import dev.frost819.newbv.biliapi.http.entity.user.MyInfoData
 import dev.frost819.newbv.biliapi.repositories.AuthRepository
 import dev.frost819.newbv.biliapi.repositories.ChannelRepository
+import dev.frost819.newbv.biliapi.repositories.LoginRepository
 import dev.frost819.newbv.data.datastore.Prefs
 import dev.frost819.newbv.data.db.dao.UserDao
 import dev.frost819.newbv.data.db.entity.UserEntity
@@ -19,6 +24,7 @@ import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.mockkObject
+import io.mockk.slot
 import io.mockk.verify
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -32,6 +38,8 @@ import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.TestInstance
 import java.io.File
+import java.util.Date
+import java.util.concurrent.TimeUnit
 
 /**
  * [AccountRepositoryImpl] 的单元测试。
@@ -46,6 +54,7 @@ class AccountRepositoryImplTest {
     private lateinit var authRepository: AuthRepository
     private lateinit var channelRepository: ChannelRepository
     private lateinit var videoInfoRepository: VideoInfoRepository
+    private lateinit var loginRepository: LoginRepository
     private lateinit var repository: AccountRepositoryImpl
 
     companion object {
@@ -81,6 +90,7 @@ class AccountRepositoryImplTest {
         videoInfoRepository = mockk(relaxed = true)
         authRepository = AuthRepository()
         channelRepository = mockk(relaxed = true)
+        loginRepository = mockk(relaxed = true)
 
         mockkObject(BiliHttpApi)
         val myInfoData = mockk<MyInfoData>(relaxed = true)
@@ -139,6 +149,7 @@ class AccountRepositoryImplTest {
             channelRepository,
             danmakuFilterRepository,
             videoInfoRepository,
+            loginRepository,
         )
     }
 
@@ -728,4 +739,226 @@ class AccountRepositoryImplTest {
         repository.toggleIncognitoMode()
         assertThat(repository.uiState.value.incognitoMode).isEqualTo(initial)
     }
+
+    // ===== 凭证自动续期 =====
+
+    /** 固定的「现在」。 */
+    private val now = 1_800_000_000_000L
+
+    /** 服务端换回来的一套新 Cookie。 */
+    private val renewed
+        get() =
+            WebCookieRenewal.Refreshed(
+                cookies =
+                    WebCookies(
+                        dedeUserId = 42L,
+                        dedeUserIdCkMd5 = "ckmd5",
+                        sid = "sid-new",
+                        biliJct = "jct-new",
+                        sessData = "sess-new",
+                        expiredDate = Date(now + TimeUnit.DAYS.toMillis(180)),
+                    ),
+                refreshToken = "refresh-new",
+            )
+
+    /** 当前的 Web 扫码登录账号写进 Prefs（没有 access_token，带 Cookie 的刷新口令）。 */
+    private fun logInAsWeb(refreshToken: String = "refresh-old") {
+        AuthData(
+            uid = 42L,
+            uidCkMd5 = "ckmd5",
+            sid = "sid-old",
+            biliJct = "jct-old",
+            sessData = "sess-old",
+            tokenExpiredDate = now + TimeUnit.DAYS.toMillis(30),
+            accessToken = "",
+            refreshToken = refreshToken,
+        ).saveToPrefs()
+    }
+
+    @Test
+    fun `renewCredentials does nothing when logged out`() =
+        runTest {
+            assertThat(repository.renewCredentials(now = now)).isEqualTo(CredentialRenewal.NothingToDo)
+
+            coVerify(exactly = 0) { loginRepository.renewWebCookie(any()) }
+        }
+
+    @Test
+    fun `renewCredentials stores renewed cookies everywhere before confirming with the old token`() =
+        runTest {
+            logInAsWeb()
+            coEvery { loginRepository.renewWebCookie(any()) } returns renewed
+            coEvery { loginRepository.confirmWebCookieRenewal(any(), any()) } coAnswers {
+                // 确认之后旧 Cookie 就作废了，所以走到这一步时新的必须已经存好
+                assertThat(Prefs.sessData).isEqualTo("sess-new")
+                true
+            }
+            val stored = userWithUid(42L)
+            coEvery { userDao.findUserByUid(42L) } returns stored
+
+            assertThat(repository.renewCredentials(now = now)).isEqualTo(CredentialRenewal.Renewed)
+
+            val sent = slot<WebCredentials>()
+            coVerify(exactly = 1) { loginRepository.renewWebCookie(capture(sent)) }
+            assertThat(sent.captured.cookies.sessData).isEqualTo("sess-old")
+            assertThat(sent.captured.cookies.biliJct).isEqualTo("jct-old")
+            assertThat(sent.captured.refreshToken).isEqualTo("refresh-old")
+            coVerify(exactly = 1) {
+                loginRepository.confirmWebCookieRenewal(match { it.cookies.biliJct == "jct-new" }, "refresh-old")
+            }
+
+            assertThat(Prefs.sessData).isEqualTo("sess-new")
+            assertThat(Prefs.biliJct).isEqualTo("jct-new")
+            assertThat(Prefs.sid).isEqualTo("sid-new")
+            assertThat(Prefs.refreshToken).isEqualTo("refresh-new")
+            assertThat(Prefs.tokenExpiredDate.time).isEqualTo(renewed.cookies.expiredDate.time)
+            assertThat(Prefs.accessToken).isEmpty()
+            assertThat(authRepository.sessionData).isEqualTo("sess-new")
+            assertThat(authRepository.biliJct).isEqualTo("jct-new")
+            // 多账号表里存的是同一套
+            val saved = AuthData.fromJson(stored.auth)
+            assertThat(saved.sessData).isEqualTo("sess-new")
+            assertThat(saved.refreshToken).isEqualTo("refresh-new")
+            assertThat(saved.tokenExpiredDate).isEqualTo(renewed.cookies.expiredDate.time)
+        }
+
+    @Test
+    fun `renewCredentials keeps everything when the server says no refresh is needed`() =
+        runTest {
+            logInAsWeb()
+            coEvery { loginRepository.renewWebCookie(any()) } returns WebCookieRenewal.NotNeeded
+
+            assertThat(repository.renewCredentials(now = now)).isEqualTo(CredentialRenewal.NothingToDo)
+
+            assertThat(Prefs.sessData).isEqualTo("sess-old")
+            coVerify(exactly = 0) { loginRepository.confirmWebCookieRenewal(any(), any()) }
+        }
+
+    @Test
+    fun `renewCredentials keeps the old cookies when the server rejects the renewal`() =
+        runTest {
+            logInAsWeb()
+            coEvery { loginRepository.renewWebCookie(any()) } throws IllegalStateException("refresh_csrf 错误")
+
+            assertThat(repository.renewCredentials(now = now)).isEqualTo(CredentialRenewal.Failed)
+
+            assertThat(Prefs.sessData).isEqualTo("sess-old")
+            assertThat(Prefs.refreshToken).isEqualTo("refresh-old")
+            assertThat(Prefs.isLogin).isTrue()
+            coVerify(exactly = 0) { loginRepository.confirmWebCookieRenewal(any(), any()) }
+        }
+
+    @Test
+    fun `renewCredentials reports cookies the server no longer accepts`() =
+        runTest {
+            logInAsWeb()
+            coEvery { loginRepository.renewWebCookie(any()) } throws AuthFailureException("账号未登录")
+
+            assertThat(repository.renewCredentials(now = now)).isEqualTo(CredentialRenewal.Failed)
+
+            assertThat(Prefs.sessData).isEqualTo("sess-old")
+        }
+
+    @Test
+    fun `renewCredentials still counts as renewed when only the confirmation fails`() =
+        runTest {
+            logInAsWeb()
+            coEvery { loginRepository.renewWebCookie(any()) } returns renewed
+            coEvery { loginRepository.confirmWebCookieRenewal(any(), any()) } throws IllegalStateException("boom")
+
+            assertThat(repository.renewCredentials(now = now)).isEqualTo(CredentialRenewal.Renewed)
+
+            assertThat(Prefs.sessData).isEqualTo("sess-new")
+            assertThat(authRepository.sessionData).isEqualTo("sess-new")
+        }
+
+    @Test
+    fun `renewCredentials drops renewed cookies when the account was switched meanwhile`() =
+        runTest {
+            logInAsWeb()
+            coEvery { loginRepository.renewWebCookie(any()) } coAnswers {
+                // 等响应的这段时间里用户换了号
+                AuthData(
+                    uid = 7L,
+                    uidCkMd5 = "other-md5",
+                    sid = "sid-other",
+                    biliJct = "jct-other",
+                    sessData = "sess-other",
+                    tokenExpiredDate = now + TimeUnit.DAYS.toMillis(30),
+                ).saveToPrefs()
+                renewed
+            }
+
+            assertThat(repository.renewCredentials(now = now)).isEqualTo(CredentialRenewal.NothingToDo)
+
+            // 新 Cookie 是 42 号的，不能盖到 7 号头上；也不去确认，免得把 42 号的旧 Cookie 作废
+            assertThat(Prefs.uid).isEqualTo(7L)
+            assertThat(Prefs.sessData).isEqualTo("sess-other")
+            coVerify(exactly = 0) { loginRepository.confirmWebCookieRenewal(any(), any()) }
+        }
+
+    @Test
+    fun `renewCredentials drops renewed cookies when the user signed out meanwhile`() =
+        runTest {
+            logInAsWeb()
+            coEvery { loginRepository.renewWebCookie(any()) } coAnswers {
+                Prefs.isLogin = false
+                renewed
+            }
+
+            assertThat(repository.renewCredentials(now = now)).isEqualTo(CredentialRenewal.NothingToDo)
+
+            assertThat(Prefs.isLogin).isFalse()
+            assertThat(Prefs.sessData).isEqualTo("sess-old")
+        }
+
+    @Test
+    fun `renewCredentials does not touch tv logins and reports them when they are about to expire`() =
+        runTest {
+            AuthData
+                .fromJson(
+                    userWithAccessToken(42L).auth,
+                ).copy(tokenExpiredDate = now + TimeUnit.DAYS.toMillis(5))
+                .saveToPrefs()
+
+            assertThat(repository.renewCredentials(now = now)).isEqualTo(CredentialRenewal.Expiring(daysLeft = 5))
+
+            coVerify(exactly = 0) { loginRepository.renewWebCookie(any()) }
+        }
+
+    @Test
+    fun `renewCredentials reports credentials that expire today as zero days left`() =
+        runTest {
+            AuthData
+                .fromJson(
+                    userWithAccessToken(42L).auth,
+                ).copy(tokenExpiredDate = now + TimeUnit.HOURS.toMillis(3))
+                .saveToPrefs()
+
+            assertThat(repository.renewCredentials(now = now)).isEqualTo(CredentialRenewal.Expiring(daysLeft = 0))
+        }
+
+    @Test
+    fun `renewCredentials stays quiet while the credentials are far from expiring`() =
+        runTest {
+            AuthData
+                .fromJson(
+                    userWithAccessToken(42L).auth,
+                ).copy(tokenExpiredDate = now + TimeUnit.DAYS.toMillis(15))
+                .saveToPrefs()
+
+            assertThat(repository.renewCredentials(now = now)).isEqualTo(CredentialRenewal.NothingToDo)
+        }
+
+    @Test
+    fun `renewCredentials cannot renew a web login made before refresh tokens were kept`() =
+        runTest {
+            // 旧版本做的 Web 扫码登录：没有 access_token，也没有刷新口令
+            logInAsWeb(refreshToken = "")
+            AuthData.fromPrefs().copy(tokenExpiredDate = now + TimeUnit.DAYS.toMillis(3)).saveToPrefs()
+
+            assertThat(repository.renewCredentials(now = now)).isEqualTo(CredentialRenewal.Expiring(daysLeft = 3))
+
+            coVerify(exactly = 0) { loginRepository.renewWebCookie(any()) }
+        }
 }

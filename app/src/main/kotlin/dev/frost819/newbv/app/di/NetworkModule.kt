@@ -8,8 +8,6 @@ import dagger.hilt.android.qualifiers.ApplicationContext
 import dagger.hilt.components.SingletonComponent
 import dev.frost819.newbv.BuildConfig
 import dev.frost819.newbv.app.data.AccountRepositoryImpl
-import dev.frost819.newbv.app.data.VideoInfoRepository
-import dev.frost819.newbv.app.data.danmaku.DanmakuFilterRepository
 import dev.frost819.newbv.app.diagnostics.DiagnosticsCollector
 import dev.frost819.newbv.app.network.DiagnosticsBundleStore
 import dev.frost819.newbv.app.network.HttpServer
@@ -38,7 +36,6 @@ import dev.frost819.newbv.core.interaction.InteractionTracker
 import dev.frost819.newbv.core.log.CrashHandler
 import dev.frost819.newbv.core.log.CrashUploader
 import dev.frost819.newbv.data.datastore.Prefs
-import dev.frost819.newbv.data.db.dao.UserDao
 import dev.frost819.newbv.data.repository.AccountRepository
 import dev.frost819.newbv.data.repository.SearchHistoryRepository
 import dev.frost819.newbv.data.repository.SearchHistoryRepositoryImpl
@@ -307,14 +304,7 @@ object NetworkModule {
      */
     @Provides
     @Singleton
-    fun provideAccountRepository(
-        userDao: UserDao,
-        authRepository: AuthRepository,
-        channelRepository: ChannelRepository,
-        danmakuFilterRepository: DanmakuFilterRepository,
-        videoInfoRepository: VideoInfoRepository,
-    ): AccountRepository =
-        AccountRepositoryImpl(userDao, authRepository, channelRepository, danmakuFilterRepository, videoInfoRepository)
+    fun provideAccountRepository(impl: AccountRepositoryImpl): AccountRepository = impl
 
     /**
      * 提供 [SearchRepository] 单例。

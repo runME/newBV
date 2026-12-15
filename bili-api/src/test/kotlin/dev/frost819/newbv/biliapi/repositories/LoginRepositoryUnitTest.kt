@@ -2,9 +2,17 @@ package dev.frost819.newbv.biliapi.repositories
 
 import com.google.common.truth.Truth.assertThat
 import dev.frost819.newbv.biliapi.entity.login.QrLoginState
+import dev.frost819.newbv.biliapi.entity.login.WebCookieRenewal
+import dev.frost819.newbv.biliapi.entity.login.WebCookies
+import dev.frost819.newbv.biliapi.entity.login.WebCredentials
 import dev.frost819.newbv.biliapi.http.BiliPassportHttpApi
+import dev.frost819.newbv.biliapi.http.CookieCredentials
+import dev.frost819.newbv.biliapi.http.entity.AuthFailureException
 import dev.frost819.newbv.biliapi.http.entity.BiliResponse
+import dev.frost819.newbv.biliapi.http.entity.BiliResponseWithoutData
 import dev.frost819.newbv.biliapi.http.entity.login.CaptchaData
+import dev.frost819.newbv.biliapi.http.entity.login.WebCookieInfoData
+import dev.frost819.newbv.biliapi.http.entity.login.WebCookieRefreshData
 import dev.frost819.newbv.biliapi.http.entity.login.qr.AppQRDataRequest
 import dev.frost819.newbv.biliapi.http.entity.login.qr.AppQRLoginData
 import dev.frost819.newbv.biliapi.http.entity.login.qr.RequestWebQRData
@@ -15,6 +23,7 @@ import dev.frost819.newbv.biliapi.util.BiliLogger
 import io.ktor.http.Cookie
 import io.ktor.util.date.GMTDate
 import io.mockk.coEvery
+import io.mockk.coVerify
 import io.mockk.mockkObject
 import io.mockk.unmockkObject
 import kotlinx.coroutines.test.runTest
@@ -23,6 +32,7 @@ import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
 import java.io.ByteArrayOutputStream
 import java.io.PrintStream
+import java.util.Date
 
 /**
  * [LoginRepository] 的单元测试。
@@ -688,5 +698,207 @@ class LoginRepositoryUnitTest {
             assertThat(result.dedeUserId).isEqualTo(12345L)
             assertThat(result.dedeUserIdCkMd5).isEqualTo("ckmd5abc")
             assertThat(result.sid).isEqualTo("sid123")
+        }
+
+    // ------------------------------------------------------------------
+    // Web Cookie 续期
+    // ------------------------------------------------------------------
+
+    private val newExpiresAt = 1_900_000_000_000L
+
+    private val webCredentials =
+        WebCredentials(
+            cookies =
+                WebCookies(
+                    dedeUserId = 12345L,
+                    dedeUserIdCkMd5 = "abc",
+                    sid = "sid123",
+                    biliJct = "jct456",
+                    sessData = "sess789",
+                    expiredDate = Date(0),
+                ),
+            refreshToken = "rt-old",
+        )
+
+    private val renewedCredentials =
+        WebCredentials(
+            cookies =
+                WebCookies(
+                    dedeUserId = 12345L,
+                    dedeUserIdCkMd5 = "abc",
+                    sid = "sid-new",
+                    biliJct = "jct-new",
+                    sessData = "sess-new",
+                    expiredDate = Date(newExpiresAt),
+                ),
+            refreshToken = "rt-new",
+        )
+
+    /** `cookie/info` 说要刷新，对应页面里有实时刷新口令。 */
+    private fun stubRenewalUpToRefreshCsrf() {
+        coEvery { BiliPassportHttpApi.getWebCookieInfo(any()) } returns
+            BiliResponse(
+                code = 0,
+                message = "0",
+                data = WebCookieInfoData(refresh = true, timestamp = 1_800_000_000_000L),
+            )
+        coEvery { BiliPassportHttpApi.getCorrespondPage(any(), any()) } returns
+            """<html><body><div id="1-name">csrf-live</div></body></html>"""
+    }
+
+    @Test
+    fun `checkWebQrLoginState keeps the cookie refresh token`() =
+        runTest {
+            coEvery { BiliPassportHttpApi.loginWithWebQR(any()) } returns
+                Pair(
+                    BiliResponse(
+                        code = 0,
+                        message = "成功",
+                        data =
+                            WebQRLoginData(
+                                url = "",
+                                refreshToken = "rt",
+                                timestamp = 0L,
+                                code = 0,
+                                message = "成功",
+                            ),
+                    ),
+                    listOf(
+                        Cookie(name = "DedeUserID", value = "12345", expires = GMTDate(0)),
+                        Cookie(name = "DedeUserID__ckMd5", value = "abc"),
+                        Cookie(name = "sid", value = "sid123"),
+                        Cookie(name = "bili_jct", value = "jct456"),
+                        Cookie(name = "SESSDATA", value = "sess789"),
+                    ),
+                )
+
+            val result = repository.checkWebQrLoginState("test-key")
+
+            assertThat(result.state).isEqualTo(QrLoginState.Success)
+            assertThat(result.refreshToken).isEqualTo("rt")
+        }
+
+    @Test
+    fun `renewWebCookie stops when the server says no refresh is needed`() =
+        runTest {
+            coEvery { BiliPassportHttpApi.getWebCookieInfo(any()) } returns
+                BiliResponse(code = 0, message = "0", data = WebCookieInfoData(refresh = false, timestamp = 1L))
+
+            assertThat(repository.renewWebCookie(webCredentials)).isEqualTo(WebCookieRenewal.NotNeeded)
+
+            coVerify(exactly = 0) { BiliPassportHttpApi.getCorrespondPage(any(), any()) }
+        }
+
+    @Test
+    fun `renewWebCookie returns the new cookies and refresh token`() =
+        runTest {
+            stubRenewalUpToRefreshCsrf()
+            coEvery { BiliPassportHttpApi.refreshWebCookie(any(), any(), any()) } returns
+                Pair(
+                    BiliResponse(code = 0, message = "0", data = WebCookieRefreshData(refreshToken = "rt-new")),
+                    listOf(
+                        Cookie(name = "DedeUserID", value = "12345", expires = GMTDate(newExpiresAt)),
+                        Cookie(name = "DedeUserID__ckMd5", value = "abc"),
+                        Cookie(name = "sid", value = "sid-new"),
+                        Cookie(name = "bili_jct", value = "jct-new"),
+                        Cookie(name = "SESSDATA", value = "sess-new"),
+                    ),
+                )
+
+            val result = repository.renewWebCookie(webCredentials)
+
+            assertThat(result).isEqualTo(WebCookieRenewal.Refreshed(renewedCredentials.cookies, "rt-new"))
+            // 鉴权用当前这一套 Cookie，实时刷新口令取自对应页面，持久化口令带的是旧的
+            coVerify(exactly = 1) {
+                BiliPassportHttpApi.getWebCookieInfo(
+                    CookieCredentials(dedeUserId = 12345L, biliJct = "jct456", sessData = "sess789"),
+                )
+            }
+            coVerify(exactly = 1) { BiliPassportHttpApi.refreshWebCookie(any(), "csrf-live", "rt-old") }
+        }
+
+    @Test
+    fun `renewWebCookie throws when the correspond page has no refresh csrf`() =
+        runTest {
+            coEvery { BiliPassportHttpApi.getWebCookieInfo(any()) } returns
+                BiliResponse(code = 0, message = "0", data = WebCookieInfoData(refresh = true, timestamp = 1L))
+            // correspondPath 不对或过期时是一个 404 页面
+            coEvery { BiliPassportHttpApi.getCorrespondPage(any(), any()) } returns "<html>404</html>"
+
+            val error = runCatching { repository.renewWebCookie(webCredentials) }.exceptionOrNull()
+
+            assertThat(error).isInstanceOf(IllegalStateException::class.java)
+            coVerify(exactly = 0) { BiliPassportHttpApi.refreshWebCookie(any(), any(), any()) }
+        }
+
+    @Test
+    fun `renewWebCookie passes a rejected refresh through`() =
+        runTest {
+            stubRenewalUpToRefreshCsrf()
+            coEvery { BiliPassportHttpApi.refreshWebCookie(any(), any(), any()) } returns
+                Pair(
+                    BiliResponse(code = 86095, message = "refresh_token 与 cookie 不匹配", data = WebCookieRefreshData()),
+                    emptyList(),
+                )
+
+            val error = runCatching { repository.renewWebCookie(webCredentials) }.exceptionOrNull()
+
+            assertThat(error).isInstanceOf(IllegalStateException::class.java)
+            // 原因是服务端给的那句话
+            assertThat(error?.message).contains("不匹配")
+        }
+
+    @Test
+    fun `renewWebCookie surfaces expired cookies as an auth failure`() =
+        runTest {
+            coEvery { BiliPassportHttpApi.getWebCookieInfo(any()) } returns
+                BiliResponse(code = -101, message = "账号未登录", data = null)
+
+            val error = runCatching { repository.renewWebCookie(webCredentials) }.exceptionOrNull()
+
+            assertThat(error).isInstanceOf(AuthFailureException::class.java)
+        }
+
+    @Test
+    fun `confirmWebCookieRenewal says whether the server accepted`() =
+        runTest {
+            coEvery { BiliPassportHttpApi.confirmWebCookieRefresh(any(), any()) } returns
+                BiliResponseWithoutData(code = 0, message = "0", ttl = 1)
+            assertThat(repository.confirmWebCookieRenewal(renewedCredentials, oldRefreshToken = "rt-old")).isTrue()
+
+            coEvery { BiliPassportHttpApi.confirmWebCookieRefresh(any(), any()) } returns
+                BiliResponseWithoutData(code = -400, message = "请求错误", ttl = 1)
+            assertThat(repository.confirmWebCookieRenewal(renewedCredentials, oldRefreshToken = "rt-old")).isFalse()
+
+            // 带的是新的 Cookie（csrf 取新的 bili_jct）和旧的持久化口令
+            coVerify(exactly = 2) {
+                BiliPassportHttpApi.confirmWebCookieRefresh(
+                    CookieCredentials(dedeUserId = 12345L, biliJct = "jct-new", sessData = "sess-new"),
+                    "rt-old",
+                )
+            }
+        }
+
+    @Test
+    fun `renewWebCookie never writes credentials to the log`() =
+        runTest {
+            stubRenewalUpToRefreshCsrf()
+            coEvery { BiliPassportHttpApi.refreshWebCookie(any(), any(), any()) } returns
+                Pair(
+                    BiliResponse(code = 0, message = "0", data = WebCookieRefreshData(refreshToken = "rt-new")),
+                    listOf(
+                        Cookie(name = "DedeUserID", value = "12345", expires = GMTDate(newExpiresAt)),
+                        Cookie(name = "DedeUserID__ckMd5", value = "abc"),
+                        Cookie(name = "sid", value = "sid-new"),
+                        Cookie(name = "bili_jct", value = "jct-new"),
+                        Cookie(name = "SESSDATA", value = "sess-new"),
+                    ),
+                )
+
+            val logged = captureBiliApiLog { repository.renewWebCookie(webCredentials) }
+
+            for (secret in listOf("sess789", "jct456", "rt-old", "csrf-live", "sess-new", "jct-new", "rt-new")) {
+                assertThat(logged).doesNotContain(secret)
+            }
         }
 }

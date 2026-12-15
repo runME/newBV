@@ -17,7 +17,9 @@ import java.util.Date
  * @property sessData SESSDATA Cookie。
  * @property tokenExpiredDate Token 过期时间。
  * @property accessToken App 接口 Access Token（TV QR 登录时有值）。
- * @property refreshToken App 接口 Refresh Token。
+ * @property refreshToken 刷新口令，是哪一种看 [accessToken]：TV QR 登录是 App 的 refresh_token（没有公开的
+ *   续期接口，用不上）；Web QR 登录是 Cookie 的刷新口令，[AccountRepositoryImpl.renewCredentials] 用它续期 Cookie。
+ *   空串表示没有。
  */
 @Serializable
 data class AuthData(

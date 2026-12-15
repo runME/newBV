@@ -207,7 +207,7 @@ class LoginViewModel
          *
          * @param cookies 登录返回的 Cookie 信息。
          * @param accessToken App 接口 token（WebQR 为 null）。
-         * @param refreshToken App 接口 refresh token（WebQR 为 null）。
+         * @param refreshToken 刷新口令：AppQR 是 App 的 refresh_token，WebQR 是 Cookie 的刷新口令（续期时用）。
          */
         private suspend fun handleLoginSuccess(
             cookies: WebCookies?,
