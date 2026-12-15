@@ -42,4 +42,46 @@ class FavoriteFoldersTest {
     fun `empty list returns null`() {
         assertThat(emptyList<FavoriteFolderMetadata>().defaultFavoriteFolder()).isNull()
     }
+
+    // ── withDefaultFolderSecond ──────────────────────────────────────
+
+    @Test
+    fun `default folder in first place moves to second and the rest keep their order`() {
+        val folders =
+            listOf(
+                folder(id = 1, title = "默认收藏夹"),
+                folder(id = 2, title = "儿童 英语"),
+                folder(id = 3, title = "纪录片"),
+                folder(id = 4, title = "电影"),
+            )
+
+        val ordered = folders.withDefaultFolderSecond()
+
+        assertThat(ordered.map { it.id }).containsExactly(2L, 1L, 3L, 4L).inOrder()
+    }
+
+    @Test
+    fun `default folder not in first place keeps the server order`() {
+        val folders =
+            listOf(folder(id = 2, title = "儿童 英语"), folder(id = 1, title = "默认收藏夹"), folder(id = 3, title = "电影"))
+
+        assertThat(folders.withDefaultFolderSecond()).isSameInstanceAs(folders)
+    }
+
+    @Test
+    fun `renamed default folder is left alone`() {
+        // 改过名的默认收藏夹认不出来：仍按接口顺序，不能靠「id 最小」去猜着挪
+        val folders = listOf(folder(id = 1, title = "我的收藏"), folder(id = 2, title = "儿童 英语"))
+
+        assertThat(folders.withDefaultFolderSecond().map { it.id }).containsExactly(1L, 2L).inOrder()
+    }
+
+    @Test
+    fun `single folder or empty list is returned unchanged`() {
+        val single = listOf(folder(id = 1, title = "默认收藏夹"))
+        val empty = emptyList<FavoriteFolderMetadata>()
+
+        assertThat(single.withDefaultFolderSecond()).isSameInstanceAs(single)
+        assertThat(empty.withDefaultFolderSecond()).isSameInstanceAs(empty)
+    }
 }

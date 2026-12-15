@@ -1316,4 +1316,26 @@ class PersonalViewModelTest {
         }
 
     // endregion
+
+    // ── 默认收藏夹排序 ─────────────────────────────────────────────────
+
+    @Test
+    fun `loadFavoriteFolders moves the default folder to second place and opens the first user folder`() =
+        runTest(testDispatcher) {
+            val folders = listOf(fakeFolder(1, "默认收藏夹"), fakeFolder(2, "儿童 英语"), fakeFolder(3, "纪录片"))
+            coEvery { favoriteRepo.getAllFavoriteFolderMetadataList(any(), any(), any(), any()) } returns folders
+            coEvery { favoriteRepo.getFavoriteFolderData(any(), any(), any(), any()) } returns
+                fakeFavoriteFolderData(listOf(fakeFavoriteItem(20)), hasMore = false)
+
+            val vm = createViewModel()
+            advanceUntilIdle()
+
+            assertThat(
+                vm.uiState.value.favoriteFolders
+                    .map { it.id },
+            ).containsExactly(2L, 1L, 3L).inOrder()
+            assertThat(vm.uiState.value.currentFolderId).isEqualTo(2)
+            coVerify(exactly = 1) { favoriteRepo.getFavoriteFolderData(2L, any(), any(), any()) }
+            coVerify(exactly = 0) { favoriteRepo.getFavoriteFolderData(1L, any(), any(), any()) }
+        }
 }

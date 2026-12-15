@@ -6,6 +6,7 @@ import androidx.lifecycle.viewModelScope
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dev.frost819.newbv.app.data.AccountRepositoryImpl
 import dev.frost819.newbv.app.util.stableKey
+import dev.frost819.newbv.app.util.withDefaultFolderSecond
 import dev.frost819.newbv.app.viewmodel.common.LatestRequest
 import dev.frost819.newbv.biliapi.entity.FavoriteFolderMetadata
 import dev.frost819.newbv.biliapi.entity.FavoriteItem
@@ -406,11 +407,13 @@ class PersonalViewModel
 
                 // 刷新、换号、退出登录会开始新一轮：上一个账号的收藏夹不能再落回来
                 if (!favoriteFolderRequest.isCurrent(generation)) return@restart
-                if (folders != null) {
+                // 默认收藏夹挪到第二位，用户自己建的第一个收藏夹排第一并默认打开
+                val ordered = folders?.withDefaultFolderSecond()
+                if (ordered != null) {
                     _uiState.update {
                         it.copy(
-                            favoriteFolders = folders,
-                            currentFolderId = folders.firstOrNull()?.id ?: it.currentFolderId,
+                            favoriteFolders = ordered,
+                            currentFolderId = ordered.firstOrNull()?.id ?: it.currentFolderId,
                         )
                     }
                 }
@@ -419,7 +422,7 @@ class PersonalViewModel
                 // 必须先清掉 loading 标志再加载列表：生产环境 viewModelScope 基于 Main.immediate，
                 // 收藏夹请求返回后协程经主线程消息队列恢复，这一步里 launch 出的嵌套协程会内联
                 // 执行到第一个挂起点，标志未清时列表加载会被防重入判断直接拦掉，收藏页一直停在空白
-                folders?.firstOrNull()?.let { loadFavoriteItems(it.id, forceRefresh = true) }
+                ordered?.firstOrNull()?.let { loadFavoriteItems(it.id, forceRefresh = true) }
             }
         }
 
