@@ -29,6 +29,7 @@ import androidx.navigation.NavController
 import dev.frost819.newbv.app.ui.component.FocusSaver
 import dev.frost819.newbv.app.ui.component.PersonalTabItem
 import dev.frost819.newbv.app.ui.component.TopNav
+import dev.frost819.newbv.app.util.orderPersonalTabs
 import dev.frost819.newbv.app.viewmodel.personal.PersonalViewModel
 import dev.frost819.newbv.data.datastore.PersonalTopNavItem
 import dev.frost819.newbv.data.datastore.Prefs
@@ -37,7 +38,7 @@ import androidx.compose.material3.Scaffold as Material3Scaffold
 /**
  * 个人页内容（TopNav + 4 个子 Tab）。
  *
- * 顶部 Tab 按首选项排序，Tab 切换使用 [AnimatedContent] 横向滑动。
+ * 顶部 Tab 由 [orderPersonalTabs] 排序（置顶的 Tab 在最左，收藏和历史相邻），Tab 切换使用 [AnimatedContent] 横向滑动。
  * 菜单键刷新当前 Tab 数据。
  *
  * @param navFocusRequester 顶部 Tab 的焦点请求器（由 MainScreen 传入）。
@@ -61,16 +62,8 @@ fun PersonalContent(
         runCatching { navFocusRequester.requestFocus() }
     }
 
-    val reorderedItems =
-        remember {
-            val allItems = PersonalTopNavItem.entries
-            val startIndex = allItems.indexOf(firstTab)
-            if (startIndex == -1) {
-                allItems.map { PersonalTabItem(it) }
-            } else {
-                (allItems.drop(startIndex) + allItems.take(startIndex)).map { PersonalTabItem(it) }
-            }
-        }
+    // 置顶的 Tab 在最左，收藏和历史始终相邻；不直接用枚举顺序（那是持久化用的）
+    val reorderedItems = remember { orderPersonalTabs(firstTab).map { PersonalTabItem(it) } }
 
     Material3Scaffold(
         topBar = {
