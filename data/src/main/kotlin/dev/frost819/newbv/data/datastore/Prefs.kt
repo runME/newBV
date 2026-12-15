@@ -24,6 +24,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.serialization.json.JsonElement
 import java.util.Date
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.properties.ReadWriteProperty
@@ -93,6 +94,29 @@ class PrefDelegate<T, P>(
     /** 重置内存缓存为默认值的持久化形式（用于 [Prefs.clear]）。 */
     internal fun resetToDefault() {
         flow.value = save(defaultValue)
+    }
+
+    /**
+     * 用备份里的值覆盖当前设置（[Prefs.importSettings] 用）。
+     *
+     * 给的是持久化后的原值，不经 [save]；类型以 [flow] 当前的值为准，对不上就什么都不做。
+     * 这里只更新内存，写盘由 [write] 接走：一次导入的所有设置合并成一次写盘。
+     *
+     * @param raw 备份里的值，已按当前类型解析好
+     * @param write 接住要写回 DataStore 的键值
+     * @return 是否覆盖了
+     */
+    internal fun overwriteWith(
+        raw: Any,
+        write: (key: Preferences.Key<P>, value: P) -> Unit,
+    ): Boolean {
+        val current = flow.value
+        if (current == null || raw::class != current::class) return false
+        @Suppress("UNCHECKED_CAST")
+        val value = raw as P
+        flow.value = value
+        write(key, value)
+        return true
     }
 }
 
@@ -192,21 +216,61 @@ object Prefs {
     ): PrefDelegate<T, P> = PrefDelegate(key, default, save, restore).also { registerDelegate(key, it) }
 
     /**
+     * 创建只留在本机的偏好：登录凭证、账号标识、设备身份。
+     *
+     * 这些值换一台设备后要么没用、要么是别人的，[exportSettings] 不收录，[importSettings] 也不认。
+     * 备份文件随时会被拷走、发给别人，新加的偏好只要沾账号或设备，就得用这个工厂声明。
+     *
+     * @param T 基本类型（String/Int/Boolean/Float/Long）
+     * @param key DataStore 键
+     * @param default 默认值
+     */
+    private fun <T> localOnlyPref(
+        key: Preferences.Key<T>,
+        default: T,
+    ): PrefDelegate<T, T> = pref(key, default).also { localOnlyKeys += key }
+
+    /**
+     * 创建只留在本机的对象映射偏好，含义同 [localOnlyPref]。
+     *
+     * @param T 业务类型
+     * @param P 持久化类型
+     * @param key DataStore 键
+     * @param default 默认值（业务类型）
+     * @param save 业务 → 持久化 转换
+     * @param restore 持久化 → 业务 转换
+     */
+    private fun <T, P> localOnlyPref(
+        key: Preferences.Key<P>,
+        default: T,
+        save: (T) -> P,
+        restore: (P) -> T,
+    ): PrefDelegate<T, P> = pref(key, default, save, restore).also { localOnlyKeys += key }
+
+    /**
      * 创建登录凭证字段（落盘加密）的委托：内存里是明文，写盘经 [CredentialCipher.encrypt]、读盘经 decrypt。
      *
      * 加密器在 [init] 之前都还能换（测试注入 JVM 密钥），所以 lambda 里是延迟读取 [credentialCipher]。
-     * 这些键登记到 [credentialKeys]，[migratePlaintextCredentials] 据此把升级上来的明文改成密文。
+     * 这些键登记到 [credentialKeys]，[migratePlaintextCredentials] 据此把升级上来的明文改成密文；
+     * 也登记到 [localOnlyKeys]，凭证不进备份。
      */
     private fun credential(key: Preferences.Key<String>): PrefDelegate<String, String> =
-        pref(
+        localOnlyPref(
             key,
             "",
             save = { credentialCipher.encrypt(it) },
             restore = { credentialCipher.decrypt(it) },
         ).also {
-            registerDelegate(key, it)
             credentialKeys += key
         }
+
+    /**
+     * 不进备份的键（登录凭证、账号标识、设备身份、黑名单），由 [localOnlyPref] 登记。
+     *
+     * 黑名单在备份文件里有自己的字段（导入时和本机名单合并），所以不重复收在设置里。
+     * 只在 object 初始化时写入，之后只读。
+     */
+    private val localOnlyKeys = mutableSetOf<Preferences.Key<*>>()
 
     /**
      * 凭证字段的加解密器。默认用 AndroidKeyStore（API 23+；21–22 与 KeyStore 不可用时退回明文）。
@@ -231,10 +295,10 @@ object Prefs {
     // --- 账号 & 认证（PRD 7.8） ---
 
     /** 是否已登录。 */
-    var isLogin by pref(PrefKeys.isLogin, false)
+    var isLogin by localOnlyPref(PrefKeys.isLogin, false)
 
     /** 当前登录用户 UID。 */
-    var uid by pref(PrefKeys.uid, 0L)
+    var uid by localOnlyPref(PrefKeys.uid, 0L)
 
     /** SID（会话标识）。 */
     var sid by credential(PrefKeys.sid)
@@ -246,10 +310,10 @@ object Prefs {
     var biliJct by credential(PrefKeys.biliJct)
 
     /** uid_ck_md5（登录校验值）。 */
-    var uidCkMd5 by pref(PrefKeys.uidCkMd5, "")
+    var uidCkMd5 by localOnlyPref(PrefKeys.uidCkMd5, "")
 
     /** Token 过期时间。 */
-    var tokenExpiredDate by pref(
+    var tokenExpiredDate by localOnlyPref(
         PrefKeys.tokenExpiredDate,
         Date(0),
         save = { it.time },
@@ -263,16 +327,16 @@ object Prefs {
     var refreshToken by credential(PrefKeys.refreshToken)
 
     /** buvid（设备标识），首次启动自动生成。 */
-    var buvid by pref(PrefKeys.buvid, "")
+    var buvid by localOnlyPref(PrefKeys.buvid, "")
 
     /** buvid3（Web 端设备标识），首次启动自动生成。 */
-    var buvid3 by pref(PrefKeys.buvid3, "")
+    var buvid3 by localOnlyPref(PrefKeys.buvid3, "")
 
     /** buvid3 是否已通过 SPI 接口注册（已注册则不再重复获取）。 */
-    var buvid3FromSpi by pref(PrefKeys.buvid3FromSpi, false)
+    var buvid3FromSpi by localOnlyPref(PrefKeys.buvid3FromSpi, false)
 
     /** 设备 cookie 字符串（buvid3 + b_nut 等），由 SPI 流程获取并持久化。 */
-    var deviceCookies by pref(PrefKeys.deviceCookies, "")
+    var deviceCookies by localOnlyPref(PrefKeys.deviceCookies, "")
 
     /** 无痕模式（不记录历史）。 */
     var incognitoMode by pref(PrefKeys.incognitoMode, false)
@@ -318,7 +382,7 @@ object Prefs {
     var castReceiverEnabled by pref(PrefKeys.castReceiverEnabled, true)
 
     /** 投屏设备 UUID：手机端用它标识这台电视，首次启动时生成后不变。空串表示还没生成。 */
-    var castDeviceUuid by pref(PrefKeys.castDeviceUuid, "")
+    var castDeviceUuid by localOnlyPref(PrefKeys.castDeviceUuid, "")
 
     // --- 播放器 - 视频（PRD 7.1） ---
 
@@ -422,7 +486,7 @@ object Prefs {
     // --- 屏蔽 ---
 
     /** 用户黑名单（JSON 字符串，编解码在 app 侧的 `BlockRepository`）：推荐、搜索、相关视频里不再出现这些 UP 的稿件。 */
-    var blockedUsers by pref(PrefKeys.blockedUsers, "")
+    var blockedUsers by localOnlyPref(PrefKeys.blockedUsers, "")
 
     // --- 播放器 - 弹幕（PRD 7.3） ---
 
@@ -689,6 +753,70 @@ object Prefs {
     /** 获取指定偏好键对应的 [MutableStateFlow]（用于 Compose 观察偏好变化）。 */
     @Suppress("UNCHECKED_CAST")
     fun <T> flowOf(key: Preferences.Key<T>): MutableStateFlow<Any?>? = delegateMap[key]?.flow
+
+    // ===== 备份 =====
+
+    /** [density] 能取的范围，和界面设置页的调节范围一致。 */
+    private const val MIN_DENSITY = 0.5f
+    private const val MAX_DENSITY = 5.0f
+
+    /**
+     * 导出可以搬到别的设备上的设置：每项是 DataStore 键名加当前的值（持久化后的原值，枚举是序号）。
+     *
+     * 登录凭证、账号标识、设备身份和黑名单不收录，见 [localOnlyPref]。只读内存，不碰磁盘。
+     * 键名排序，同一份设置每次导出的文件内容一致。
+     */
+    fun exportSettings(): Map<String, JsonElement> =
+        delegateMap.entries
+            .filter { it.key !in localOnlyKeys }
+            .mapNotNull { (key, delegate) -> SettingsBackup.encode(delegate.flow.value)?.let { key.name to it } }
+            .sortedBy { it.first }
+            .toMap()
+
+    /**
+     * 导入设置：逐项覆盖本机的值，内存立刻生效，全部合并成一次写盘。
+     *
+     * 文件里有、本机不认识的键（旧版本或别的版本的偏好）跳过；值和本机这个键的类型对不上、
+     * 或不是有限数时也跳过。只留在本机的键（[localOnlyPref]）即使出现在文件里也不认。
+     *
+     * @param settings 备份里的设置：DataStore 键名 → 值
+     * @return 实际覆盖的条数
+     * @throws IllegalStateException [Prefs] 还没 [init]
+     */
+    fun importSettings(settings: Map<String, JsonElement>): Int {
+        check(initialized) { "Prefs 未初始化，无法导入设置" }
+        val delegatesByKey = delegateMap.entries.associateBy { it.key.name }
+        val pending = mutableListOf<Pair<Preferences.Key<*>, Any>>()
+        var applied = 0
+        for ((name, element) in settings) {
+            val (key, delegate) = delegatesByKey[name] ?: continue
+            if (key in localOnlyKeys) continue
+            var raw = SettingsBackup.decode(element, delegate.flow.value) ?: continue
+            // 界面缩放拉回设置页能调的范围：备份被手改过，或者来自范围不同的版本。
+            // 这一项不能照别的值一样只做跳过——太大或太小都会让界面没法用，连改回去的设置页都点不到。
+            if (name == PrefKeys.density.name) raw = (raw as? Float)?.coerceIn(MIN_DENSITY, MAX_DENSITY) ?: continue
+            val overwritten =
+                (delegate as PrefDelegate<Any, Any>).overwriteWith(raw) { persistKey, persistValue ->
+                    pending.add(kotlin.Pair(persistKey, persistValue))
+                }
+            if (overwritten) applied++
+        }
+        if (pending.isNotEmpty()) {
+            launchPersist {
+                dataStore.edit { prefs ->
+                    for ((persistKey, persistValue) in pending) {
+                        prefs[persistKey as Preferences.Key<Any>] = persistValue
+                    }
+                }
+            }
+        }
+        return applied
+    }
+
+    /**
+     * 只留在本机的键名，供测试核对每个键都归了类。
+     */
+    internal fun localOnlyKeyNames(): Set<String> = localOnlyKeys.mapTo(mutableSetOf()) { it.name }
 
     // ===== 测试辅助 =====
 

@@ -277,3 +277,12 @@ val progress = if (nextExp > currentMin) {
 - Base64 用 Kotlin 的 `kotlin.io.encoding.Base64`，不是 `android.util.Base64`（后者在 JVM 单测里是 stub）
 - 「凭证不进备份」（§11.6.7）与加密是配套的：加密解决「落盘可读」，备份规则解决「被带到别的设备」——AndroidKeyStore 的密钥不随备份走，备份里的密文恢复出来也解不开，所以两者缺一不可。用例在 `CredentialCipherTest` 与 `PrefsTest` 末尾「凭证加密」一组（JVM 密钥）；KeyStore 那一侧由插桩测试 `data/src/androidTest/.../CredentialCipherKeyStoreTest` 在真机上验证，改这段代码必须在盒子上跑它：
   `ANDROID_ADB_SERVER_PORT=5038 ./gradlew :data:connectedDebugAndroidTest -Pandroid.testInstrumentationRunnerArguments.class=dev.frost819.newbv.data.security.CredentialCipherKeyStoreTest`
+
+#### 11.7.8 新加偏好要归类：沾账号和设备的用 `localOnlyPref`
+
+`Prefs.exportSettings()` 把全部偏好写进备份文件（`data/datastore/SettingsBackup.kt`，文件格式见 `block.md` §11.21.2），靠「哪些键不进备份」把登录凭证、账号标识和本机身份挡在外面：
+
+- `Prefs` 里普通的 `pref(...)` 默认**进备份**；登录凭证（`credential()`，本身就是 `localOnlyPref`）、账号标识（`isLogin` / `uid` / `uidCkMd5` / `tokenExpiredDate`）、设备身份（`buvid` / `buvid3` / `buvid3FromSpi` / `deviceCookies` / `castDeviceUuid`）和 `blockedUsers` 用 `localOnlyPref(...)` 声明
+- 导入时这些键即使出现在文件里也不认（`Prefs.importSettings` 再过滤一遍），所以手改过的备份塞不进别人的凭证
+- **新加的偏好只要换了设备就没意义、或者泄露了有后果，就必须用 `localOnlyPref`**。`PrefsBackupTest` 里有一条用例核对 `PrefKeys` 的每个键不是在导出里、就是在 `localOnlyKeys` 里，漏归类会直接红——但用普通的 `pref` 声明一个凭证它拦不住，靠的是声明处的约定：写凭证时照着旁边那几行抄
+- 值的持久化类型只能是 Boolean / Int / Long / Float / String（现有的都是），别的类型导出时会被跳过

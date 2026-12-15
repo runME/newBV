@@ -1,7 +1,5 @@
 package dev.frost819.newbv.app.ui.screen.settings.content
 
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
@@ -24,10 +22,10 @@ import dev.frost819.newbv.app.ui.screen.settings.SettingsMenuNavItem
 import dev.frost819.newbv.app.viewmodel.settings.BlockViewModel
 
 /**
- * 屏蔽管理页：用户黑名单与屏蔽规则的备份。
+ * 屏蔽管理页：用户黑名单。
  *
- * 黑名单只存本机，推荐 / 热门 / 搜索 / 相关视频里不再出现这些 UP；备份文件同时装着账号的云端弹幕规则，
- * 导入时逐条加回服务端（需要登录）。拉黑入口在播放器的交互弹窗（「屏蔽TA」）。
+ * 黑名单只存本机，推荐 / 热门 / 搜索 / 相关视频里不再出现这些 UP。拉黑入口在播放器的交互弹窗（「屏蔽TA」）；
+ * 黑名单和设置的备份在「备份与恢复」页。
  *
  * @param modifier 修饰符
  * @param viewModel 页面 ViewModel
@@ -39,11 +37,6 @@ fun BlockSetting(
 ) {
     val scrollState = rememberScrollState()
     val blockedUsers by viewModel.blockedUsers.collectAsState()
-    val busy by viewModel.busy.collectAsState()
-    val importLauncher =
-        rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-            uri?.let(viewModel::importBackup)
-        }
 
     Column(
         modifier =
@@ -60,23 +53,6 @@ fun BlockSetting(
         )
         Spacer(modifier = Modifier.height(12.dp))
 
-        SettingListItem(
-            title = if (busy) "正在处理…" else "导出屏蔽备份",
-            supportText = "黑名单和账号的弹幕屏蔽规则写成一个 JSON 文件，放在本应用的下载目录里",
-            onClick = { viewModel.exportBackup() },
-        )
-
-        SettingListItem(
-            title = "导入屏蔽备份",
-            supportText = "从 U 盘或文件管理器里选一个备份文件；弹幕规则需要登录后才能加回账号",
-            onClick = {
-                importLauncher.launch(
-                    arrayOf("application/json", "text/plain", "application/octet-stream", "*/*"),
-                )
-            },
-        )
-
-        Spacer(modifier = Modifier.height(12.dp))
         Text(
             text = "已屏蔽的 UP（${blockedUsers.size}）",
             style = MaterialTheme.typography.titleMedium,

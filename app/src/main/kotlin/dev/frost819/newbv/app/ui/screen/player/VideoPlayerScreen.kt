@@ -175,11 +175,6 @@ fun VideoPlayerScreen(
             )
         }
 
-    // 屏蔽备份的导入 / 导出结果只提示一句
-    LaunchedEffect(Unit) {
-        blockViewModel.uiEffect.collect { ToastUtils.show(context, it) }
-    }
-
     // UI Effect 收集
     LaunchedEffect(Unit) {
         playerViewModel.uiEffect.collect { effect ->

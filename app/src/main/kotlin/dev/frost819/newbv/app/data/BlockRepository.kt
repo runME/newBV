@@ -12,6 +12,7 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -23,14 +24,16 @@ data class BlockedUser(
 )
 
 /**
- * 屏蔽规则备份文件的内容。
+ * 备份文件的内容。
  *
- * 一份 JSON 同时装两类规则：账号云端的弹幕屏蔽规则（[danmakuRules]，导入时逐条加回服务端）和本机的
- * 用户黑名单（[blockedUsers]）。`version` 给以后改格式留余地：解析时只认 [BlockRepository.BACKUP_VERSION]。
+ * 一份 JSON 装三样东西：本机的全部设置（[settings]）、本机的用户黑名单（[blockedUsers]）、账号云端的弹幕屏蔽规则
+ * （[danmakuRules]，导入时逐条加回服务端）。登录凭证和本机身份不在里面，见 [Prefs.exportSettings]。
+ * `version` 给以后改格式留余地：解析时只认 [BlockRepository.BACKUP_VERSION]。
  *
  * @property version 文件格式版本
  * @property app 产生文件的应用标识，便于人眼辨认
  * @property exportedAt 导出时刻（ epoch 毫秒）
+ * @property settings 本机的设置：DataStore 键名 → 值。旧版本的文件没有这一项
  * @property danmakuRules 账号云端弹幕屏蔽规则
  * @property blockedUsers 本机黑名单
  */
@@ -39,12 +42,15 @@ data class BlockBackup(
     val version: Int,
     val app: String = "newBV",
     val exportedAt: Long = 0L,
+    val settings: Map<String, JsonElement> = emptyMap(),
     val danmakuRules: List<DanmakuFilterRule> = emptyList(),
     val blockedUsers: List<BlockedUser> = emptyList(),
 )
 
 /** 导入结果。 */
 data class BlockImportResult(
+    /** 设置被覆盖的条数。 */
+    val settingsApplied: Int,
     /** 黑名单新增的条数（已在名单里的不重复算）。 */
     val blockedUsersAdded: Int,
     /** 成功加回服务端的弹幕规则条数。 */
@@ -56,13 +62,14 @@ data class BlockImportResult(
 )
 
 /**
- * 用户黑名单 + 规则备份。
+ * 用户黑名单 + 应用备份（设置、黑名单、弹幕规则）。
  *
  * 黑名单只存本机（`Prefs.blockedUsers`，JSON），不动 B 站账号的「拉黑」：那是双向的社交关系，
  * 这里只是「推荐里别再给我看」。各信息流在把条目放进状态之前先过 [filterUnblocked]，
  * 所以取消屏蔽后要刷新一次才会重新出现。
  *
  * 不是线程安全的：写都发生在主线程（设置页、播放器弹窗），读在 ViewModel 里，同在主线程。
+ * [encodeBackup] 只读，可以在别的线程上调。
  */
 @Singleton
 class BlockRepository
@@ -134,13 +141,18 @@ class BlockRepository
          * 生成备份文件内容。
          *
          * @param danmakuRules 当前账号的云端弹幕规则（由调用方先拉好；没登录或拉失败就传空）
+         * @param settings 本机的设置，默认取当前的全部设置
          * @return JSON 文本
          */
-        fun encodeBackup(danmakuRules: List<DanmakuFilterRule>): String =
+        fun encodeBackup(
+            danmakuRules: List<DanmakuFilterRule>,
+            settings: Map<String, JsonElement> = Prefs.exportSettings(),
+        ): String =
             json.encodeToString(
                 BlockBackup(
                     version = BACKUP_VERSION,
                     exportedAt = now(),
+                    settings = settings,
                     danmakuRules = danmakuRules,
                     blockedUsers = _blockedUsers.value.sortedBy { it.mid },
                 ),
@@ -160,13 +172,14 @@ class BlockRepository
                 require(backup.version == BACKUP_VERSION) { "unsupported backup version: ${backup.version}" }
                 backup
             } catch (error: SerializationException) {
-                throw IllegalArgumentException("not a newBV block backup", error)
+                throw IllegalArgumentException("not a newBV backup", error)
             }
 
         /**
-         * 导入备份：黑名单合并进本机，弹幕规则逐条加回服务端（只加当前账号没有的）。
+         * 导入备份：设置覆盖本机的，黑名单合并进本机，弹幕规则逐条加回服务端（只加当前账号没有的）。
          *
-         * 弹幕规则要登录；没登录时只导黑名单。单条失败不影响其余条目，计数在结果里。
+         * 设置最先导入：后面的请求要用到的偏好（接口类型等）先到位。弹幕规则要登录；没登录时只导设置和黑名单。
+         * 单条失败不影响其余条目，计数在结果里。
          *
          * @param backup 备份
          * @param currentRules 当前账号已有的弹幕规则，用来去重
@@ -177,6 +190,8 @@ class BlockRepository
             backup: BlockBackup,
             currentRules: List<DanmakuFilterRule>,
         ): BlockImportResult {
+            val settingsApplied = Prefs.importSettings(backup.settings)
+
             val merged =
                 (
                     _blockedUsers.value +
@@ -191,6 +206,7 @@ class BlockRepository
             val toAdd = backup.danmakuRules.filter { it.filter.isNotBlank() && (it.type to it.filter) !in existing }
             if (toAdd.isEmpty() || !Prefs.isLogin) {
                 return BlockImportResult(
+                    settingsApplied = settingsApplied,
                     blockedUsersAdded = added,
                     danmakuRulesAdded = 0,
                     danmakuRulesFailed = 0,
@@ -220,6 +236,7 @@ class BlockRepository
                 ruleAddDelay()
             }
             return BlockImportResult(
+                settingsApplied = settingsApplied,
                 blockedUsersAdded = added,
                 danmakuRulesAdded = succeeded,
                 danmakuRulesFailed = failed,

@@ -8,8 +8,8 @@ import org.junit.jupiter.api.Test
  */
 class SettingsMenuNavItemTest {
     @Test
-    fun enum_hasSevenEntries() {
-        assertThat(SettingsMenuNavItem.entries).hasSize(7)
+    fun enum_hasEightEntries() {
+        assertThat(SettingsMenuNavItem.entries).hasSize(8)
     }
 
     @Test
@@ -18,9 +18,10 @@ class SettingsMenuNavItemTest {
         assertThat(SettingsMenuNavItem.entries[1]).isEqualTo(SettingsMenuNavItem.UI)
         assertThat(SettingsMenuNavItem.entries[2]).isEqualTo(SettingsMenuNavItem.Other)
         assertThat(SettingsMenuNavItem.entries[3]).isEqualTo(SettingsMenuNavItem.Block)
-        assertThat(SettingsMenuNavItem.entries[4]).isEqualTo(SettingsMenuNavItem.Storage)
-        assertThat(SettingsMenuNavItem.entries[5]).isEqualTo(SettingsMenuNavItem.Info)
-        assertThat(SettingsMenuNavItem.entries[6]).isEqualTo(SettingsMenuNavItem.About)
+        assertThat(SettingsMenuNavItem.entries[4]).isEqualTo(SettingsMenuNavItem.Backup)
+        assertThat(SettingsMenuNavItem.entries[5]).isEqualTo(SettingsMenuNavItem.Storage)
+        assertThat(SettingsMenuNavItem.entries[6]).isEqualTo(SettingsMenuNavItem.Info)
+        assertThat(SettingsMenuNavItem.entries[7]).isEqualTo(SettingsMenuNavItem.About)
     }
 
     @Test
@@ -36,6 +37,7 @@ class SettingsMenuNavItemTest {
         assertThat(SettingsMenuNavItem.UI.displayName).isEqualTo("界面设置")
         assertThat(SettingsMenuNavItem.Other.displayName).isEqualTo("更多设置")
         assertThat(SettingsMenuNavItem.Block.displayName).isEqualTo("屏蔽管理")
+        assertThat(SettingsMenuNavItem.Backup.displayName).isEqualTo("备份与恢复")
         assertThat(SettingsMenuNavItem.Storage.displayName).isEqualTo("存储管理")
         assertThat(SettingsMenuNavItem.Info.displayName).isEqualTo("设备信息")
         assertThat(SettingsMenuNavItem.About.displayName).isEqualTo("关于")

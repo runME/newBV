@@ -14,6 +14,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.JsonPrimitive
 import org.junit.jupiter.api.AfterAll
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeAll
@@ -174,6 +175,7 @@ class BlockRepositoryTest {
                 result,
             ).isEqualTo(
                 BlockImportResult(
+                    settingsApplied = 0,
                     blockedUsersAdded = 1,
                     danmakuRulesAdded = 1,
                     danmakuRulesFailed = 1,
@@ -229,5 +231,65 @@ class BlockRepositoryTest {
 
             assertThat(result.danmakuRulesAdded).isEqualTo(1)
             assertThat(result.danmakuRulesFailed).isEqualTo(1)
+        }
+
+    @Test
+    fun `backup carries the settings and keeps credentials out`() {
+        Prefs.density = 3f
+        Prefs.skipIntro = false
+        Prefs.isLogin = true
+        Prefs.sessData = "secret-sessdata"
+        Prefs.biliJct = "secret-csrf"
+
+        val text = repository.encodeBackup(rules)
+        val backup = repository.decodeBackup(text)
+
+        assertThat(backup.settings["density"]).isEqualTo(JsonPrimitive(3f))
+        assertThat(backup.settings["skip_intro"]).isEqualTo(JsonPrimitive(false))
+        assertThat(text).doesNotContain("secret-")
+        assertThat(backup.settings.keys).containsNoneOf("il", "sd", "bj", "uid")
+    }
+
+    @Test
+    fun `import applies the settings and only the ones it knows`() =
+        runTest {
+            Prefs.isLogin = false
+
+            val result =
+                repository.importBackup(
+                    backup =
+                        BlockBackup(
+                            version = 1,
+                            settings =
+                                mapOf(
+                                    "density" to JsonPrimitive(1.5f),
+                                    // 类型对不上的、只留在本机的，都不认
+                                    "theme_mode" to JsonPrimitive("深色"),
+                                    "il" to JsonPrimitive(true),
+                                    "sd" to JsonPrimitive("stolen"),
+                                ),
+                        ),
+                    currentRules = emptyList(),
+                )
+
+            assertThat(result.settingsApplied).isEqualTo(1)
+            assertThat(Prefs.density).isEqualTo(1.5f)
+            assertThat(Prefs.isLogin).isFalse()
+            assertThat(Prefs.sessData).isEmpty()
+        }
+
+    @Test
+    fun `backups from before settings were included still import`() =
+        runTest {
+            val backup =
+                repository.decodeBackup(
+                    """{"version":1,"danmakuRules":[],"blockedUsers":[{"mid":9,"name":"乙"}]}""",
+                )
+
+            val result = repository.importBackup(backup, currentRules = emptyList())
+
+            assertThat(backup.settings).isEmpty()
+            assertThat(result.settingsApplied).isEqualTo(0)
+            assertThat(result.blockedUsersAdded).isEqualTo(1)
         }
 }

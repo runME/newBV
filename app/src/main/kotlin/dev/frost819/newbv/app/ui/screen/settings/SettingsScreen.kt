@@ -39,6 +39,7 @@ import dev.frost819.newbv.app.ui.component.focusSaverItem
 import dev.frost819.newbv.app.ui.component.rememberFocusSaver
 import dev.frost819.newbv.app.ui.screen.settings.content.AboutSetting
 import dev.frost819.newbv.app.ui.screen.settings.content.AudioVideoSetting
+import dev.frost819.newbv.app.ui.screen.settings.content.BackupSetting
 import dev.frost819.newbv.app.ui.screen.settings.content.BlockSetting
 import dev.frost819.newbv.app.ui.screen.settings.content.InfoSetting
 import dev.frost819.newbv.app.ui.screen.settings.content.OtherSetting
@@ -204,6 +205,7 @@ private fun SettingContent(
                         screenFocusSaver = screenFocusSaver,
                     )
                 SettingsMenuNavItem.Block -> BlockSetting()
+                SettingsMenuNavItem.Backup -> BackupSetting()
                 SettingsMenuNavItem.Storage -> StorageSetting()
                 SettingsMenuNavItem.Info ->
                     InfoSetting(
@@ -280,6 +282,7 @@ enum class SettingsMenuNavItem(
     UI("界面设置"),
     Other("更多设置"),
     Block("屏蔽管理"),
+    Backup("备份与恢复"),
     Storage("存储管理"),
     Info("设备信息"),
     About("关于"),

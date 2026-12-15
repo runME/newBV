@@ -20,9 +20,9 @@
 | [`docs/agents/pitfalls/player.md`](docs/agents/pitfalls/player.md) | §11.10 播放器多 ViewModel 协调与切集时序、§11.12 直播播放器与弹幕 WebSocket、§11.16 Media3 视频效果、§11.19 跳过片头片尾 / 定时关闭 / 长按倍速 / AI 总结 / 播放全部 | 改播放器、直播、画质增强 |
 | [`docs/agents/pitfalls/danmaku.md`](docs/agents/pitfalls/danmaku.md) | §11.13 弹幕分段加载与引擎收编、高能进度条 | 改弹幕 |
 | [`docs/agents/pitfalls/cast.md`](docs/agents/pitfalls/cast.md) | §11.18 投屏接收端（SSDP + NVA） | 改投屏、局域网发现、`app/network/cast/` |
-| [`docs/agents/pitfalls/block.md`](docs/agents/pitfalls/block.md) | §11.21 用户黑名单与屏蔽备份 | 改屏蔽、黑名单、规则备份、`app/data/BlockRepository.kt` |
+| [`docs/agents/pitfalls/block.md`](docs/agents/pitfalls/block.md) | §11.21 用户黑名单与备份（设置 + 黑名单 + 弹幕规则的导出 / 导入） | 改屏蔽、黑名单、备份文件、`app/data/BlockRepository.kt` |
 | [`docs/agents/pitfalls/diagnostics.md`](docs/agents/pitfalls/diagnostics.md) | §11.22 诊断包一键导出 | 改诊断包（`app/.../diagnostics/`）、局域网日志页的导出 / 下载路由 |
-| [`docs/agents/pitfalls/build-and-data.md`](docs/agents/pitfalls/build-and-data.md) | §11.4 第三方库迁移注意事项、§11.6 构建与部署、§11.7 Prefs 与 DataStore | 动依赖、构建配置、数据存储 |
+| [`docs/agents/pitfalls/build-and-data.md`](docs/agents/pitfalls/build-and-data.md) | §11.4 第三方库迁移注意事项、§11.6 构建与部署、§11.7 Prefs 与 DataStore（含新加偏好怎么归类） | 动依赖、构建配置、数据存储、往 `Prefs` 加偏好项 |
 
 ---
 
