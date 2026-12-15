@@ -7,6 +7,8 @@ import com.google.common.truth.Truth.assertThat
 import com.google.common.truth.Truth.assertWithMessage
 import dev.frost819.newbv.app.data.VideoInfoRepository
 import dev.frost819.newbv.app.data.VideoSharedState
+import dev.frost819.newbv.app.entity.player.PlayQueue
+import dev.frost819.newbv.app.entity.player.PlayQueueOrder
 import dev.frost819.newbv.app.entity.player.VideoAspectRatio
 import dev.frost819.newbv.app.entity.player.VideoListItem
 import dev.frost819.newbv.app.network.cast.CastCommand
@@ -121,6 +123,9 @@ class PlayerViewModelTest {
     private lateinit var viewModel: PlayerViewModel
     private lateinit var mockPlayer: AbstractVideoPlayer
 
+    /** 当前生效的「播放全部」队列；多数用例里是 null。 */
+    private val playQueue = MutableStateFlow<PlayQueue?>(null)
+
     @BeforeEach
     fun setUp() {
         Dispatchers.setMain(testDispatcher)
@@ -161,6 +166,10 @@ class PlayerViewModelTest {
         every { videoInfoRepository.relatedVideos } returns MutableStateFlow(emptyList())
         every { videoInfoRepository.videoDetail } returns MutableStateFlow(null)
         every { videoInfoRepository.videoSharedState } returns MutableStateFlow(null)
+        // 默认不在「播放全部」里；用例按需放进一个队列
+        playQueue.value = null
+        every { videoInfoRepository.playQueue } returns playQueue
+        coEvery { videoInfoRepository.extendPlayQueue(any()) } returns false
 
         castBus = CastCommandBus()
         viewModel =
@@ -4676,20 +4685,21 @@ class PlayerViewModelTest {
 
             // 地址已经解析完、画面还没出来：缩略图（雪碧图）和分 P 不该和首帧抢带宽
             coVerify(exactly = 0) { videoPlayRepository.getVideoShot(any(), any(), any()) }
-            coVerify(exactly = 0) { videoInfoRepository.updateUgcPages(any()) }
+            coVerify(exactly = 0) { videoInfoRepository.updateUgcPages(any(), any()) }
 
             getVideoPlayerListener().onPlay()
             testScheduler.runCurrent()
 
             coVerify(exactly = 1) { videoPlayRepository.getVideoShot(aid = 1L, cid = 2L, preferApiType = any()) }
-            coVerify(exactly = 1) { videoInfoRepository.updateUgcPages(any()) }
+            // 补分 P 时带上当前视频：队列进行中只补它附近的那几项
+            coVerify(exactly = 1) { videoInfoRepository.updateUgcPages(any(), eq(1L)) }
 
             // 换画质、换线会再次经过 onPlay：同一个视频不重复加载
             getVideoPlayerListener().onPlay()
             testScheduler.runCurrent()
 
             coVerify(exactly = 1) { videoPlayRepository.getVideoShot(aid = 1L, cid = 2L, preferApiType = any()) }
-            coVerify(exactly = 1) { videoInfoRepository.updateUgcPages(any()) }
+            coVerify(exactly = 1) { videoInfoRepository.updateUgcPages(any(), any()) }
         }
 
     /** 标记播放器里装着的是哪个视频（aid 与 cid），见 PlayerViewModel.loadedVideo。 */
@@ -5559,5 +5569,106 @@ class PlayerViewModelTest {
                 runCurrent()
                 assertThat(awaitItem()).isEqualTo(CastReport.Progress(durationSec = 600L, positionSec = 31L))
             }
+        }
+
+    // ── 「播放全部」的队列 ───────────────────────────────────────────
+
+    @Test
+    fun `a play queue keeps going even when the action after play is pause`() =
+        runPlayerTest {
+            // 点了「播放全部」就是要一路播下去，不看全局的「播放结束动作」
+            every { Prefs.actionAfterPlay } returns ActionAfterPlay.Pause
+            playQueue.value = PlayQueue(title = "收藏夹", order = PlayQueueOrder.Sequential)
+            playingFrom(
+                playlist = listOf(VideoListItem(aid = 1L, cid = 100L, title = "current"), followingVideo()),
+                aid = 1L,
+                cid = 100L,
+                epid = null,
+            )
+
+            viewModel.checkAndPlayNext()
+            runCurrent()
+
+            // 和「播放下一集」一样：倒计时里先把下一项的地址取回来
+            coVerify(exactly = 1) {
+                videoPlayRepository.getPlayData(aid = 8L, cid = 800L, preferApiType = any())
+            }
+            coVerify(exactly = 1) { videoInfoRepository.extendPlayQueue(1L) }
+        }
+
+    @Test
+    fun `a play queue leaves the player once its last video has been played`() =
+        runPlayerTest {
+            every { Prefs.actionAfterPlay } returns ActionAfterPlay.Pause
+            playQueue.value = PlayQueue(title = "稍后再看", order = PlayQueueOrder.Reverse)
+            playingFrom(
+                playlist = listOf(VideoListItem(aid = 1L, cid = 100L, title = "only one")),
+                aid = 1L,
+                cid = 100L,
+                epid = null,
+            )
+
+            viewModel.uiEffect.test {
+                viewModel.checkAndPlayNext()
+                runCurrent()
+
+                // 不看「播放结束动作：暂停」，队列播完就退出播放器
+                assertThat(awaitItem()).isEqualTo(PlayerUiEffect.FinishActivity)
+            }
+        }
+
+    @Test
+    fun `the next page of a play queue is added before the queue counts as finished`() =
+        runPlayerTest {
+            every { Prefs.actionAfterPlay } returns ActionAfterPlay.Pause
+            playQueue.value = PlayQueue(title = "收藏夹", order = PlayQueueOrder.Sequential)
+            val playlist = MutableStateFlow(listOf(VideoListItem(aid = 1L, cid = 100L, title = "current")))
+            playingFrom(playlist = playlist.value, aid = 1L, cid = 100L, epid = null)
+            // 播得比补页快：找后一项的时候下一页才补进来
+            every { videoInfoRepository.videoList } returns playlist
+            coEvery { videoInfoRepository.extendPlayQueue(1L) } coAnswers {
+                playlist.value = playlist.value + followingVideo()
+                true
+            }
+
+            viewModel.checkAndPlayNext()
+            runCurrent()
+
+            coVerify(exactly = 1) { videoInfoRepository.extendPlayQueue(1L) }
+            coVerify(exactly = 1) {
+                videoPlayRepository.getPlayData(aid = 8L, cid = 800L, preferApiType = any())
+            }
+        }
+
+    @Test
+    fun `a bangumi episode inside a play queue does not bring in its season`() =
+        runPlayerTest {
+            // 平时会取整季分集替换播放列表；队列进行中选集列表就是队列，换了队列就接不回收藏夹的下一项
+            playQueue.value = PlayQueue(title = "稍后再看", order = PlayQueueOrder.Sequential)
+            every { videoInfoRepository.videoList } returns
+                MutableStateFlow(listOf(VideoListItem(aid = 10, cid = 111L, title = "第 3 集", epid = 62780)))
+            currentDetailIs(detailRedirectingToEpisode(epid = 62780))
+
+            initSession(aid = 10, cid = 111L)
+            viewModel.loadVideoDetail(aid = 10)
+            runCurrent()
+
+            coVerify(exactly = 0) { videoInfoRepository.getPgcEpisodes(any(), any()) }
+        }
+
+    @Test
+    fun `without a play queue a bangumi episode still brings in its season`() =
+        runPlayerTest {
+            // 对照：没有队列时原来补整季分集的行为不变
+            every { videoInfoRepository.videoList } returns
+                MutableStateFlow(listOf(VideoListItem(aid = 10, cid = 111L, title = "第 3 集", epid = 62780)))
+            currentDetailIs(detailRedirectingToEpisode(epid = 62780))
+            coEvery { videoInfoRepository.getPgcEpisodes(62780, BiliApiType.Web) } returns null
+
+            initSession(aid = 10, cid = 111L)
+            viewModel.loadVideoDetail(aid = 10)
+            runCurrent()
+
+            coVerify(exactly = 1) { videoInfoRepository.getPgcEpisodes(62780, BiliApiType.Web) }
         }
 }

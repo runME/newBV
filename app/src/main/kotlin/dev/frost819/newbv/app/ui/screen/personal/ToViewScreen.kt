@@ -13,7 +13,10 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -37,6 +40,7 @@ import dev.frost819.newbv.app.viewmodel.personal.PersonalViewModel
  *
  * 按观看状态分为"未看完"和"已看完"两组，4 列网格展示。
  * 使用 [mutableStateListOf] 原地增删，删除项后 Compose 自动保持焦点到同位置下一项。
+ * 顶部有「播放全部」入口（[PlayAllHeader]），把整个列表按选定的顺序交给播放器连播。
  *
  * @param viewModel 个人页 ViewModel。
  * @param navController 导航控制器。
@@ -52,6 +56,7 @@ fun ToViewScreen(
     val state by viewModel.uiState.collectAsState()
     val gridState = rememberLazyGridState()
     val context = LocalContext.current
+    var showPlayAllDialog by rememberSaveable { mutableStateOf(false) }
 
     val (unwatched, watched) =
         remember(viewModel.toViewItems.toList()) {
@@ -64,6 +69,8 @@ fun ToViewScreen(
                 is PersonalUiEffect.ShowToast -> {
                     ToastUtils.show(context, effect.message)
                 }
+
+                is PersonalUiEffect.OpenPlayer -> navController.openPlayerFromPlayAll(effect)
             }
         }
     }
@@ -89,6 +96,14 @@ fun ToViewScreen(
         horizontalArrangement = Arrangement.spacedBy(24.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
+        item(span = { GridItemSpan(maxLineSpan) }, key = "play_all") {
+            PlayAllHeader(
+                count = viewModel.toViewItems.size,
+                onClick = { showPlayAllDialog = true },
+                modifier = Modifier.focusSaverItem(focusSaver, "toview_play_all"),
+            )
+        }
+
         if (unwatched.isNotEmpty()) {
             item(span = { GridItemSpan(maxLineSpan) }, key = "unwatched_header") {
                 SectionHeader(title = "未看完 (${unwatched.size})")
@@ -196,6 +211,16 @@ fun ToViewScreen(
                 onRetry = { viewModel.loadToView() },
             )
         }
+    }
+
+    if (showPlayAllDialog) {
+        PlayAllOrderDialog(
+            onSelect = { order ->
+                showPlayAllDialog = false
+                viewModel.playAllToView(order)
+            },
+            onDismiss = { showPlayAllDialog = false },
+        )
     }
 }
 

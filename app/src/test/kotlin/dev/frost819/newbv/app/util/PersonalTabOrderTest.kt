@@ -32,7 +32,9 @@ class PersonalTabOrderTest {
 
     @Test
     fun `followingSeason pinned keeps favorite and history together at the end`() {
-        assertThat(orderPersonalTabs(FollowingSeason)).containsExactly(FollowingSeason, ToView, Favorite, History).inOrder()
+        assertThat(
+            orderPersonalTabs(FollowingSeason),
+        ).containsExactly(FollowingSeason, ToView, Favorite, History).inOrder()
     }
 
     @Test

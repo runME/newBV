@@ -1,5 +1,7 @@
 package dev.frost819.newbv.app.data
 
+import dev.frost819.newbv.app.entity.player.PlayQueue
+import dev.frost819.newbv.app.entity.player.PlayQueueOrder
 import dev.frost819.newbv.app.entity.player.VideoListItem
 import dev.frost819.newbv.app.entity.player.toVideoListItems
 import dev.frost819.newbv.biliapi.entity.ApiType
@@ -15,6 +17,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withTimeout
@@ -30,6 +33,23 @@ private const val PGC_EPISODES_TIMEOUT_MS = 10_000L
 
 /** 取片头 / 片尾范围的超时：它只决定要不要自动跳过，更不值得等。 */
 private const val PGC_SKIP_RANGES_TIMEOUT_MS = 5_000L
+
+/**
+ * 「播放全部」的队列最多装多少个视频。
+ *
+ * 收藏夹可以上千条，边播边补下去没个头；取一个坐下来一口气看完绰绰有余的数。
+ */
+internal const val PLAY_QUEUE_MAX_ITEMS = 200
+
+/**
+ * 队列进行中，给列表补分 P 时从当前视频往后看几项。
+ *
+ * 每换一个视频都会重新补一遍，窗口跟着往后走，所以只需要覆盖「当前视频播完之前来得及用上的」那几项。
+ */
+private const val PLAY_QUEUE_PAGES_LOOKAHEAD = 3
+
+/** 队列里当前视频之后只剩这么多项时，开始补下一页（要赶在当前视频播完之前补到）。 */
+private const val PLAY_QUEUE_EXTEND_THRESHOLD = 2
 
 /**
  * 视频共享状态（播放器与详情页同步）。
@@ -59,6 +79,8 @@ data class VideoSharedState(
  * 在详情页加载视频详情后，播放器页面通过本仓库获取已缓存的视频列表和详情，
  * 避免重复请求。若播放器直接打开（如从外部入口），则由 [PlayerViewModel] 自行加载。
  *
+ * 「播放全部」（收藏夹、稍后再看）也用这里的播放列表当队列，见 [startPlayQueue] 与 [playQueue]。
+ *
  * 生命周期：Hilt `@Singleton`，随应用进程存活。
  */
 @Singleton
@@ -82,6 +104,14 @@ class VideoInfoRepository
 
         /** 当前视频的共享状态（交互 + 历史）。 */
         val videoSharedState = _videoSharedState.asStateFlow()
+
+        private val _playQueue = MutableStateFlow<PlayQueue?>(null)
+
+        /** 当前生效的「播放全部」队列；不是从「播放全部」进来的、或者已经被别的列表顶掉时为 null。 */
+        val playQueue = _playQueue.asStateFlow()
+
+        /** 同一时刻只补一页：快播完和到末尾两处都会触发，别把同一页取两遍。 */
+        private val playQueueExtendMutex = Mutex()
 
         /**
          * 最近一次详情请求的 aid。
@@ -251,12 +281,103 @@ class VideoInfoRepository
         /**
          * 更新视频列表。
          *
+         * 详情页、播放器的兜底都走这里填列表，填进来的是另一个视频自己的列表，
+         * 正在进行的那次「播放全部」就到此为止（见 [startPlayQueue]）。
+         *
          * @param items 新的视频列表
          */
         fun updateVideoList(items: List<VideoListItem>) {
+            _playQueue.update { null }
+            replaceVideoList(items)
+        }
+
+        /**
+         * 开始「播放全部」：把排好顺序的条目直接当成播放列表。
+         *
+         * 播完一集后播放器照常找「列表里的后一项」，所以队列不用另写一套连播。之后别处再调
+         * [updateVideoList]（在播放器里打开另一个视频的详情页并播放），队列就结束，连播回到原来的规则。
+         *
+         * @param title 队列的名字
+         * @param order 播放顺序
+         * @param items 已经排好顺序的条目，第一项是马上要播的
+         * @param loadMore 往后补页的加载器，见 [PlayQueue]；列表已经给全时不传
+         * @return 队列建起来了为 true；一条都没有时什么也不做，返回 false
+         */
+        fun startPlayQueue(
+            title: String,
+            order: PlayQueueOrder,
+            items: List<VideoListItem>,
+            loadMore: (suspend () -> List<VideoListItem>?)? = null,
+        ): Boolean {
+            if (items.isEmpty()) return false
+            val queue = PlayQueue(title = title, order = order, loadMore = loadMore)
+            _playQueue.update { queue }
+            replaceVideoList(items)
+            return true
+        }
+
+        /**
+         * 给「播放全部」的队列补下一页。
+         *
+         * 只在当前视频之后只剩很少几项时才真的去取（阈值见 [PLAY_QUEUE_EXTEND_THRESHOLD]），
+         * 这样每页都是在上一页还没播完时补进来的，不会播到一半等网络。补进来的条目按 aid 去重，
+         * 列表满了（[PLAY_QUEUE_MAX_ITEMS]）就不再加。
+         *
+         * @param currentAid 正在播的视频，用来算还剩几项；队列里找不到它时也当作只剩很少
+         * @return 这次真的补进来东西了为 true
+         * @throws kotlinx.coroutines.CancellationException 协程被取消时原样抛出
+         */
+        suspend fun extendPlayQueue(currentAid: Long): Boolean {
+            val queue = _playQueue.value ?: return false
+            if (!queue.canLoadMore) return false
+            val remaining = remainingQueueItems(queue, currentAid)
+            if (remaining > PLAY_QUEUE_EXTEND_THRESHOLD) return false
+            if (!playQueueExtendMutex.tryLock()) return false
+            return try {
+                val batch = queue.nextBatch() ?: return false
+                // 等这一页的时候队列可能已经被别的列表顶掉了，迟到的条目不能混进新列表
+                if (_playQueue.value !== queue) return false
+                val known = _videoList.value.mapTo(mutableSetOf()) { it.aid }
+                val fresh = batch.filter { it.aid > 0L && it.aid !in known }
+                // 列表已经装满就不再加，也不算「补到了」
+                val room = PLAY_QUEUE_MAX_ITEMS - _videoList.value.size
+                if (fresh.isEmpty() || room <= 0) return false
+                _videoList.update { it + fresh.take(room) }
+                true
+            } finally {
+                playQueueExtendMutex.unlock()
+            }
+        }
+
+        /** 队列里 [currentAid] 之后还有几项；队列里没有它（或它已经是最后一项）时为 0。 */
+        private fun remainingQueueItems(
+            queue: PlayQueue,
+            currentAid: Long,
+        ): Int {
+            val list = _videoList.value
+            val index = list.indexOfFirst { it.aid == currentAid }
+            if (index == -1) return 0
+            return (list.size - 1 - index).coerceAtLeast(0)
+        }
+
+        /** 换掉播放列表并清掉不再用得上的分 P 缓存；不动队列状态。 */
+        private fun replaceVideoList(items: List<VideoListItem>) {
             _videoList.update { items }
             // 不在列表里的视频不再需要分 P 缓存
             ugcPagesByAid.keys.retainAll(items.mapTo(mutableSetOf()) { it.aid })
+        }
+
+        /**
+         * 这次要补分 P 的列表项。
+         *
+         * 没有队列时是整个列表（合集、番剧分集本来就不长）。队列进行中只取当前视频及其后几项；
+         * 当前视频不在列表里时取最前面几项——宁可多补，不能让马上要播到的视频漏掉。
+         */
+        private fun itemsNeedingPages(currentAid: Long): List<VideoListItem> {
+            val list = _videoList.value
+            if (_playQueue.value == null) return list
+            val from = (if (currentAid > 0L) list.indexOfFirst { it.aid == currentAid } else 0).coerceAtLeast(0)
+            return list.subList(from, minOf(list.size, from + 1 + PLAY_QUEUE_PAGES_LOOKAHEAD))
         }
 
         /**
@@ -265,9 +386,17 @@ class VideoInfoRepository
          * 当前视频直接复用已加载的详情；番剧分集和查过的视频不再请求，番剧分集也不挂分 P；其余视频并发请求
          * （限 [UGC_PAGES_CONCURRENCY]）。请求期间列表可能被替换，结果以合并时仍在列表里的视频为准。
          *
+         * 「播放全部」的队列可能有上百个视频，每个都发一次请求既慢又容易触发风控：只补当前视频及其后
+         * [PLAY_QUEUE_PAGES_LOOKAHEAD] 项，换一个视频再调一次时窗口跟着往后走。
+         *
          * @param preferApiType 接口类型
+         * @param currentAid 正在播的视频（队列里定窗口用），0 表示不知道
          */
-        suspend fun updateUgcPages(preferApiType: ApiType) {
+        suspend fun updateUgcPages(
+            preferApiType: ApiType,
+            currentAid: Long = 0L,
+        ) {
+            val itemsToFill = itemsNeedingPages(currentAid)
             val aids = _videoList.value.mapTo(mutableSetOf()) { it.aid }
             // 详情里带有全部分 P，当前视频不用再查
             _videoDetail.value?.takeIf { it.aid in aids }?.let { detail ->
@@ -275,7 +404,7 @@ class VideoInfoRepository
             }
 
             val pendingAids =
-                _videoList.value
+                itemsToFill
                     .filter { it.epid == null && it.ugcPages == null && !ugcPagesByAid.containsKey(it.aid) }
                     .map { it.aid }
             if (pendingAids.isNotEmpty()) {
@@ -366,6 +495,7 @@ class VideoInfoRepository
             detailUpdatedAtMs = 0L
             ugcPagesByAid.clear()
             _videoList.update { emptyList() }
+            _playQueue.update { null }
             _videoDetail.update { null }
             _relatedVideos.update { emptyList() }
             _videoSharedState.update { null }

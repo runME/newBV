@@ -1,6 +1,6 @@
 # 踩坑：播放器与直播
 
-> 本文是 [AGENTS.md](../../../AGENTS.md) 的分册：§11.10 播放器多 ViewModel 协调与切集时序、§11.12 直播播放器与弹幕 WebSocket、§11.16 Media3 视频效果、§11.19 跳过片头 / 片尾、定时关闭、长按倍速、AI 总结。章节号与拆分前一致，其余章节见根文件和 `docs/agents/` 下的其他分册；正文里写的「§x.y」都按原章节号引用。
+> 本文是 [AGENTS.md](../../../AGENTS.md) 的分册：§11.10 播放器多 ViewModel 协调与切集时序、§11.12 直播播放器与弹幕 WebSocket、§11.16 Media3 视频效果、§11.19 跳过片头 / 片尾、定时关闭、长按倍速、AI 总结、播放全部。章节号与拆分前一致，其余章节见根文件和 `docs/agents/` 下的其他分册；正文里写的「§x.y」都按原章节号引用。
 
 ---
 
@@ -413,3 +413,14 @@ wsClient.newWebSocket(request, listener)
 - **未登录在 ViewModel 里就拦住**：`load`/`refresh` 先看 `Prefs.isLogin`，没登录不请求（未登录接口回 -101，`getAiSummary` 会把它吞成 null，面板就会错说「这个视频暂无 AI 总结」），直接置 `AiSummaryUiState(loginRequired = true)`，面板据此提示「AI 总结需要登录后才能查看」、不给「重试」；登录后再按「重新获取」走正常请求，`start` 要把 `loginRequired` 清掉。别再从 Composable 里读 `Prefs.isLogin` 另传一个布尔进来（曾是这样，和状态里的对不上）
 - 面板 `AiSummaryMenuList` 比普通值面板宽（440dp），正文用 `ScrollableText`（超出一屏才可聚焦），提纲每行「时间 标题」选中即跳；跳转走 `onGoTime` + `closeAllControllers()`，不用进度条那套 1 秒倒计时
 - 真机验证过（UGOOS AM6，已登录）：有总结的视频正文 + 提纲都出来、选中提纲跳到对应位置并收起菜单；短测试视频（`test.video.aid`）接口就是没有总结，「暂无」是真实结果，不是请求失败
+
+#### 11.19.5 「播放全部」：队列就是播放列表，不另写一套连播
+
+- 入口在稍后再看、收藏页网格的第一行（`PlayAllHeader`），弹窗里选顺序 / 倒序 / 随机（`PlayAllOrderDialog`）。`PersonalViewModel.playAllToView` / `playAllFavorites` 把条目排好（`orderForPlayQueue`）后调 `VideoInfoRepository.startPlayQueue`，再发 `PersonalUiEffect.OpenPlayer` 让界面**直接进播放器**（`openPlayerFromPlayAll`）。不能走 `navigateFromVideoCard`：默认会先进详情页，详情页播放时把它自己那一个视频的列表写回来，刚建好的队列就被顶掉
+- **队列住在 `VideoInfoRepository.videoList` 里**，`playQueue` 只记名字、顺序和补页的加载器。播完一集走的还是 `findNextPlayTarget`「列表里的后一项」，选集面板（上键）里看到的就是队列
+- **别处一填列表，队列就结束**：`updateVideoList` 会清掉 `playQueue`（详情页播放、相关视频直进、`ensureVideoList` 兜底都走它）。队列自己的写入走私有的 `replaceVideoList`
+- 队列进行中 `checkAndPlayNext` 不看 `Prefs.actionAfterPlay`，一路连到末尾再 `FinishActivity`；定时关闭的「播完本集」仍然压过它（`onPlaybackEnded` 里先判）。`loadPgcEpisodes` 也跳过：换成整季分集会把队列顶掉，播完这一集就接不回收藏夹的下一项
+- **分页的收藏夹边播边补**：`extendPlayQueue(currentAid)` 只在当前视频之后只剩 2 项以内时才取下一页，首帧之后（`loadAuxiliaryResourcesOnce`）和播完找下一项（`continuePlayQueue`）各触发一次，`Mutex.tryLock` 保证同一页不取两遍；补进来的按 aid 去重，队列最多 200 项（`PLAY_QUEUE_MAX_ITEMS`）。加载器把请求失败吞成 null，`PlayQueue` 把 null 和空页都当作到底，不为不存在的下一页反复重试；等页期间队列被顶掉了，迟到的页直接丢弃
+- **补分 P 只看窗口**：队列可能有上百项，`updateUgcPages(preferApiType, currentAid)` 在队列进行中只给当前视频及其后 3 项补（每换一个视频重新补一次，窗口跟着走），没有队列时仍是整个列表。漏补的后果是「下一个视频还有 P2 没播就跳到了再下一个」
+- 收藏夹接口不带 CID：队列项的 `cid` 给 0，播放器按详情取第一个分 P 或续播的位置；`playingPosition` 在 cid 为 0 时按 aid 找
+- 测试：`PlayQueueTest`；`VideoInfoRepositoryTest` 末尾「播放全部」一组；`PersonalViewModelTest` 的「播放全部」一组；`PlayerViewModelTest` 的「播放全部的队列」一组

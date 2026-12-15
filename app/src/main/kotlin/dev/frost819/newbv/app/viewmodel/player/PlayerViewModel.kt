@@ -726,10 +726,14 @@ class PlayerViewModel
          *
          * 当前视频在列表里带着 season ID，说明列表是番剧详情页填的整季分集，不重复请求。
          * 取不到就保持原有列表，不影响播放；加载期间切换了视频，迟到的列表直接丢弃。
+         *
+         * 「播放全部」进行中例外：选集列表就是队列本身，换成整季分集会把队列顶掉，
+         * 播完这一集就接不回收藏夹 / 稍后再看的下一项。
          */
         private fun loadPgcEpisodes() {
             val state = _uiState.value
             val epid = state.epid ?: return
+            if (videoInfoRepository.playQueue.value != null) return
             val alreadyListed =
                 videoInfoRepository.videoList.value.any {
                     it.aid == state.aid && it.epid != null && it.seasonId != null
@@ -1316,9 +1320,16 @@ class PlayerViewModel
         /**
          * 播放结束后的检查逻辑。
          *
-         * 根据 Prefs.actionAfterPlay 决定：暂停 / 播放下一集 / 退出 / 播放相关视频。
+         * 「播放全部」的队列进行中时只认队列：不看「播放结束动作」，连到队列末尾再退出播放器
+         * （见 [continuePlayQueue]）。
+         *
+         * 否则根据 Prefs.actionAfterPlay 决定：暂停 / 播放下一集 / 退出 / 播放相关视频。
          */
         fun checkAndPlayNext() {
+            if (videoInfoRepository.playQueue.value != null) {
+                viewModelScope.launch { continuePlayQueue() }
+                return
+            }
             when (Prefs.actionAfterPlay) {
                 dev.frost819.newbv.data.datastore.ActionAfterPlay.Pause -> return
                 dev.frost819.newbv.data.datastore.ActionAfterPlay.Exit -> {
@@ -1348,6 +1359,22 @@ class PlayerViewModel
                 startNextEpisodeCountdown(nextTarget)
             } else {
                 viewModelScope.launch { _uiEffect.emit(PlayerUiEffect.FinishActivity) }
+            }
+        }
+
+        /**
+         * 「播放全部」队列的连播：接列表里的后一项，队列末尾就是这次播放的末尾。
+         *
+         * 分页的收藏夹是边播边补的，找后一项之前先补一次：万一播得比补得快，别把还没补进来的下一页
+         * 当成队列播完了。[VideoInfoRepository.extendPlayQueue] 只在快到底时才真的去取。
+         */
+        private suspend fun continuePlayQueue() {
+            videoInfoRepository.extendPlayQueue(currentAid = _uiState.value.aid)
+            val nextTarget = findNextPlayTarget()
+            if (nextTarget != null) {
+                startNextEpisodeCountdown(nextTarget)
+            } else {
+                _uiEffect.emit(PlayerUiEffect.FinishActivity)
             }
         }
 
@@ -1528,6 +1555,8 @@ class PlayerViewModel
             auxiliaryLoadedFor = video
             viewModelScope.launch { updateVideoShot() }
             viewModelScope.launch { updateVideoPages() }
+            // 「播放全部」快播到已加载的末尾时，趁这一集还在播先把下一页补进来
+            viewModelScope.launch { videoInfoRepository.extendPlayQueue(currentAid = state.aid) }
         }
 
         /** 更新播放速度。 */
@@ -2268,7 +2297,8 @@ class PlayerViewModel
         }
 
         private suspend fun updateVideoPages() {
-            videoInfoRepository.updateUgcPages(getApiType())
+            // 队列进行中只给当前视频及其后几项补分 P，窗口随当前视频往后走
+            videoInfoRepository.updateUgcPages(getApiType(), currentAid = _uiState.value.aid)
         }
 
         private fun syncProgress(

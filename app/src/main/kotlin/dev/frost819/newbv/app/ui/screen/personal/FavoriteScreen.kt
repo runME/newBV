@@ -15,10 +15,14 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.navigation.NavController
@@ -30,9 +34,11 @@ import dev.frost819.newbv.app.ui.component.videocard.SmallVideoCard
 import dev.frost819.newbv.app.ui.component.videocard.VideoCardData
 import dev.frost819.newbv.app.ui.navigation.UserSpaceRoute
 import dev.frost819.newbv.app.ui.navigation.navigateFromVideoCard
+import dev.frost819.newbv.app.util.ToastUtils
 import dev.frost819.newbv.app.util.formatHourMinSec
 import dev.frost819.newbv.app.viewmodel.common.CollectWatchLaterEffects
 import dev.frost819.newbv.app.viewmodel.common.WatchLaterViewModel
+import dev.frost819.newbv.app.viewmodel.personal.PersonalUiEffect
 import dev.frost819.newbv.app.viewmodel.personal.PersonalViewModel
 import dev.frost819.newbv.core.focus.focusInvertedColors
 import dev.frost819.newbv.core.focus.touchClickable
@@ -44,6 +50,7 @@ import kotlinx.coroutines.flow.filter
  *
  * 顶部收藏夹 Tab 栏 + 下方 4 列视频网格。
  * 切换收藏夹时自动加载该夹视频列表，无限滚动加载更多。
+ * 网格第一行是「播放全部」（[PlayAllHeader]）：把当前收藏夹按选定的顺序交给播放器连播，边播边补后面的页。
  *
  * @param viewModel 个人页 ViewModel。
  * @param navController 导航控制器。
@@ -59,8 +66,19 @@ fun FavoriteScreen(
     val state by viewModel.uiState.collectAsState()
     val gridState = rememberLazyGridState()
     val watchLaterViewModel: WatchLaterViewModel = hiltViewModel()
+    val context = LocalContext.current
+    var showPlayAllDialog by rememberSaveable { mutableStateOf(false) }
 
     CollectWatchLaterEffects(watchLaterViewModel)
+
+    LaunchedEffect(viewModel) {
+        viewModel.effect.collect { effect ->
+            when (effect) {
+                is PersonalUiEffect.ShowToast -> ToastUtils.show(context, effect.message)
+                is PersonalUiEffect.OpenPlayer -> navController.openPlayerFromPlayAll(effect)
+            }
+        }
+    }
 
     if (state.favoriteFolders.isEmpty() && !state.favoriteLoading && !state.favoriteError) {
         Box(
@@ -148,6 +166,14 @@ fun FavoriteScreen(
             horizontalArrangement = Arrangement.spacedBy(24.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
+            item(span = { GridItemSpan(maxLineSpan) }, key = "play_all") {
+                PlayAllHeader(
+                    count = state.favoriteItems.size,
+                    onClick = { showPlayAllDialog = true },
+                    modifier = Modifier.focusSaverItem(focusSaver, "favorite_play_all"),
+                )
+            }
+
             itemsIndexed(
                 items = state.favoriteItems,
                 key = { _, item -> item.id },
@@ -199,5 +225,15 @@ fun FavoriteScreen(
                 )
             }
         }
+    }
+
+    if (showPlayAllDialog) {
+        PlayAllOrderDialog(
+            onSelect = { order ->
+                showPlayAllDialog = false
+                viewModel.playAllFavorites(order)
+            },
+            onDismiss = { showPlayAllDialog = false },
+        )
     }
 }

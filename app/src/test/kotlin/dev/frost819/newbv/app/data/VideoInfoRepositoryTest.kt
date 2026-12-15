@@ -2,6 +2,7 @@ package dev.frost819.newbv.app.data
 
 import app.cash.turbine.test
 import com.google.common.truth.Truth.assertThat
+import dev.frost819.newbv.app.entity.player.PlayQueueOrder
 import dev.frost819.newbv.app.entity.player.VideoListItem
 import dev.frost819.newbv.biliapi.entity.ApiType
 import dev.frost819.newbv.biliapi.entity.user.Author
@@ -750,5 +751,170 @@ class VideoInfoRepositoryTest {
             assertThat(repository.videoDetail.value).isNull()
             assertThat(repository.relatedVideos.value).isEmpty()
             assertThat(repository.videoSharedState.value).isNull()
+        }
+
+    // ── 「播放全部」的队列 ──────────────────────────────────────────
+
+    private fun queueItem(aid: Long) = VideoListItem(aid = aid, cid = aid * 10, title = "视频$aid")
+
+    @Test
+    fun `a play queue becomes the video list and ends when another list is set`() =
+        runTest(testDispatcher) {
+            val items = listOf(queueItem(1), queueItem(2))
+
+            val started =
+                repository.startPlayQueue(title = "稍后再看", order = PlayQueueOrder.Sequential, items = items)
+
+            assertThat(started).isTrue()
+            assertThat(repository.videoList.value).containsExactlyElementsIn(items).inOrder()
+            assertThat(repository.playQueue.value?.title).isEqualTo("稍后再看")
+            assertThat(repository.playQueue.value?.canLoadMore).isFalse()
+
+            // 在播放器里打开另一个视频的详情页：它自己的列表填进来，队列到此为止
+            repository.updateVideoList(listOf(queueItem(9)))
+
+            assertThat(repository.playQueue.value).isNull()
+            assertThat(repository.videoList.value.map { it.aid }).containsExactly(9L)
+        }
+
+    @Test
+    fun `a play queue without videos is not started`() =
+        runTest(testDispatcher) {
+            val started = repository.startPlayQueue("空", PlayQueueOrder.Sequential, emptyList())
+
+            assertThat(started).isFalse()
+            assertThat(repository.playQueue.value).isNull()
+            assertThat(repository.videoList.value).isEmpty()
+        }
+
+    @Test
+    fun `the next page of a queue is only fetched when it is almost played through`() =
+        runTest(testDispatcher) {
+            var page = 0
+            repository.startPlayQueue(
+                title = "收藏夹",
+                order = PlayQueueOrder.Sequential,
+                items = (1L..4L).map { queueItem(it) },
+                loadMore = {
+                    page += 1
+                    // 第 3 页是空的：收藏夹到底了
+                    if (page >= 3) emptyList() else listOf(queueItem(10L + page))
+                },
+            )
+
+            // 后面还有 3 项，先不取
+            assertThat(repository.extendPlayQueue(currentAid = 1L)).isFalse()
+            assertThat(page).isEqualTo(0)
+
+            // 只剩 2 项：取第 2 页
+            assertThat(repository.extendPlayQueue(currentAid = 2L)).isTrue()
+            assertThat(page).isEqualTo(1)
+            assertThat(repository.videoList.value.map { it.aid }).containsExactly(1L, 2L, 3L, 4L, 11L).inOrder()
+
+            // 补进来一项之后后面又够了，先不取
+            assertThat(repository.extendPlayQueue(currentAid = 2L)).isFalse()
+            assertThat(page).isEqualTo(1)
+
+            assertThat(repository.extendPlayQueue(currentAid = 3L)).isTrue()
+            assertThat(page).isEqualTo(2)
+            assertThat(repository.videoList.value.map { it.aid }).containsExactly(1L, 2L, 3L, 4L, 11L, 12L).inOrder()
+
+            // 空页：到底了，之后不再去取
+            assertThat(repository.extendPlayQueue(currentAid = 12L)).isFalse()
+            assertThat(page).isEqualTo(3)
+            assertThat(repository.playQueue.value?.canLoadMore).isFalse()
+            assertThat(repository.extendPlayQueue(currentAid = 12L)).isFalse()
+            assertThat(page).isEqualTo(3)
+        }
+
+    @Test
+    fun `a queue without a loader never fetches anything`() =
+        runTest(testDispatcher) {
+            repository.startPlayQueue("稍后再看", PlayQueueOrder.Reverse, listOf(queueItem(1)))
+
+            assertThat(repository.extendPlayQueue(currentAid = 1L)).isFalse()
+            assertThat(repository.videoList.value.map { it.aid }).containsExactly(1L)
+        }
+
+    @Test
+    fun `videos already in the queue are not added twice when a page arrives`() =
+        runTest(testDispatcher) {
+            repository.startPlayQueue("收藏夹", PlayQueueOrder.Sequential, listOf(queueItem(1), queueItem(2))) {
+                listOf(queueItem(2), queueItem(3))
+            }
+
+            assertThat(repository.extendPlayQueue(currentAid = 2L)).isTrue()
+            assertThat(repository.videoList.value.map { it.aid }).containsExactly(1L, 2L, 3L).inOrder()
+        }
+
+    @Test
+    fun `a page that arrives after the queue was replaced is dropped`() =
+        runTest(testDispatcher) {
+            val page = CompletableDeferred<List<VideoListItem>?>()
+            repository.startPlayQueue("收藏夹", PlayQueueOrder.Sequential, listOf(queueItem(1))) { page.await() }
+
+            val extending = launch { repository.extendPlayQueue(currentAid = 1L) }
+            runCurrent()
+            // 等这一页的时候，用户在播放器里打开了另一个视频的详情页
+            repository.updateVideoList(listOf(queueItem(9)))
+            page.complete(listOf(queueItem(2)))
+            extending.join()
+
+            assertThat(repository.videoList.value.map { it.aid }).containsExactly(9L)
+            assertThat(repository.playQueue.value).isNull()
+        }
+
+    @Test
+    fun `a queue stops growing at its size limit`() =
+        runTest(testDispatcher) {
+            val full = (1L..PLAY_QUEUE_MAX_ITEMS.toLong()).map { queueItem(it) }
+            repository.startPlayQueue("收藏夹", PlayQueueOrder.Sequential, full) { listOf(queueItem(50_000L)) }
+
+            assertThat(repository.extendPlayQueue(currentAid = full.last().aid)).isFalse()
+            assertThat(repository.videoList.value).hasSize(PLAY_QUEUE_MAX_ITEMS)
+        }
+
+    @Test
+    fun `inside a queue only the videos right after the current one get their pages`() =
+        runTest(testDispatcher) {
+            val requested = mutableListOf<Long>()
+            repository.startPlayQueue("收藏夹", PlayQueueOrder.Sequential, (1L..10L).map { queueItem(it) })
+            coEvery { videoDetailRepository.getUgcPages(any(), any()) } coAnswers {
+                requested += firstArg<Long>()
+                twoPages()
+            }
+
+            repository.updateUgcPages(preferApiType = ApiType.Web, currentAid = 4L)
+            advanceUntilIdle()
+
+            // 当前视频及其后 3 项；再往后等播到了再补
+            assertThat(requested).containsExactly(4L, 5L, 6L, 7L).inOrder()
+        }
+
+    @Test
+    fun `without a queue every video in the list gets its pages`() =
+        runTest(testDispatcher) {
+            val requested = mutableListOf<Long>()
+            repository.updateVideoList((1L..6L).map { queueItem(it) })
+            coEvery { videoDetailRepository.getUgcPages(any(), any()) } coAnswers {
+                requested += firstArg<Long>()
+                twoPages()
+            }
+
+            repository.updateUgcPages(preferApiType = ApiType.Web, currentAid = 4L)
+            advanceUntilIdle()
+
+            assertThat(requested).containsExactly(1L, 2L, 3L, 4L, 5L, 6L).inOrder()
+        }
+
+    @Test
+    fun `reset ends a play queue`() =
+        runTest(testDispatcher) {
+            repository.startPlayQueue("稍后再看", PlayQueueOrder.Sequential, listOf(queueItem(1)))
+
+            repository.reset()
+
+            assertThat(repository.playQueue.value).isNull()
+            assertThat(repository.videoList.value).isEmpty()
         }
 }

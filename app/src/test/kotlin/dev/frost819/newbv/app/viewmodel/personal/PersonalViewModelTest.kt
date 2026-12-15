@@ -3,9 +3,12 @@ package dev.frost819.newbv.app.viewmodel.personal
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.datastore.preferences.core.Preferences
+import app.cash.turbine.test
 import com.google.common.truth.Truth.assertThat
 import dev.frost819.newbv.app.data.AccountRepositoryImpl
 import dev.frost819.newbv.app.data.AccountUiState
+import dev.frost819.newbv.app.data.VideoInfoRepository
+import dev.frost819.newbv.app.entity.player.PlayQueueOrder
 import dev.frost819.newbv.app.util.FakeAndroidMainDispatcher
 import dev.frost819.newbv.biliapi.entity.FavoriteFolderData
 import dev.frost819.newbv.biliapi.entity.FavoriteFolderMetadata
@@ -38,6 +41,7 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runCurrent
@@ -68,6 +72,7 @@ class PersonalViewModelTest {
     private lateinit var seasonRepo: SeasonRepository
     private lateinit var accountRepo: AccountRepositoryImpl
     private lateinit var accountState: MutableStateFlow<AccountUiState>
+    private lateinit var videoInfoRepository: VideoInfoRepository
     private lateinit var viewModel: PersonalViewModel
 
     companion object {
@@ -106,6 +111,8 @@ class PersonalViewModelTest {
         accountState = MutableStateFlow(AccountUiState(isLogin = true, uid = 7L))
         accountRepo = mockk()
         every { accountRepo.uiState } returns accountState
+        // 用真实的仓库：「播放全部」的队列写进它，用例直接看播放列表
+        videoInfoRepository = VideoInfoRepository(mockk())
     }
 
     @AfterEach
@@ -121,6 +128,7 @@ class PersonalViewModelTest {
                 favoriteRepository = favoriteRepo,
                 seasonRepository = seasonRepo,
                 accountRepository = accountRepo,
+                videoInfoRepository = videoInfoRepository,
             )
         return viewModel
     }
@@ -1338,4 +1346,157 @@ class PersonalViewModelTest {
             coVerify(exactly = 1) { favoriteRepo.getFavoriteFolderData(2L, any(), any(), any()) }
             coVerify(exactly = 0) { favoriteRepo.getFavoriteFolderData(1L, any(), any(), any()) }
         }
+
+    // ── 播放全部 ─────────────────────────────────────────────────────
+
+    /** 加载一个收藏夹（第 1 页两条，还有下一页），返回建好的 ViewModel。 */
+    private suspend fun TestScope.openFolderWithTwoVideos(): PersonalViewModel {
+        coEvery { favoriteRepo.getAllFavoriteFolderMetadataList(any(), any(), any(), any()) } returns
+            listOf(fakeFolder(1, "电影"))
+        coEvery { favoriteRepo.getFavoriteFolderData(1, any(), any(), any()) } returns
+            fakeFavoriteFolderData(listOf(fakeFavoriteItem(10), fakeFavoriteItem(11)), hasMore = true)
+        return createViewModel().also { advanceUntilIdle() }
+    }
+
+    @Test
+    fun `play all of watch later queues every video in order and opens the player at the first one`() =
+        runTest(testDispatcher) {
+            coEvery { toViewRepo.getToView(any(), any()) } returns
+                fakeToViewData(listOf(fakeToViewItem(10), fakeToViewItem(11), fakeToViewItem(12)))
+            val vm = createViewModel()
+            advanceUntilIdle()
+
+            vm.effect.test {
+                vm.playAllToView(PlayQueueOrder.Sequential)
+
+                val effect = awaitItem() as PersonalUiEffect.OpenPlayer
+                assertThat(effect.aid).isEqualTo(10L)
+                assertThat(effect.cid).isEqualTo(100L)
+                assertThat(effect.bvid).isEqualTo("BV10")
+                assertThat(effect.title).isEqualTo("视频 10")
+            }
+
+            assertThat(videoInfoRepository.videoList.value.map { it.aid }).containsExactly(10L, 11L, 12L).inOrder()
+            assertThat(videoInfoRepository.playQueue.value?.title).isEqualTo("稍后再看")
+            assertThat(videoInfoRepository.playQueue.value?.canLoadMore).isFalse()
+        }
+
+    @Test
+    fun `play all of watch later in reverse starts from the last video`() =
+        runTest(testDispatcher) {
+            coEvery { toViewRepo.getToView(any(), any()) } returns
+                fakeToViewData(listOf(fakeToViewItem(10), fakeToViewItem(11), fakeToViewItem(12)))
+            val vm = createViewModel()
+            advanceUntilIdle()
+
+            vm.effect.test {
+                vm.playAllToView(PlayQueueOrder.Reverse)
+                assertThat((awaitItem() as PersonalUiEffect.OpenPlayer).aid).isEqualTo(12L)
+            }
+
+            assertThat(videoInfoRepository.videoList.value.map { it.aid }).containsExactly(12L, 11L, 10L).inOrder()
+        }
+
+    @Test
+    fun `play all of watch later shuffled keeps every video exactly once`() =
+        runTest(testDispatcher) {
+            coEvery { toViewRepo.getToView(any(), any()) } returns
+                fakeToViewData(listOf(fakeToViewItem(10), fakeToViewItem(11), fakeToViewItem(12)))
+            val vm = createViewModel()
+            advanceUntilIdle()
+
+            var firstAid = 0L
+            vm.effect.test {
+                vm.playAllToView(PlayQueueOrder.Shuffle)
+                firstAid = (awaitItem() as PersonalUiEffect.OpenPlayer).aid
+            }
+
+            val queued = videoInfoRepository.videoList.value.map { it.aid }
+            assertThat(queued).containsExactly(10L, 11L, 12L)
+            assertThat(queued.first()).isEqualTo(firstAid)
+            assertThat(videoInfoRepository.playQueue.value?.order).isEqualTo(PlayQueueOrder.Shuffle)
+        }
+
+    @Test
+    fun `play all of an empty watch later list only shows a toast`() =
+        runTest(testDispatcher) {
+            coEvery { toViewRepo.getToView(any(), any()) } returns fakeToViewData(emptyList())
+            val vm = createViewModel()
+            advanceUntilIdle()
+
+            vm.effect.test {
+                vm.playAllToView(PlayQueueOrder.Sequential)
+                assertThat(awaitItem()).isInstanceOf(PersonalUiEffect.ShowToast::class.java)
+            }
+
+            assertThat(videoInfoRepository.playQueue.value).isNull()
+        }
+
+    @Test
+    fun `play all of a folder queues the loaded videos and fetches the pages the screen has not loaded`() =
+        runTest(testDispatcher) {
+            val vm = openFolderWithTwoVideos()
+
+            vm.effect.test {
+                vm.playAllFavorites(PlayQueueOrder.Sequential)
+                val effect = awaitItem() as PersonalUiEffect.OpenPlayer
+                assertThat(effect.aid).isEqualTo(10L)
+                // 收藏夹接口不带 CID：交给播放器自己取
+                assertThat(effect.cid).isEqualTo(0L)
+            }
+
+            assertThat(videoInfoRepository.playQueue.value?.title).isEqualTo("电影")
+            assertThat(videoInfoRepository.playQueue.value?.canLoadMore).isTrue()
+
+            // 界面只加载过第 1 页：补页从第 2 页开始，音频之类的条目跳过
+            val audio = fakeFavoriteItem(99).copy(type = FavoriteItemType.Audio)
+            coEvery { favoriteRepo.getFavoriteFolderData(1, any(), 2, any()) } returns
+                fakeFavoriteFolderData(listOf(audio, fakeFavoriteItem(12)), hasMore = false)
+
+            assertThat(videoInfoRepository.extendPlayQueue(currentAid = 11L)).isTrue()
+            assertThat(videoInfoRepository.videoList.value.map { it.aid }).containsExactly(10L, 11L, 12L).inOrder()
+            // 最后一页之后加载器才说「没有下一页」，队列这时记下到底；之后不再去取
+            assertThat(videoInfoRepository.extendPlayQueue(currentAid = 12L)).isFalse()
+            assertThat(videoInfoRepository.playQueue.value?.canLoadMore).isFalse()
+            assertThat(videoInfoRepository.extendPlayQueue(currentAid = 12L)).isFalse()
+            coVerify(exactly = 1) { favoriteRepo.getFavoriteFolderData(1, any(), 1, any()) }
+            // 第 2 页是最后一页：只取这一次，之后不再请求
+            coVerify(exactly = 1) { favoriteRepo.getFavoriteFolderData(1, any(), 2, any()) }
+        }
+
+    @Test
+    fun `a page that fails to load ends the queue instead of breaking playback`() =
+        runTest(testDispatcher) {
+            openFolderWithTwoVideos()
+            vmPlayAll()
+
+            coEvery { favoriteRepo.getFavoriteFolderData(1, any(), 2, any()) } throws RuntimeException("network error")
+
+            assertThat(videoInfoRepository.extendPlayQueue(currentAid = 11L)).isFalse()
+            assertThat(videoInfoRepository.playQueue.value?.canLoadMore).isFalse()
+            assertThat(videoInfoRepository.videoList.value.map { it.aid }).containsExactly(10L, 11L).inOrder()
+        }
+
+    @Test
+    fun `play all of favorites does nothing before a folder is opened`() =
+        runTest(testDispatcher) {
+            coEvery { favoriteRepo.getAllFavoriteFolderMetadataList(any(), any(), any(), any()) } returns emptyList()
+            val vm = createViewModel()
+            advanceUntilIdle()
+
+            vm.effect.test {
+                vm.playAllFavorites(PlayQueueOrder.Sequential)
+                expectNoEvents()
+            }
+
+            assertThat(videoInfoRepository.playQueue.value).isNull()
+        }
+
+    /** 当前收藏夹点「播放全部」（顺序），不关心它发出的进播放器事件。 */
+    private suspend fun TestScope.vmPlayAll() {
+        viewModel.effect.test {
+            viewModel.playAllFavorites(PlayQueueOrder.Sequential)
+            awaitItem()
+        }
+    }
 }

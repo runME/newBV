@@ -5,11 +5,16 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dev.frost819.newbv.app.data.AccountRepositoryImpl
+import dev.frost819.newbv.app.data.VideoInfoRepository
+import dev.frost819.newbv.app.entity.player.PlayQueueOrder
+import dev.frost819.newbv.app.entity.player.VideoListItem
+import dev.frost819.newbv.app.entity.player.orderForPlayQueue
 import dev.frost819.newbv.app.util.stableKey
 import dev.frost819.newbv.app.util.withDefaultFolderSecond
 import dev.frost819.newbv.app.viewmodel.common.LatestRequest
 import dev.frost819.newbv.biliapi.entity.FavoriteFolderMetadata
 import dev.frost819.newbv.biliapi.entity.FavoriteItem
+import dev.frost819.newbv.biliapi.entity.FavoriteItemType
 import dev.frost819.newbv.biliapi.entity.season.FollowingSeason
 import dev.frost819.newbv.biliapi.entity.season.FollowingSeasonStatus
 import dev.frost819.newbv.biliapi.entity.season.FollowingSeasonType
@@ -39,10 +44,34 @@ import dev.frost819.newbv.data.datastore.ApiType as DataApiType
 /** 网络请求超时时间（毫秒）。 */
 private const val LOAD_TIMEOUT_MS = 10_000L
 
+/** 「播放全部」稍后再看时队列的名字。 */
+private const val TO_VIEW_QUEUE_TITLE = "稍后再看"
+
 /** PersonalViewModel 的 UI 效果（一次性事件）。 */
 sealed interface PersonalUiEffect {
     data class ShowToast(
         val message: String,
+    ) : PersonalUiEffect
+
+    /**
+     * 直接进播放器，不经详情页。
+     *
+     * 「播放全部」从第一项播起，由界面调 [dev.frost819.newbv.app.ui.navigation.navigateToVideoPlayer]。
+     *
+     * @property aid 视频 AV 号
+     * @property cid 分 P CID，不知道时为 0（播放器自己取默认的分 P）
+     * @property bvid 视频 BV 号
+     * @property epid 番剧分集 ID，普通视频为 null
+     * @property title 标题
+     * @property cover 封面
+     */
+    data class OpenPlayer(
+        val aid: Long,
+        val cid: Long,
+        val bvid: String,
+        val epid: Int?,
+        val title: String,
+        val cover: String,
     ) : PersonalUiEffect
 }
 
@@ -104,6 +133,7 @@ data class PersonalUiState(
  * @property favoriteRepository 收藏仓库。
  * @property seasonRepository 追番仓库。
  * @property accountRepository 账户仓库（退出登录、换号时清掉上一个账号的数据）。
+ * @property videoInfoRepository 应用级播放列表：「播放全部」把队列写进这里，播放器照常连播。
  */
 @HiltViewModel
 class PersonalViewModel
@@ -114,6 +144,7 @@ class PersonalViewModel
         private val favoriteRepository: FavoriteRepository,
         private val seasonRepository: SeasonRepository,
         private val accountRepository: AccountRepositoryImpl,
+        private val videoInfoRepository: VideoInfoRepository,
     ) : ViewModel() {
         private val logger = Loggers.get("PersonalViewModel")
 
@@ -258,6 +289,137 @@ class PersonalViewModel
             toViewItems.clear()
             _uiState.update { it.copy(toViewError = false) }
             loadToView(force = true)
+        }
+
+        /**
+         * 「播放全部」稍后再看：按 [order] 排好交给播放器连播，从排好后的第一项播起。
+         *
+         * 稍后再看一次给全，队列不用往后补页。列表是空的时只提示一句。
+         *
+         * @param order 播放顺序
+         */
+        fun playAllToView(order: PlayQueueOrder) {
+            startPlayQueue(
+                title = TO_VIEW_QUEUE_TITLE,
+                order = order,
+                sources = toViewItems.map { it.toPlayQueueSource() },
+            )
+        }
+
+        /**
+         * 「播放全部」当前收藏夹：按 [order] 排好交给播放器连播，从排好后的第一项播起。
+         *
+         * 队列先是界面上已经加载出来的那些，快播到末尾时由播放器接着往后补页。
+         * 还没选中收藏夹、或者列表是空的时什么都不做（空列表只提示一句）。
+         *
+         * @param order 播放顺序
+         */
+        fun playAllFavorites(order: PlayQueueOrder) {
+            val state = _uiState.value
+            val folderId = state.currentFolderId
+            if (folderId == -1L) return
+            startPlayQueue(
+                title = state.favoriteFolders.firstOrNull { it.id == folderId }?.title ?: "收藏夹",
+                order = order,
+                sources = state.favoriteItems.map { it.toPlayQueueSource() },
+                loadMore =
+                    favoriteQueuePageLoader(
+                        folderId = folderId,
+                        // favoritePageNumber 是「下一页」的页码：每加载完一页才加一
+                        startPage = favoritePageNumber,
+                        hasMore = state.favoriteHasMore,
+                    ),
+            )
+        }
+
+        /**
+         * 收藏夹队列往后补页的加载器。
+         *
+         * 页码和「还有没有下一页」在建队列时记下来：补页由播放器触发，那时个人页的状态不该再被读写。
+         * 请求失败、超时都返回 null，队列到此为止，不影响正在播的视频。
+         *
+         * @param folderId 收藏夹 ID
+         * @param startPage 还没加载的第一页的页码
+         * @param hasMore 这个收藏夹还有没有下一页
+         * @return 每调一次取下一页的视频；没有下一页时返回 null
+         */
+        private fun favoriteQueuePageLoader(
+            folderId: Long,
+            startPage: Int,
+            hasMore: Boolean,
+        ): suspend () -> List<VideoListItem>? {
+            var page = startPage
+            var more = hasMore
+            return loadMore@{
+                if (!more) return@loadMore null
+                val data =
+                    runCatching {
+                        withTimeout(LOAD_TIMEOUT_MS) {
+                            favoriteRepository.getFavoriteFolderData(
+                                mediaId = folderId,
+                                pageNumber = page,
+                                preferApiType = prefApiType(),
+                            )
+                        }
+                    }.onFailureExceptCancellation { error ->
+                        logger.warn(error) { "Failed to extend play queue of folder $folderId, page $page" }
+                    }.getOrNull() ?: return@loadMore null
+                page += 1
+                more = data.hasMore
+                data.medias
+                    .filter { it.type == FavoriteItemType.Video }
+                    .map { it.toPlayQueueItem() }
+            }
+        }
+
+        /**
+         * 建队列并让界面直接进播放器。
+         *
+         * 队列写进 [VideoInfoRepository] 的播放列表后，连播、选集面板用的都是原有的那套；
+         * 这里只负责排顺序和发出第一项。
+         *
+         * @param title 队列的名字
+         * @param order 播放顺序
+         * @param sources 界面上的条目，按显示顺序
+         * @param loadMore 往后补页的加载器；列表已经给全时不传
+         */
+        private fun startPlayQueue(
+            title: String,
+            order: PlayQueueOrder,
+            sources: List<PlayQueueSource>,
+            loadMore: (suspend () -> List<VideoListItem>?)? = null,
+        ) {
+            if (sources.isEmpty()) {
+                viewModelScope.launch { _effect.emit(PersonalUiEffect.ShowToast("列表是空的，没有可播放的视频")) }
+                return
+            }
+            val ordered = orderForPlayQueue(sources, order)
+            if (!videoInfoRepository.startPlayQueue(
+                    title = title,
+                    order = order,
+                    items =
+                        ordered.map {
+                            it.item
+                        },
+                    loadMore = loadMore,
+                )
+            ) {
+                return
+            }
+            val first = ordered.first()
+            logger.info { "Play all: $title, order=$order, loaded=${ordered.size}, canLoadMore=${loadMore != null}" }
+            viewModelScope.launch {
+                _effect.emit(
+                    PersonalUiEffect.OpenPlayer(
+                        aid = first.item.aid,
+                        cid = first.item.cid,
+                        bvid = first.bvid,
+                        epid = first.item.epid,
+                        title = first.item.title,
+                        cover = first.cover,
+                    ),
+                )
+            }
         }
 
         // endregion
@@ -694,6 +856,51 @@ class PersonalViewModel
             }
         }
     }
+
+/**
+ * 「播放全部」的一个来源条目：进播放列表的那一项，加上直接进播放器时路由要带的几样。
+ *
+ * @property item 写进播放列表的条目
+ * @property bvid 视频 BV 号
+ * @property cover 封面
+ */
+private data class PlayQueueSource(
+    val item: VideoListItem,
+    val bvid: String,
+    val cover: String,
+)
+
+private fun ToViewItem.toPlayQueueSource() =
+    PlayQueueSource(
+        item =
+            VideoListItem(
+                aid = oid,
+                cid = cid,
+                epid = epid,
+                title = title,
+                authorMid = mid,
+                authorName = author,
+            ),
+        bvid = bvid,
+        cover = cover,
+    )
+
+private fun FavoriteItem.toPlayQueueSource() =
+    PlayQueueSource(
+        item = toPlayQueueItem(),
+        bvid = bvid,
+        cover = cover,
+    )
+
+/** 收藏夹接口不带 CID：给 0，播放器按详情取第一个分 P 或续播的位置。 */
+private fun FavoriteItem.toPlayQueueItem() =
+    VideoListItem(
+        aid = id,
+        cid = 0L,
+        title = title,
+        authorMid = upper.mid,
+        authorName = upper.name,
+    )
 
 /**
  * 合并历史第一页与已加载列表。
