@@ -20,6 +20,7 @@ import dev.frost819.newbv.app.network.cast.CastReceiver
 import dev.frost819.newbv.app.util.CacheManager
 import dev.frost819.newbv.app.util.ToastUtils
 import dev.frost819.newbv.biliapi.http.BiliHttpApi
+import dev.frost819.newbv.biliapi.http.SponsorBlockHttpApi
 import dev.frost819.newbv.biliapi.http.util.BiliNetworkConfig
 import dev.frost819.newbv.biliapi.http.util.BiliOkHttpClient
 import dev.frost819.newbv.biliapi.repositories.AuthRepository
@@ -107,6 +108,9 @@ class BVApplication : Application() {
 
         // 网络地址族偏好在任何网络请求之前下发（DNS 每次解析时读取，修改后无需重启）
         BiliNetworkConfig.addressFamily = Prefs.ipFamilyPreference
+
+        // 空降助手的社区节点按 User-Agent 区分客户端；bili-api 是纯 JVM 模块，拿不到 BuildConfig
+        SponsorBlockHttpApi.clientVersion = BuildConfig.VERSION_NAME
 
         val buvid3 = Prefs.buvid3
         val deviceCookies = Prefs.deviceCookies

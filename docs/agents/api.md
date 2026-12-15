@@ -131,6 +131,17 @@ suspend fun getVideoPlayUrl(
 ): PlayUrlData
 ```
 
+### 4.6 非 B 站的第三方接口要隔离
+
+空降助手（跳过恰饭片段，`SponsorBlockHttpApi`）是目前唯一的第三方接口，做法记在这里，以后再接别的照此办理：
+
+- **单独的 Ktor 客户端**，只共用 OkHttp 引擎（`useSharedBiliClient`，连接池与超时复用）：不加 `BiliUserAgent`、不挂 `encApiSign` 这类签名拦截器、不带 Cookie。节点不该知道用户是谁，日志里也不记响应体
+- **默认关闭、设置页写明**：联网的对象、发出去的内容（这里是 BV 号和分 P 号）写在设置页最上面，用户知情才打开；关闭时一次请求都不发
+- 请求头用 `User-Agent: <客户端名>/<版本>` 表明身份。bili-api 是纯 JVM 模块，看不到 `BuildConfig`：版本由 `BVApplication.onCreate` 写进 `SponsorBlockHttpApi.clientVersion`
+- 超时短（5 秒）、不重试、失败一律退到「没有数据」；节点是别人架的，响应什么形状都可能出现，解析要宽松且任何输入不抛异常（`SponsorSegmentsParser`）
+- 第三方节点的地址写在枚举里（`SponsorBlockServer`），`code` 是持久化编号：已发布的编号不要改、不要复用。加节点是追加，不要删旧的——用户存的偏好靠它还原，删了会落到默认节点上
+- 这类功能**不建议提给上游**：原项目是因合规通知停运的，上游要不要承担这个风险由上游维护者决定
+
 ---
 
 ### 11.15 B 站业务上的隐性约束

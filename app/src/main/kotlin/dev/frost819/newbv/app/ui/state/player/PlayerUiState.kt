@@ -8,6 +8,7 @@ import dev.frost819.newbv.biliapi.entity.video.Subtitle
 import dev.frost819.newbv.biliapi.entity.video.VideoShot
 import dev.frost819.newbv.biliapi.entity.video.VideoViewPoint
 import dev.frost819.newbv.biliapi.entity.video.season.SkipRanges
+import dev.frost819.newbv.biliapi.entity.video.sponsor.SponsorSegment
 import dev.frost819.newbv.bilisubtitle.entity.SubtitleItem
 import dev.frost819.newbv.danmaku.config.DanmakuState
 import dev.frost819.newbv.data.datastore.Audio
@@ -74,6 +75,10 @@ data class PlayerUiState(
     val viewPoints: List<VideoViewPoint> = emptyList(),
     /** 番剧本集的片头 / 片尾范围（分段与跳过）：进入范围时自动跳过，判定见 `SkipRangesPolicy`。 */
     val skipRanges: SkipRanges = SkipRanges.EMPTY,
+    /** 空降助手（社区节点）给当前分 P 的跳过分段：进度条上画标记，播到时跳过或提示，见 `SponsorSkipPolicy`。 */
+    val sponsorSegments: List<SponsorSegment> = emptyList(),
+    /** 手动提示模式下，播放位置正落在这个分段里：按确认键跳过，见 [dev.frost819.newbv.app.viewmodel.player.PlayerViewModel.skipSponsorSegment]。 */
+    val sponsorSkipPrompt: SponsorSegment? = null,
 ) {
     /**
      * 是否为番剧（PGC）播放内容。

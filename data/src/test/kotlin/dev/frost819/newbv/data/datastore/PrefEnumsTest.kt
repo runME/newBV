@@ -358,4 +358,20 @@ class PrefEnumsTest {
         assertThat(VideoEnhanceMode.fromOrdinal(3)).isEqualTo(VideoEnhanceMode.Off)
         assertThat(VideoEnhanceMode.fromOrdinal(-1)).isEqualTo(VideoEnhanceMode.Off)
     }
+
+    // ===== SponsorBlockMode =====
+
+    @Test
+    fun `SponsorBlockMode fromCode returns each mode for its code`() {
+        assertThat(SponsorBlockMode.fromCode(0)).isEqualTo(SponsorBlockMode.Off)
+        assertThat(SponsorBlockMode.fromCode(1)).isEqualTo(SponsorBlockMode.Manual)
+        assertThat(SponsorBlockMode.fromCode(2)).isEqualTo(SponsorBlockMode.Auto)
+    }
+
+    @Test
+    fun `SponsorBlockMode fromCode falls back to Off for unknown codes`() {
+        // 读不懂的偏好宁可当成关闭：这是一个默认不联网的功能
+        assertThat(SponsorBlockMode.fromCode(3)).isEqualTo(SponsorBlockMode.Off)
+        assertThat(SponsorBlockMode.fromCode(-1)).isEqualTo(SponsorBlockMode.Off)
+    }
 }

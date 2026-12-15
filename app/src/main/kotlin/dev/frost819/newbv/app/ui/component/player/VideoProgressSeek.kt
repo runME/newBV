@@ -21,6 +21,8 @@ import dev.frost819.newbv.app.entity.player.DanmakuHeatmap
 import dev.frost819.newbv.biliapi.entity.video.VideoViewPoint
 import dev.frost819.newbv.biliapi.entity.video.season.SkipRange
 import dev.frost819.newbv.biliapi.entity.video.season.SkipRanges
+import dev.frost819.newbv.biliapi.entity.video.sponsor.SponsorCategory
+import dev.frost819.newbv.biliapi.entity.video.sponsor.SponsorSegment
 import dev.frost819.newbv.core.theme.BVColors
 import dev.frost819.newbv.core.theme.BVTheme
 
@@ -44,6 +46,7 @@ import dev.frost819.newbv.core.theme.BVTheme
  * - **弹幕热力**（[heatmap]）：轨道上方一条细带，按密度给透明度，两种模式都画
  * - **章节刻度**（[segments]）：每个分段起点处用轨道色画一道竖线，把轨道切开；只在交互模式画
  * - **片头 / 片尾**（[skipRanges]）：对应区间压一层半透明黑，一眼看出哪段会被自动跳过；只在交互模式画
+ * - **空降助手分段**（[sponsorSegments]）：对应区间叠一层绿色（[BVColors.PlayerSeekSponsor]），同样只在交互模式画
  *
  * @param modifier 修饰符
  * @param duration 视频总时长（毫秒）
@@ -52,6 +55,7 @@ import dev.frost819.newbv.core.theme.BVTheme
  * @param isPersistentSeek 是否为常显模式
  * @param segments 视频分段看点（章节），只取其起止时间画刻度
  * @param skipRanges 番剧本集的片头 / 片尾范围
+ * @param sponsorSegments 空降助手给当前分 P 的跳过分段，绿色标出
  * @param heatmap 弹幕热力；为空或没有任何数据时不画
  */
 @Composable
@@ -63,6 +67,7 @@ fun VideoProgressSeek(
     isPersistentSeek: Boolean,
     segments: List<VideoViewPoint> = emptyList(),
     skipRanges: SkipRanges = SkipRanges.EMPTY,
+    sponsorSegments: List<SponsorSegment> = emptyList(),
     heatmap: DanmakuHeatmap? = null,
 ) {
     val trackWidthDp = if (isPersistentSeek) 2.dp else 8.dp
@@ -159,6 +164,20 @@ fun VideoProgressSeek(
             }
         }
 
+        // 空降助手分段：区间上叠一层绿。画在播放进度之上，跳过的段落里看不出播到哪了也不要紧，
+        // 这一段本来就不该被看到
+        sponsorSegments.forEach { segment ->
+            val startX = size.width * ratioOf(segment.startMs, duration)
+            val endX = size.width * ratioOf(segment.endMs, duration)
+            if (endX > startX) {
+                drawRect(
+                    color = BVColors.PlayerSeekSponsor.copy(alpha = SPONSOR_BAND_ALPHA),
+                    topLeft = Offset(startX, bandTop),
+                    size = Size(endX - startX, trackWidthPx),
+                )
+            }
+        }
+
         // 章节刻度：每个分段起点（除 0）处用轨道色切开
         val tickWidth = 2.dp.toPx()
         for (segment in segments) {
@@ -187,6 +206,9 @@ private fun ratioOf(
 
 /** 片头 / 片尾区间上压的黑层透明度。 */
 private const val SKIP_BAND_ALPHA = 0.45f
+
+/** 空降助手分段上叠的绿层透明度：留一点透，压在已播放的紫色上仍看得出底色。 */
+private const val SPONSOR_BAND_ALPHA = 0.85f
 
 /** 热力最低透明度：有一两条弹幕也要看得见。 */
 private const val HEAT_MIN_ALPHA = 0.25f
@@ -235,6 +257,11 @@ private fun VideoProgressSeekRichPreview() {
                     VideoViewPoint(from = 70f, to = 100f, content = "总结"),
                 ),
             skipRanges = SkipRanges(intro = SkipRange(0L, 8_000L), outro = SkipRange(92_000L, 100_000L)),
+            sponsorSegments =
+                listOf(
+                    SponsorSegment("a", SponsorCategory.Sponsor, 40_000L, 48_000L),
+                    SponsorSegment("b", SponsorCategory.SelfPromo, 76_000L, 80_000L),
+                ),
             heatmap = previewHeatmap(),
         )
     }

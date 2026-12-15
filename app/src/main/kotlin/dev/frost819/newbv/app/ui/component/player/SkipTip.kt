@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.FastForward
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.Replay
 import androidx.compose.material.icons.outlined.SettingsRemote
@@ -38,8 +39,9 @@ import dev.frost819.newbv.core.theme.BVTheme
 /**
  * 跳转提示覆盖层。
  *
- * 在播放器左下角显示三种提示（可同时显示多个）：
+ * 在播放器左下角显示四种提示（可同时显示多个）：
  * - **试看提示**：视频需付费，当前为试看片段
+ * - **跳过恰饭提示**：播到了空降助手的分段（手动提示模式），按确认键跳过
  * - **跳下集提示**：播放结束，即将播放下一集
  * - **回到开头提示**：从上次播放位置继续，按确认键从头播放
  * - **快捷键提示**：显示最近一次触发的快捷键或分集边界提示
@@ -50,6 +52,7 @@ import dev.frost819.newbv.core.theme.BVTheme
  * @param showBackToStart 是否显示"回到开头"提示
  * @param showSkipToNextEp 是否显示"跳下集"提示
  * @param showPreviewTip 是否显示"试看"提示
+ * @param sponsorSkipText 跳过恰饭的提示文本，为 null 时不显示
  * @param shortcutTipText 最近一次快捷键提示文本，为 null 时不显示
  */
 @Composable
@@ -58,6 +61,7 @@ fun SkipTips(
     showBackToStart: Boolean,
     showSkipToNextEp: Boolean,
     showPreviewTip: Boolean,
+    sponsorSkipText: String? = null,
     shortcutTipText: String? = null,
 ) {
     Box(modifier = modifier.fillMaxSize()) {
@@ -77,6 +81,11 @@ fun SkipTips(
                 show = showSkipToNextEp,
                 text = "播放结束，即将播放下一集",
                 icon = Icons.Outlined.SkipNext,
+            )
+            PlayerTip(
+                show = sponsorSkipText != null,
+                text = sponsorSkipText.orEmpty(),
+                icon = Icons.Outlined.FastForward,
             )
             PlayerTip(
                 show = showBackToStart,

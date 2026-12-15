@@ -349,6 +349,7 @@ fun VideoPlayerScreen(
             playerViewModel.seekToTime(time)
         },
         onBackToStart = { playerViewModel.backToStart() },
+        onSkipSponsorSegment = { playerViewModel.skipSponsorSegment() },
         onRetry = { playerViewModel.retryPlayback() },
         onCancelSkipToNextEp = { playerViewModel.cancelPlayNext() },
         onPlayNewVideo = { item: VideoListItem ->

@@ -286,6 +286,7 @@ val progress = if (nextExp > currentMin) {
 - 导入时这些键即使出现在文件里也不认（`Prefs.importSettings` 再过滤一遍），所以手改过的备份塞不进别人的凭证
 - **新加的偏好只要换了设备就没意义、或者泄露了有后果，就必须用 `localOnlyPref`**。`PrefsBackupTest` 里有一条用例核对 `PrefKeys` 的每个键不是在导出里、就是在 `localOnlyKeys` 里，漏归类会直接红——但用普通的 `pref` 声明一个凭证它拦不住，靠的是声明处的约定：写凭证时照着旁边那几行抄
 - 值的持久化类型只能是 Boolean / Int / Long / Float / String（现有的都是），别的类型导出时会被跳过
+- 枚举位掩码存成 Int（如 `sponsorBlockCategoryMask`，空降助手勾了哪些类别）：每一位对应 `bili-api` 里那个枚举的序号，**枚举不能重排**，新值只能追加在末尾，否则用户存的偏好（连同备份文件带到别的设备上的）就对不上了；读写用 `SponsorCategory.fromMask` / `category.mask`，别手写 `1 shl n`
 
 #### 11.7.9 登录凭证自动续期：只有 Web 扫码登录的 Cookie 能续
 

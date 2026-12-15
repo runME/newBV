@@ -17,7 +17,7 @@
 | [`docs/agents/testing.md`](docs/agents/testing.md) | §5 测试规范（全文）、§11.5 测试踩坑、§11.9 bili-api 集成测试与单元测试分离 | 写测试、跑测试、测试挂了 |
 | [`docs/agents/patterns.md`](docs/agents/patterns.md) | §8 常见模式参考 | 写 ViewModel / Repository |
 | [`docs/agents/pitfalls/ui.md`](docs/agents/pitfalls/ui.md) | §11.1 Android TV 适配、§11.2 Compose TV 焦点管理、§11.3 StateFlow 与 Compose、§11.11 TV Material3 触屏适配、§11.14 主题与背景、§11.17 图片按显示尺寸向 CDN 请求 | 改任何界面 |
-| [`docs/agents/pitfalls/player.md`](docs/agents/pitfalls/player.md) | §11.10 播放器多 ViewModel 协调与切集时序、§11.12 直播播放器与弹幕 WebSocket、§11.16 Media3 视频效果、§11.19 跳过片头片尾 / 定时关闭 / 长按倍速 / AI 总结 / 播放全部 | 改播放器、直播、画质增强 |
+| [`docs/agents/pitfalls/player.md`](docs/agents/pitfalls/player.md) | §11.10 播放器多 ViewModel 协调与切集时序、§11.12 直播播放器与弹幕 WebSocket、§11.16 Media3 视频效果、§11.19 跳过片头片尾 / 定时关闭 / 长按倍速 / AI 总结 / 播放全部 / 空降助手 | 改播放器、直播、画质增强 |
 | [`docs/agents/pitfalls/danmaku.md`](docs/agents/pitfalls/danmaku.md) | §11.13 弹幕分段加载与引擎收编、高能进度条 | 改弹幕 |
 | [`docs/agents/pitfalls/cast.md`](docs/agents/pitfalls/cast.md) | §11.18 投屏接收端（SSDP + NVA） | 改投屏、局域网发现、`app/network/cast/` |
 | [`docs/agents/pitfalls/block.md`](docs/agents/pitfalls/block.md) | §11.21 用户黑名单与备份（设置 + 黑名单 + 弹幕规则的导出 / 导入） | 改屏蔽、黑名单、备份文件、`app/data/BlockRepository.kt` |

@@ -4,6 +4,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertIsFocused
+import androidx.compose.ui.test.isDisplayed
 import androidx.compose.ui.test.isFocusable
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onFirst
@@ -18,6 +19,8 @@ import dev.frost819.newbv.app.ui.state.player.PlayerState
 import dev.frost819.newbv.app.ui.state.player.PlayerUiState
 import dev.frost819.newbv.app.ui.state.player.SeekerState
 import dev.frost819.newbv.app.util.VideoShotImageCache
+import dev.frost819.newbv.biliapi.entity.video.sponsor.SponsorCategory
+import dev.frost819.newbv.biliapi.entity.video.sponsor.SponsorSegment
 import dev.frost819.newbv.core.theme.BVTheme
 import org.junit.Rule
 import org.junit.Test
@@ -42,11 +45,14 @@ class VideoPlayerControllerKeyTest {
         val play = AtomicInteger()
         val retry = AtomicInteger()
         val goTime = AtomicInteger()
+        val backToStart = AtomicInteger()
+        val skipSponsor = AtomicInteger()
     }
 
     private fun setContent(
         playerState: PlayerState,
         seeker: SeekerState = SeekerState(),
+        uiState: PlayerUiState = PlayerUiState(playerState = playerState),
     ): CallCounts {
         val counts = CallCounts()
         composeRule.setContent {
@@ -55,7 +61,7 @@ class VideoPlayerControllerKeyTest {
                     isPgc = false,
                     isLooping = false,
                     videoShotCache = VideoShotImageCache(),
-                    uiState = PlayerUiState(playerState = playerState),
+                    uiState = uiState,
                     seekerState = mutableStateOf(seeker),
                     onPlay = { counts.play.incrementAndGet() },
                     onPause = {},
@@ -63,7 +69,8 @@ class VideoPlayerControllerKeyTest {
                     onBackButton = {},
                     onRetry = { counts.retry.incrementAndGet() },
                     onGoTime = { counts.goTime.incrementAndGet() },
-                    onBackToStart = {},
+                    onBackToStart = { counts.backToStart.incrementAndGet() },
+                    onSkipSponsorSegment = { counts.skipSponsor.incrementAndGet() },
                     onCancelSkipToNextEp = {},
                     onPlayNewVideo = {},
                     onPlayPrevious = {},
@@ -178,5 +185,59 @@ class VideoPlayerControllerKeyTest {
 
         assertThat(counts.goTime.get()).isEqualTo(1)
         assertThat(counts.play.get()).isEqualTo(0)
+    }
+
+    @Test
+    fun sponsorPrompt_confirmKey_skipsTheSegmentInsteadOfPausing() {
+        // 手动提示模式下确认键先轮到「跳过恰饭」：用户正看着不想要的片段，暂停不是这时最想做的事
+        val counts =
+            setContent(
+                PlayerState.Playing,
+                uiState =
+                    PlayerUiState(
+                        playerState = PlayerState.Playing,
+                        sponsorSkipPrompt = SponsorSegment("a", SponsorCategory.Sponsor, 10_000L, 20_000L),
+                    ),
+            )
+        composeRule.onAllNodes(isFocusable()).onFirst().requestFocus()
+        composeRule.onNodeWithText("恰饭/赞助广告片段，按确认键跳过").isDisplayed()
+
+        composeRule.onRoot().performKeyInput { pressKey(Key.DirectionCenter) }
+
+        assertThat(counts.skipSponsor.get()).isEqualTo(1)
+        assertThat(counts.play.get()).isEqualTo(0)
+        assertThat(counts.backToStart.get()).isEqualTo(0)
+    }
+
+    @Test
+    fun sponsorPromptAndBackToStart_confirmKey_skipsTheSegmentFirst() {
+        val counts =
+            setContent(
+                PlayerState.Playing,
+                uiState =
+                    PlayerUiState(
+                        playerState = PlayerState.Playing,
+                        showBackToStart = true,
+                        sponsorSkipPrompt = SponsorSegment("a", SponsorCategory.Sponsor, 10_000L, 20_000L),
+                    ),
+            )
+        composeRule.onAllNodes(isFocusable()).onFirst().requestFocus()
+
+        composeRule.onRoot().performKeyInput { pressKey(Key.DirectionCenter) }
+
+        assertThat(counts.skipSponsor.get()).isEqualTo(1)
+        assertThat(counts.backToStart.get()).isEqualTo(0)
+        assertThat(counts.play.get()).isEqualTo(0)
+    }
+
+    @Test
+    fun noSponsorPrompt_confirmKey_neverSkips() {
+        val counts = setContent(PlayerState.Paused)
+        composeRule.onAllNodes(isFocusable()).onFirst().requestFocus()
+
+        composeRule.onRoot().performKeyInput { pressKey(Key.DirectionCenter) }
+
+        assertThat(counts.skipSponsor.get()).isEqualTo(0)
+        assertThat(counts.play.get()).isEqualTo(1)
     }
 }

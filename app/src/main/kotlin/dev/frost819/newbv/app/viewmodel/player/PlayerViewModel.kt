@@ -27,6 +27,7 @@ import dev.frost819.newbv.app.util.PlaybackCandidate
 import dev.frost819.newbv.app.util.PlayerConstants
 import dev.frost819.newbv.app.util.SkipRangesPolicy
 import dev.frost819.newbv.app.util.SkipSegment
+import dev.frost819.newbv.app.util.SponsorSkipPolicy
 import dev.frost819.newbv.app.util.VideoCapabilityProvider
 import dev.frost819.newbv.app.util.VideoDecodeProfile
 import dev.frost819.newbv.app.util.collectCodecs
@@ -49,12 +50,15 @@ import dev.frost819.newbv.biliapi.entity.video.HeartbeatVideoType
 import dev.frost819.newbv.biliapi.entity.video.VideoDetail
 import dev.frost819.newbv.biliapi.entity.video.VideoPage
 import dev.frost819.newbv.biliapi.entity.video.season.SkipRanges
+import dev.frost819.newbv.biliapi.entity.video.sponsor.SponsorCategory
+import dev.frost819.newbv.biliapi.entity.video.sponsor.SponsorSegment
 import dev.frost819.newbv.biliapi.repositories.AuthRepository
 import dev.frost819.newbv.biliapi.repositories.CoinRepository
 import dev.frost819.newbv.biliapi.repositories.FavoriteRepository
 import dev.frost819.newbv.biliapi.repositories.LikeRepository
 import dev.frost819.newbv.biliapi.repositories.OneClickTripleActionRepository
 import dev.frost819.newbv.biliapi.repositories.VideoPlayRepository
+import dev.frost819.newbv.biliapi.util.toBv
 import dev.frost819.newbv.core.log.Loggers
 import dev.frost819.newbv.core.util.onFailureExceptCancellation
 import dev.frost819.newbv.data.datastore.Audio
@@ -62,6 +66,7 @@ import dev.frost819.newbv.data.datastore.PlaySpeed
 import dev.frost819.newbv.data.datastore.Prefs
 import dev.frost819.newbv.data.datastore.Resolution
 import dev.frost819.newbv.data.datastore.SleepTimerOption
+import dev.frost819.newbv.data.datastore.SponsorBlockMode
 import dev.frost819.newbv.data.datastore.VideoCodec
 import dev.frost819.newbv.player.AbstractVideoPlayer
 import dev.frost819.newbv.player.CdnSelector
@@ -130,6 +135,9 @@ private const val SLEEP_TIMER_EXPIRED_WHILE_PAUSED_TOAST = "定时关闭时间�
 /** 「播完本集就停」生效时的提示。 */
 private const val SLEEP_TIMER_EPISODE_END_TOAST = "定时关闭：本集播放结束，不再连播"
 
+/** 位置往回跳超过这么多（毫秒）才算「从头再播一遍」，见 [PlayerViewModel.sponsorLastPositionMs]。 */
+private const val SPONSOR_REWIND_MS = 5_000L
+
 /**
  * 音频解码失败时的回退顺序。
  *
@@ -148,7 +156,7 @@ private val AUDIO_FALLBACK_ORDER = listOf(Audio.A192K, Audio.A132K, Audio.A64K)
  * 但会通过 UI 层协调与它们同步。
  *
  * @param videoPlayRepository 播放数据仓库（URL、弹幕、字幕、蒙版、心跳、缩略图）
- * @param videoInfoRepository 视频信息共享仓库（分集列表、详情）
+ * @param videoInfoRepository 视频信息共享仓库（分集列表、详情、片头片尾范围、空降助手分段）
  * @param authRepository 鉴权仓库（会话凭证）
  * @param likeRepository 视频点赞仓库
  * @param coinRepository 视频投币仓库
@@ -344,6 +352,34 @@ class PlayerViewModel
 
         /** 本集片尾已经自动跳过，或用户自己拖回去过。 */
         private var outroSkipDone = false
+
+        /** 空降助手分段的加载任务与它在取的 (视频 AV 号, 分 P CID)，见 [loadSponsorSegments]。 */
+        private var sponsorSegmentsJob: Job? = null
+        private var sponsorSegmentsKey: Pair<Long, Long>? = null
+
+        /**
+         * 已经跳过、或用户自己拖进去过的空降助手分段 ID，归属当前这一集（[sponsorSegmentsKey]）。
+         *
+         * 同一集内重取分段不清空（拖回去看恰饭是明确的意图，不能再跳一次），换视频才清。
+         */
+        private val sponsorSegmentsDone = mutableSetOf<String>()
+
+        /**
+         * 最近一次自动跳过（片头 / 片尾 / 空降助手）落到的位置（毫秒）。
+         *
+         * seek 之后播放器可能还报一两拍旧位置：这时旧位置落在另一段里，再跳一次就退回到刚跳过的地方里面
+         * （片头已经记成跳过，剩下的部分再也跳不掉）。之后的自动跳过只能落到它后面；用户自己 seek、
+         * 换视频时清零，见 [seekToTime]、[playNewVideo]。
+         */
+        private var autoSkipTargetMs = 0L
+
+        /**
+         * 上一次判定空降助手时的播放位置（毫秒），-1 表示下一次判定不比较。
+         *
+         * 位置往回跳了一大截说明是「从头再播一遍」（循环播放、播完重播）：上一遍跳过的分段这一遍照常跳。
+         * 用户自己拖动走 [seekToTime]，那里已经把落点的分段记下、并把它置回 -1，不会被当成重播。
+         */
+        private var sponsorLastPositionMs = -1L
 
         /** 定时关闭的倒计时任务（含每秒发布剩余时间），见 [setSleepTimer]。 */
         private var sleepTimerJob: Job? = null
@@ -628,6 +664,8 @@ class PlayerViewModel
             // 番剧的片头 / 片尾范围也可以取了
             loadPgcEpisodes()
             loadSkipRanges()
+            // 分 P 号此时才确定（首页直进时路由不带它），空降助手的分段也可以查了
+            loadSponsorSegments()
         }
 
         /**
@@ -796,8 +834,9 @@ class PlayerViewModel
          * 跳转也是一次 seek，先登记 [expectSeekRebuffer]，不让紧随其后的缓冲被当成线路卡顿。
          *
          * @param positionMs 当前播放位置（毫秒）
+         * @return 这次跳了为 true；没有范围、已经跳过或不该跳时为 false
          */
-        private fun evaluateSkipRanges(positionMs: Long) {
+        private fun evaluateSkipRanges(positionMs: Long): Boolean {
             val state = _uiState.value
             val decision =
                 SkipRangesPolicy.evaluate(
@@ -807,7 +846,7 @@ class PlayerViewModel
                     skipOutroEnabled = Prefs.skipOutro,
                     introDone = introSkipDone,
                     outroDone = outroSkipDone,
-                ) ?: return
+                ) ?: return false
             when (decision.segment) {
                 SkipSegment.Intro -> {
                     introSkipDone = true
@@ -825,6 +864,8 @@ class PlayerViewModel
             expectSeekRebuffer()
             videoPlayer?.seekTo(decision.targetMs)
             _seekerState.update { it.copy(currentTime = decision.targetMs) }
+            autoSkipTargetMs = decision.targetMs
+            return true
         }
 
         /**
@@ -842,6 +883,139 @@ class PlayerViewModel
             if (ranges.outro?.contains(targetMs) == true) outroSkipDone = true
             val epid = state.epid ?: return
             skipFlagsFor = epid to state.seasonId
+        }
+
+        /**
+         * 向空降助手的社区节点查当前分 P 的跳过分段，供 [evaluateSponsorSegments] 跳过或提示。
+         *
+         * 只在设置里开着（[SponsorBlockMode] 不是 [SponsorBlockMode.Off]）时才联网；关闭时一次请求都不发。
+         * 同一个 (视频, 分 P) 只查一次：重试、换画质、换线都会重新经过 [loadVideoWithResources]，
+         * 不能每次都去问节点。查不到（超时、节点故障、没有分段）就是没有，只是不跳，不影响播放。
+         * 加载期间换了视频或分 P，迟到的分段直接丢弃。
+         */
+        private fun loadSponsorSegments() {
+            val state = _uiState.value
+            val aid = state.aid
+            val cid = state.cid
+            if (aid <= 0L || cid <= 0L) return
+            if (Prefs.sponsorBlockMode == SponsorBlockMode.Off) return
+            val key = aid to cid
+            if (sponsorSegmentsKey == key) return
+
+            sponsorSegmentsJob?.cancel()
+            sponsorSegmentsKey = key
+            sponsorSegmentsDone.clear()
+            sponsorLastPositionMs = -1L
+            _uiState.update { it.copy(sponsorSegments = emptyList(), sponsorSkipPrompt = null) }
+            sponsorSegmentsJob =
+                viewModelScope.launch {
+                    val segments =
+                        videoInfoRepository.getSponsorSegments(
+                            bvid = aid.toBv(),
+                            cid = cid,
+                            categories = SponsorCategory.fromMask(Prefs.sponsorBlockCategoryMask),
+                            server = Prefs.sponsorBlockServer,
+                        )
+                    if (sponsorSegmentsKey != key || _uiState.value.cid != cid) return@launch
+                    if (segments.isEmpty()) return@launch
+                    _uiState.update { it.copy(sponsorSegments = segments) }
+                    logger.info { "Sponsor segments loaded: cid=$cid, count=${segments.size}" }
+                }
+        }
+
+        /**
+         * 播放位置落进空降助手的某个分段时，自动跳过或给出提示，由进度轮询驱动（见 [updateSeekerState]）。
+         *
+         * 哪一段命中、落点在哪由 [SponsorSkipPolicy] 决定；这里只负责按设置分流：
+         * 自动跳过时记「已处理」、seek 并提示一句；手动提示时只把命中的分段写进 [PlayerUiState.sponsorSkipPrompt]，
+         * 等用户按确认键（见 [skipSponsorSegment]）。提示只在命中或不命中发生变化时才写，轮询本身不产生新状态。
+         *
+         * @param positionMs 当前播放位置（毫秒）
+         * @param durationMs 播放器给出的总时长（毫秒），未知时为 0
+         */
+        private fun evaluateSponsorSegments(
+            positionMs: Long,
+            durationMs: Long,
+        ) {
+            val state = _uiState.value
+            // 没有分段也没有提示要收：每一拍都会走到这里，别去读偏好
+            if (state.sponsorSegments.isEmpty() && state.sponsorSkipPrompt == null) return
+            // 位置往回跳了一大截：从头再播一遍，上一遍的「已处理」不算数了（见 [sponsorLastPositionMs]）
+            if (sponsorLastPositionMs >= 0L && positionMs < sponsorLastPositionMs - SPONSOR_REWIND_MS) {
+                sponsorSegmentsDone.clear()
+                autoSkipTargetMs = 0L
+            }
+            sponsorLastPositionMs = positionMs
+            val mode = Prefs.sponsorBlockMode
+            // 分段是按加载当时勾选的类别查的；用户中途关掉某一类，剩下的那几段也不能再跳
+            val mask = Prefs.sponsorBlockCategoryMask
+            val segments = state.sponsorSegments.filter { it.category.mask and mask != 0 }
+            val segment =
+                SponsorSkipPolicy
+                    .segmentAt(positionMs, segments, sponsorSegmentsDone, durationMs)
+                    .takeIf { mode != SponsorBlockMode.Off }
+            // 自动跳过与关闭都不留提示；手动提示跟着命中的分段走，没变就不写状态
+            val prompt = segment.takeIf { mode == SponsorBlockMode.Manual }
+            if (mode == SponsorBlockMode.Auto) {
+                if (segment != null) skipSponsorSegment(segment, positionMs, durationMs)
+            } else if (prompt?.id != state.sponsorSkipPrompt?.id) {
+                _uiState.update { it.copy(sponsorSkipPrompt = prompt) }
+            }
+        }
+
+        /**
+         * 跳过提示里的那个空降助手分段（用户按了确认键）。没有提示时什么也不做。
+         */
+        fun skipSponsorSegment() {
+            val segment = _uiState.value.sponsorSkipPrompt ?: return
+            val positionMs = videoPlayer?.currentPosition?.coerceAtLeast(0L) ?: 0L
+            val durationMs = videoPlayer?.duration?.coerceAtLeast(0L) ?: 0L
+            skipSponsorSegment(segment, positionMs, durationMs)
+        }
+
+        /**
+         * 跳过一个空降助手分段：记为已处理、seek 到它的终点并提示一句。
+         *
+         * 这不是用户的 seek，不走 [seekToTime]（那样会把这一段记成「用户想看」）。跳转同样先登记
+         * [expectSeekRebuffer]，不让紧随其后的缓冲被当成线路卡顿。
+         *
+         * @param segment 要跳过的分段
+         * @param positionMs 当前播放位置（毫秒）
+         * @param durationMs 播放器给出的总时长（毫秒），未知时为 0
+         */
+        private fun skipSponsorSegment(
+            segment: SponsorSegment,
+            positionMs: Long,
+            durationMs: Long,
+        ) {
+            sponsorSegmentsDone += segment.id
+            _uiState.update { it.copy(sponsorSkipPrompt = null) }
+            val targetMs = SponsorSkipPolicy.skipTarget(segment, durationMs)
+            // 整段都落在视频最后一秒里时没有可跳的余地（落点并不比当前位置晚）；落点会退到上一次
+            // 自动跳过的位置之前（片头刚跳过、播放器还报着旧位置）时同样只记为处理过
+            if (targetMs <= positionMs || targetMs <= autoSkipTargetMs) return
+            autoSkipTargetMs = targetMs
+            logger.info {
+                "Skip sponsor segment: category=${segment.category}, position=${positionMs}ms, target=${targetMs}ms"
+            }
+            expectSeekRebuffer()
+            videoPlayer?.seekTo(targetMs)
+            _seekerState.update { it.copy(currentTime = targetMs) }
+            showShortcutTip(SponsorSkipPolicy.skippedTipText(segment))
+        }
+
+        /**
+         * 用户自己拖进了空降助手的某个分段：这一段不再跳，提示也收起。
+         *
+         * @param targetMs 用户 seek 的目标位置（毫秒）
+         */
+        private fun suppressSponsorAt(targetMs: Long) {
+            val state = _uiState.value
+            val durationMs = videoPlayer?.duration?.coerceAtLeast(0L) ?: 0L
+            val hit = SponsorSkipPolicy.segmentsAt(targetMs, state.sponsorSegments, durationMs)
+            if (hit.isEmpty()) return
+            sponsorSegmentsDone.addAll(hit.map { it.id })
+            if (state.sponsorSkipPrompt != null) _uiState.update { it.copy(sponsorSkipPrompt = null) }
         }
 
         /**
@@ -1173,19 +1347,25 @@ class PlayerViewModel
             }
         }
 
-        /** 跳转到指定位置（毫秒）。用户主动 seek：落在片头 / 片尾里就不再自动跳那一段。 */
+        /** 跳转到指定位置（毫秒）。用户主动 seek：落在片头 / 片尾或恰饭片段里就不再自动跳那一段。 */
         fun seekToTime(time: Long) {
             suppressSkipAt(time)
+            suppressSponsorAt(time)
+            autoSkipTargetMs = 0L
+            sponsorLastPositionMs = -1L
             expectSeekRebuffer()
             videoPlayer?.seekTo(time)
             _seekerState.update { it.copy(currentTime = time) }
         }
 
-        /** 回到开头。从片头开始看是明确的意图，本集不再跳片头。 */
+        /** 回到开头。从片头开始看是明确的意图，本集不再跳片头，也不再跳开头的恰饭片段。 */
         fun backToStart() {
             backToStartCountdownJob?.cancel()
             _uiState.update { it.copy(showBackToStart = false) }
             suppressSkipAt(0L)
+            suppressSponsorAt(0L)
+            autoSkipTargetMs = 0L
+            sponsorLastPositionMs = -1L
             expectSeekRebuffer()
             videoPlayer?.seekTo(0)
         }
@@ -1400,6 +1580,13 @@ class PlayerViewModel
             skipRangesKey = null
             introSkipDone = false
             outroSkipDone = false
+            // 上一个视频的空降助手分段同理
+            sponsorSegmentsJob?.cancel()
+            sponsorSegmentsJob = null
+            sponsorSegmentsKey = null
+            sponsorSegmentsDone.clear()
+            autoSkipTargetMs = 0L
+            sponsorLastPositionMs = -1L
 
             val state = _uiState.value
             val shouldUpdateDetail = state.aid != newVideo.aid
@@ -1446,6 +1633,8 @@ class PlayerViewModel
                     // 章节与片头片尾范围属于上一集，等新视频的详情回来再填
                     viewPoints = emptyList(),
                     skipRanges = SkipRanges.EMPTY,
+                    sponsorSegments = emptyList(),
+                    sponsorSkipPrompt = null,
                     mediaProfileState =
                         MediaProfileState(
                             qualityId = Prefs.defaultQuality.code,
@@ -1504,6 +1693,10 @@ class PlayerViewModel
             val aid = state.aid
             val cid = state.cid
             val epid = state.epid
+
+            // 分段要赶在正片开始前到手（片头里的恰饭从第一秒就要跳），和取流同时发出；分 P 号还不知道时
+            // 由 [loadVideoDetail] 在确定之后补上
+            loadSponsorSegments()
 
             loadVideoJob?.cancel()
             loadVideoJob =
@@ -2446,7 +2639,10 @@ class PlayerViewModel
                 )
             }
             // 跳过片头片尾跟着进度走：断点续播、换线重播等任何改变位置的路径都会经过这里
-            evaluateSkipRanges(position)
+            val introOutroSkipped = evaluateSkipRanges(position)
+            // 空降助手同理。片头片尾刚跳过的话位置马上要变，这一次不判：它的落点可能反而在片头里面，
+            // 而片头已经记成「跳过」，剩下的部分就再也跳不掉了
+            if (!introOutroSkipped) evaluateSponsorSegments(position, duration)
             // 投屏进度条按整秒跟着走（轮询是 100ms 一次，秒数没变就不发）；没有手机连着时不白拼 JSON
             val positionSec = position / 1000L
             if (castCommandBus.hasReportSubscribers && positionSec != lastCastPositionSec) {

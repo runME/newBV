@@ -69,6 +69,7 @@ import dev.frost819.newbv.app.util.formatHourMinSec
 import dev.frost819.newbv.biliapi.entity.video.VideoShot
 import dev.frost819.newbv.biliapi.entity.video.VideoViewPoint
 import dev.frost819.newbv.biliapi.entity.video.season.SkipRanges
+import dev.frost819.newbv.biliapi.entity.video.sponsor.SponsorSegment
 import dev.frost819.newbv.core.focus.isConfirmOrSpace
 import dev.frost819.newbv.core.focus.touchClickable
 import dev.frost819.newbv.core.theme.BVTheme
@@ -96,6 +97,7 @@ import kotlinx.coroutines.delay
  * @param isLooping 是否循环播放
  * @param viewPoints 视频分段看点（章节），进度条上画刻度、时间旁显示当前章节名
  * @param skipRanges 番剧本集的片头 / 片尾范围，进度条上压暗标出
+ * @param sponsorSegments 空降助手给当前分 P 的跳过分段，进度条上绿色标出
  * @param heatmap 弹幕热力，进度条上方画热力带；为 null 时以 [State] 透传也只读一次
  * @param sleepTimer 定时关闭的当前状态，倒计时中在时钟旁显示剩余时间
  * @param onDirectionLeft seek 左移回调
@@ -131,6 +133,7 @@ fun ControllerVideoInfo(
     isLooping: Boolean,
     viewPoints: List<VideoViewPoint> = emptyList(),
     skipRanges: SkipRanges = SkipRanges.EMPTY,
+    sponsorSegments: List<SponsorSegment> = emptyList(),
     heatmap: State<DanmakuHeatmap?>? = null,
     sleepTimer: SleepTimerState = SleepTimerState.Off,
     onDirectionLeft: () -> Unit,
@@ -184,6 +187,7 @@ fun ControllerVideoInfo(
                 isLooping = isLooping,
                 viewPoints = viewPoints,
                 skipRanges = skipRanges,
+                sponsorSegments = sponsorSegments,
                 heatmap = heatmap,
                 onDirectionLeft = onDirectionLeft,
                 onDirectionRight = onDirectionRight,
@@ -301,6 +305,7 @@ fun ControllerVideoInfoTop(
  * @param isLooping 是否循环播放
  * @param viewPoints 视频分段看点（章节）
  * @param skipRanges 番剧本集的片头 / 片尾范围
+ * @param sponsorSegments 空降助手给当前分 P 的跳过分段
  * @param heatmap 弹幕热力；只在进度条这个叶子节点读取
  * @param onDirectionLeft seek 左移回调
  * @param onDirectionRight seek 右移回调
@@ -330,6 +335,7 @@ fun ControllerVideoInfoBottom(
     isLooping: Boolean,
     viewPoints: List<VideoViewPoint> = emptyList(),
     skipRanges: SkipRanges = SkipRanges.EMPTY,
+    sponsorSegments: List<SponsorSegment> = emptyList(),
     heatmap: State<DanmakuHeatmap?>? = null,
     onDirectionLeft: () -> Unit,
     onDirectionRight: () -> Unit,
@@ -399,6 +405,7 @@ fun ControllerVideoInfoBottom(
             buttonsFocusRequester = buttonsFocusRequester,
             viewPoints = viewPoints,
             skipRanges = skipRanges,
+            sponsorSegments = sponsorSegments,
             heatmap = heatmap,
             onSeekGoTime = onSeekGoTime,
             onPlayPause = onPlayPause,
@@ -585,6 +592,7 @@ internal fun chapterAt(
  * @param buttonsFocusRequester 下方操作按钮行的焦点请求器（按方向键下时跳转）
  * @param viewPoints 视频分段看点（章节），画成刻度
  * @param skipRanges 番剧本集的片头 / 片尾范围，压暗标出
+ * @param sponsorSegments 空降助手分段，绿色标出
  * @param heatmap 弹幕热力，画在轨道上方
  * @param onSeekGoTime 确认 seek 回调
  * @param onPlayPause 播放/暂停回调
@@ -602,6 +610,7 @@ private fun ControllerSeekBar(
     buttonsFocusRequester: FocusRequester,
     viewPoints: List<VideoViewPoint>,
     skipRanges: SkipRanges,
+    sponsorSegments: List<SponsorSegment>,
     heatmap: State<DanmakuHeatmap?>?,
     onSeekGoTime: () -> Unit,
     onPlayPause: () -> Unit,
@@ -702,6 +711,7 @@ private fun ControllerSeekBar(
             isPersistentSeek = false,
             segments = viewPoints,
             skipRanges = skipRanges,
+            sponsorSegments = sponsorSegments,
             heatmap = heatmap?.value,
         )
     }

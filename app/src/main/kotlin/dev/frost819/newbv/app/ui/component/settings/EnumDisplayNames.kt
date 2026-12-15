@@ -2,6 +2,8 @@ package dev.frost819.newbv.app.ui.component.settings
 
 import dev.frost819.newbv.biliapi.entity.IpFamilyPreference
 import dev.frost819.newbv.biliapi.entity.PlayUrlFlags
+import dev.frost819.newbv.biliapi.entity.video.sponsor.SponsorBlockServer
+import dev.frost819.newbv.biliapi.entity.video.sponsor.SponsorCategory
 import dev.frost819.newbv.data.datastore.ActionAfterPlay
 import dev.frost819.newbv.data.datastore.ApiType
 import dev.frost819.newbv.data.datastore.Audio
@@ -10,6 +12,7 @@ import dev.frost819.newbv.data.datastore.PersonalTopNavItem
 import dev.frost819.newbv.data.datastore.PlaySpeed
 import dev.frost819.newbv.data.datastore.Resolution
 import dev.frost819.newbv.data.datastore.SleepTimerOption
+import dev.frost819.newbv.data.datastore.SponsorBlockMode
 import dev.frost819.newbv.data.datastore.ThemeMode
 import dev.frost819.newbv.data.datastore.VideoCodec
 import dev.frost819.newbv.data.datastore.VideoEnhanceMode
@@ -153,4 +156,33 @@ val PersonalTopNavItem.displayName: String
             PersonalTopNavItem.History -> "历史"
             PersonalTopNavItem.Favorite -> "收藏"
             PersonalTopNavItem.FollowingSeason -> "追番"
+        }
+
+val SponsorBlockMode.displayName: String
+    get() =
+        when (this) {
+            SponsorBlockMode.Off -> "关闭"
+            SponsorBlockMode.Manual -> "手动提示"
+            SponsorBlockMode.Auto -> "自动跳过"
+        }
+
+val SponsorBlockServer.displayName: String
+    get() =
+        when (this) {
+            SponsorBlockServer.Primary -> "主节点"
+            SponsorBlockServer.Backup -> "备用节点"
+        }
+
+val SponsorCategory.displayName: String
+    get() =
+        when (this) {
+            SponsorCategory.Sponsor -> "恰饭/赞助广告"
+            SponsorCategory.Intro -> "片头"
+            SponsorCategory.Outro -> "片尾"
+            SponsorCategory.SelfPromo -> "自我推广"
+            SponsorCategory.Interaction -> "互动提醒"
+            SponsorCategory.Preview -> "预告"
+            SponsorCategory.MusicOffTopic -> "非音乐片段"
+            SponsorCategory.Filler -> "无意义片段"
+            SponsorCategory.ExclusiveAccess -> "会员专享提示"
         }

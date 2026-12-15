@@ -424,3 +424,23 @@ wsClient.newWebSocket(request, listener)
 - **补分 P 只看窗口**：队列可能有上百项，`updateUgcPages(preferApiType, currentAid)` 在队列进行中只给当前视频及其后 3 项补（每换一个视频重新补一次，窗口跟着走），没有队列时仍是整个列表。漏补的后果是「下一个视频还有 P2 没播就跳到了再下一个」
 - 收藏夹接口不带 CID：队列项的 `cid` 给 0，播放器按详情取第一个分 P 或续播的位置；`playingPosition` 在 cid 为 0 时按 aid 找
 - 测试：`PlayQueueTest`；`VideoInfoRepositoryTest` 末尾「播放全部」一组；`PersonalViewModelTest` 的「播放全部」一组；`PlayerViewModelTest` 的「播放全部的队列」一组
+
+#### 11.19.6 空降助手（跳过恰饭片段）：只读查询社区节点，判定在 `SponsorSkipPolicy`
+
+- **原项目已经停运**：hanydd/BilibiliSponsorBlock 在 2026-12-04 因合规通知关闭了服务端、清空了源码，作者要求不要二次分发。现在的分段来自社区自己架的节点，接口与响应格式与原来相同（`GET {baseUrl}/skipSegments?videoID=&cid=&categories=["sponsor",…]`），在 `SponsorBlockServer` 里列着主 / 备两个，设置里可换。**本功能只查询**：不提交分段、不投票、不上报观看数，也没有界面入口去做这些
+- **默认关闭**（`Prefs.sponsorBlockMode = Off`）：关闭时一次请求都不发（`loadSponsorSegments` 直接返回），设置页最上面写明了会把 BV 号和分 P 号发给谁。这是一个联网的第三方功能，别把它改成默认开启
+- **请求不带 B 站的任何东西**：`SponsorBlockHttpApi` 是单独的一个 Ktor 客户端，只共用 OkHttp 引擎（`useSharedBiliClient`），没有 `BiliUserAgent`、没有 `encApiSign` 拦截器、没有 Cookie。请求头是 `User-Agent: newBV/<版本>`、`Origin: newBV`、`x-ext-version`。往这个客户端上加任何 B 站的拦截器或默认请求头之前先想清楚：节点不该知道用户是谁（`SponsorBlockHttpApiTest` 里有一条用例核对不带 Cookie / Authorization / BiliDroid）
+- 超时 5 秒、不重试；404 表示节点没有这个视频的分段（不是错误），其它状态码抛 `SponsorBlockHttpException`。`VideoInfoRepository.getSponsorSegments` 把一切失败吞成空列表——只影响跳不跳，不影响播放
+- **节点不受我们控制**：`SponsorSegmentsParser.parse` 宽松解析、任何输入不抛异常（有固定种子的随机垃圾用例）。但筛选项很严：`cid` 必须等于请求的（分段按分 P 记，别的 P 的起止是误伤）、`actionType == "skip"`、类别在请求范围内、起止合法、`votes >= 0`、UUID 非空且不重复；按起点排序，最多 512 段
+- **`SponsorCategory` 的顺序就是持久化格式**：设置里用位掩码存「勾了哪些类别」，每一位对应枚举序号（`SponsorCategoryTest` 钉住了前六个的顺序与位）。不能重排，新类别只能追加在末尾
+- 加载挂在两处，都是 `loadSponsorSegments()`：`loadVideoWithResources`（路由带着 cid 进来、切集、重试）和 `loadVideoDetail`（首页直进时路由不带 cid，详情回来才知道问哪个分 P）。按 `(aid, cid)` 只问一次——重试、换画质、换线都会重新经过加载入口；迟到的应答按 key 核对，换了视频就丢
+- 判定在 `SponsorSkipPolicy`（纯函数）：位置落在半开区间 `[startMs, endMs)` 内、这一段没处理过、**分段记录的视频时长与实际时长相差不超过 2 秒**（视频被重新剪辑过的分段不可信；播放器还不知道总时长时只采用没记录时长的）。自动模式跳到分段终点并提示「已跳过…」；手动模式只写 `PlayerUiState.sponsorSkipPrompt`，`SkipTips` 出「…片段，按确认键跳过」，确认键在 `VideoPlayerController` 里**先轮到它**（其次是回到开头，再次是播放 / 暂停）——提示期间想暂停得用暂停键或菜单
+- **用户自己拖进去的不跳**：`seekToTime` / `backToStart` → `suppressSponsorAt`，把落点所在的所有分段记进 `sponsorSegmentsDone`；换视频才清。自动跳过自己走 `videoPlayer.seekTo`，不经过 `seekToTime`
+- 落点由 `SponsorSkipPolicy.skipTarget` 算：分段终点，但最多到「总时长 − 1 秒」——正好落在末尾的话播放器立刻判播完、连播直接切走，观众来不及看到提示。落点不比当前位置晚（整段都在最后一秒里）时只记为处理过，不 seek
+- **自动跳过不能往回跳**（`autoSkipTargetMs`）：seek 之后播放器可能还报一两拍旧位置，旧位置落在另一段里就会再跳一次、退回到刚跳过的地方里面。片头片尾靠「本集已跳过」标记挡住了这个；空降助手的分段是另一套标记，所以加了一条通用规则：之后的自动跳过只能落到上一次自动跳过落点的后面。用户自己 seek、换视频时清零（回归测试 `after an auto skip a later segment is still skipped…`、`a viewer seek lets auto skip jump again`）
+- **片头片尾刚跳过的那一拍不判空降助手**：`evaluateSkipRanges` 返回是否跳了，跳了就等下一拍。否则恰饭分段的终点可能在片头终点之前，一跳就退回片头里，而片头已经记成跳过了（`the intro skip wins when a sponsor segment lies inside the intro`）
+- **从头再播一遍要重新跳**（`sponsorLastPositionMs`）：循环播放、播完重播时位置回到 0，「已处理」的分段这一遍照常跳——位置比上一拍往回跳了 5 秒以上就当成重播，清掉标记。用户自己拖动走 `seekToTime`，那里把落点的分段记下并把比较基准置回 -1，不会被误判成重播；抖一两秒（换线重播、续播点误差）也不算（`looping back to the start skips the segments again`、`a small backwards jitter does not undo the handled segments`）
+- 模式切换不用等下一个视频：判定每拍读 `Prefs.sponsorBlockMode`。手动提示正在显示时切成自动，下一拍就得跳——别写成「命中的分段没变就返回」，那样提示里已经是这一段，自动分支永远走不到。类别同理，按当前的掩码过滤
+- **写这类用例必须 `setVideoPlayer(mockPlayer)`**：轮询的第一行就是 `videoPlayer ?: return`，没装播放器时什么都不判，「不跳」的断言全部假通过（第一版有两条就是这样绿的）。用 `tickAndExpectPosition` 先确认轮询真的读到了位置
+- 上机验证（2026-12-16，模拟器 Pixel_8 临时 `wm density 240`、未登录、Web 接口、主节点 bsb.prts.cc）：设置页排版正常；自动模式播 `AV11039916`（BV1Zx411h7qU，片头 0–6.44 秒、片尾 459.44–464.92 秒）起播当拍跳过片头、播到片尾跳到 463.92 秒，进度条两端有绿色标记；手动模式出「片头片段，按确认键跳过」，按确认键跳过并提示「已跳过片头」；关闭时日志里没有加载记录。**没在盒子上看过**（UGOOS 当时在待机）；备用节点（只用 curl 问过）、默认不勾的类别、用户拖进分段后不跳、循环重播，都只有单测
+- 测试：`SponsorSegmentsParserTest`、`SponsorBlockHttpApiTest`（MockEngine 截请求）、`SponsorBlockRepositoryTest`、`SponsorCategoryTest`（bili-api）；`PrefEnumsTest`（data）；`SponsorSkipPolicyTest`、`VideoInfoRepositoryTest` 末尾「空降助手」一组、`PlayerViewModelTest` 末尾「空降助手」一组（app）；确认键的优先级在插桩测试 `VideoPlayerControllerKeyTest`

@@ -144,6 +144,32 @@ enum class ActionAfterPlay(
     }
 }
 
+/**
+ * 空降助手的工作模式。
+ *
+ * 通过 [code] 持久化，反序列化时未知 code 回退到 [Off]。已发布的编号不要改、不要复用。
+ *
+ * @property code 模式编号。
+ */
+enum class SponsorBlockMode(
+    val code: Int,
+) {
+    /** 关闭：不向社区节点查询。 */
+    Off(0),
+
+    /** 手动提示：播到分段时出提示，按确认键才跳。 */
+    Manual(1),
+
+    /** 自动跳过：播到分段时直接跳到分段结束。 */
+    Auto(2),
+    ;
+
+    companion object {
+        /** 从 code 安全解析，未知 code 返回 [Off]。 */
+        fun fromCode(code: Int): SponsorBlockMode = entries.find { it.code == code } ?: Off
+    }
+}
+
 // ===== 播放器 - 音频 =====
 
 /**

@@ -28,6 +28,7 @@ import dev.frost819.newbv.biliapi.repositories.PgcRepository
 import dev.frost819.newbv.biliapi.repositories.RecommendVideoRepository
 import dev.frost819.newbv.biliapi.repositories.SearchRepository
 import dev.frost819.newbv.biliapi.repositories.SeasonRepository
+import dev.frost819.newbv.biliapi.repositories.SponsorBlockRepository
 import dev.frost819.newbv.biliapi.repositories.ToViewRepository
 import dev.frost819.newbv.biliapi.repositories.UgcRepository
 import dev.frost819.newbv.biliapi.repositories.UserRepository
@@ -327,6 +328,15 @@ object NetworkModule {
     @Provides
     @Singleton
     fun provideLiveRepository(): LiveRepository = LiveRepository()
+
+    /**
+     * 提供 [SponsorBlockRepository] 单例。
+     *
+     * 空降助手（跳过恰饭片段）：向社区节点查分段，不依赖 B 站的会话凭证，客户端也是单独的一个。
+     */
+    @Provides
+    @Singleton
+    fun provideSponsorBlockRepository(): SponsorBlockRepository = SponsorBlockRepository()
 
     /**
      * 提供 [SearchHistoryRepository] 单例。

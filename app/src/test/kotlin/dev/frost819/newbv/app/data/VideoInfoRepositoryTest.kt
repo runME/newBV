@@ -14,6 +14,10 @@ import dev.frost819.newbv.biliapi.entity.video.VideoPage
 import dev.frost819.newbv.biliapi.entity.video.season.Episode
 import dev.frost819.newbv.biliapi.entity.video.season.SeasonDetail
 import dev.frost819.newbv.biliapi.entity.video.season.Section
+import dev.frost819.newbv.biliapi.entity.video.sponsor.SponsorBlockServer
+import dev.frost819.newbv.biliapi.entity.video.sponsor.SponsorCategory
+import dev.frost819.newbv.biliapi.entity.video.sponsor.SponsorSegment
+import dev.frost819.newbv.biliapi.repositories.SponsorBlockRepository
 import dev.frost819.newbv.biliapi.repositories.VideoDetailRepository
 import io.mockk.coEvery
 import io.mockk.coVerify
@@ -21,6 +25,7 @@ import io.mockk.mockk
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
@@ -32,6 +37,7 @@ import kotlinx.coroutines.test.setMain
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
+import java.io.IOException
 import java.util.Date
 
 /**
@@ -916,5 +922,73 @@ class VideoInfoRepositoryTest {
 
             assertThat(repository.playQueue.value).isNull()
             assertThat(repository.videoList.value).isEmpty()
+        }
+
+    // ── 空降助手 ─────────────────────────────────────────────
+
+    private val sponsorCategories = setOf(SponsorCategory.Sponsor, SponsorCategory.Intro)
+
+    @Test
+    fun `sponsor segments come back sorted as the node gave them`() =
+        runTest(testDispatcher) {
+            val sponsorBlockRepository = mockk<SponsorBlockRepository>()
+            val withSponsor = VideoInfoRepository(videoDetailRepository, sponsorBlockRepository)
+            val segments = listOf(SponsorSegment("a", SponsorCategory.Sponsor, 1_000L, 2_000L))
+            coEvery {
+                sponsorBlockRepository.getSkipSegments(
+                    "BV1oK411q7mp",
+                    934994900L,
+                    sponsorCategories,
+                    SponsorBlockServer.Primary,
+                )
+            } returns segments
+
+            val result =
+                withSponsor.getSponsorSegments(
+                    "BV1oK411q7mp",
+                    934994900L,
+                    sponsorCategories,
+                    SponsorBlockServer.Primary,
+                )
+
+            assertThat(result).isEqualTo(segments)
+        }
+
+    @Test
+    fun `a node error yields no segments instead of throwing`() =
+        runTest(testDispatcher) {
+            val sponsorBlockRepository = mockk<SponsorBlockRepository>()
+            val withSponsor = VideoInfoRepository(videoDetailRepository, sponsorBlockRepository)
+            coEvery {
+                sponsorBlockRepository.getSkipSegments(any(), any(), any(), any())
+            } throws IOException("connection reset")
+
+            val result =
+                withSponsor.getSponsorSegments("BV1oK411q7mp", 934994900L, sponsorCategories, SponsorBlockServer.Backup)
+
+            assertThat(result).isEmpty()
+        }
+
+    @Test
+    fun `a node that does not answer in time yields no segments`() =
+        runTest(testDispatcher) {
+            val sponsorBlockRepository = mockk<SponsorBlockRepository>()
+            val withSponsor = VideoInfoRepository(videoDetailRepository, sponsorBlockRepository)
+            coEvery {
+                sponsorBlockRepository.getSkipSegments(any(), any(), any(), any())
+            } coAnswers {
+                delay(60_000L)
+                emptyList()
+            }
+
+            val result =
+                withSponsor.getSponsorSegments(
+                    "BV1oK411q7mp",
+                    934994900L,
+                    sponsorCategories,
+                    SponsorBlockServer.Primary,
+                )
+
+            assertThat(result).isEmpty()
         }
 }

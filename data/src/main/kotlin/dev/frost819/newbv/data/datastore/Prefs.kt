@@ -7,6 +7,8 @@ import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.emptyPreferences
 import dev.frost819.newbv.biliapi.entity.IpFamilyPreference
+import dev.frost819.newbv.biliapi.entity.video.sponsor.SponsorBlockServer
+import dev.frost819.newbv.biliapi.entity.video.sponsor.SponsorCategory
 import dev.frost819.newbv.core.log.Loggers
 import dev.frost819.newbv.core.util.onFailureExceptCancellation
 import dev.frost819.newbv.data.security.AndroidKeyStoreSecretKeySource
@@ -464,6 +466,34 @@ object Prefs {
 
     /** 自动跳过番剧片尾（默认开启），规则同 [skipIntro]。 */
     var skipOutro by pref(PrefKeys.skipOutro, true)
+
+    /**
+     * 空降助手的工作模式（默认关闭）。
+     *
+     * 关闭时完全不联网。开启后每播一个视频，把 BV 号和分 P 号发给所选的社区节点查一次分段
+     * （不带登录凭证）：手动提示时播到分段出提示、按确认键才跳，自动跳过时播到分段直接跳过去。
+     */
+    var sponsorBlockMode by pref(
+        PrefKeys.sponsorBlockMode,
+        SponsorBlockMode.Off,
+        save = { it.code },
+        restore = { SponsorBlockMode.fromCode(it) },
+    )
+
+    /**
+     * 空降助手要处理哪些类别的分段（位掩码）。
+     *
+     * 每一位对应 [SponsorCategory] 的序号，所以那个枚举的顺序不能改。默认值见 [SponsorCategory.DEFAULT_MASK]。
+     */
+    var sponsorBlockCategoryMask by pref(PrefKeys.sponsorBlockCategories, SponsorCategory.DEFAULT_MASK)
+
+    /** 空降助手问哪个社区节点。 */
+    var sponsorBlockServer by pref(
+        PrefKeys.sponsorBlockServer,
+        SponsorBlockServer.Primary,
+        save = { it.code },
+        restore = { SponsorBlockServer.fromCode(it) },
+    )
 
     /**
      * 定时关闭的默认时长（分钟），0 表示关闭；[SleepTimerOption.END_OF_EPISODE] 表示播完本集停止。

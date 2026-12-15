@@ -54,6 +54,9 @@ object BVColors {
     /** 弹幕热力条（高能进度条）：暖色高亮，与已播放段的紫区分开；按密度调透明度叠在轨道上方。 */
     val PlayerSeekHeat = Color(0xFFFFC26B)
 
+    /** 空降助手分段（会被跳过的恰饭片段）的标记：绿色实心叠在轨道上，与压暗的片头 / 片尾、紫色的已播放段都区分得开。 */
+    val PlayerSeekSponsor = Color(0xFF58C25A)
+
     /** 深色主题中性色。 */
     val DarkBackground = Color(0xFF171717)
     val DarkSurface = Color(0xFF222222)

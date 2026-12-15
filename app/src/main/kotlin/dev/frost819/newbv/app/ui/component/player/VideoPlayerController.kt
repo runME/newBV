@@ -52,6 +52,7 @@ import dev.frost819.newbv.app.ui.state.player.PlayerUiState
 import dev.frost819.newbv.app.ui.state.player.SeekerState
 import dev.frost819.newbv.app.ui.state.player.SleepTimerState
 import dev.frost819.newbv.app.ui.state.player.errorMessage
+import dev.frost819.newbv.app.util.SponsorSkipPolicy
 import dev.frost819.newbv.app.util.VideoShotImageCache
 import dev.frost819.newbv.app.viewmodel.player.AiSummaryUiState
 import dev.frost819.newbv.app.viewmodel.player.VideoPlayerMenuNavItem
@@ -113,6 +114,7 @@ fun VideoPlayerController(
     onRetry: () -> Unit,
     onGoTime: (time: Long) -> Unit,
     onBackToStart: () -> Unit,
+    onSkipSponsorSegment: () -> Unit,
     onCancelSkipToNextEp: () -> Unit,
     onPlayNewVideo: (VideoListItem) -> Unit,
     onPlayPrevious: () -> Unit,
@@ -415,10 +417,12 @@ fun VideoPlayerController(
                         }
                         return true
                     } else {
-                        if (uiState.showBackToStart) {
-                            onBackToStart()
-                        } else {
-                            playOrRetry()
+                        // 确认键同时是「跳过恰饭」：提示还在时先轮到它（用户正看着不想要的片段），
+                        // 其次才是回到开头
+                        when {
+                            uiState.sponsorSkipPrompt != null -> onSkipSponsorSegment()
+                            uiState.showBackToStart -> onBackToStart()
+                            else -> playOrRetry()
                         }
                         return true
                     }
@@ -604,6 +608,7 @@ fun VideoPlayerController(
                 showBackToStart = uiState.showBackToStart,
                 showSkipToNextEp = uiState.showSkipToNextEp,
                 showPreviewTip = uiState.showPreviewTip,
+                sponsorSkipText = uiState.sponsorSkipPrompt?.let(SponsorSkipPolicy::promptText),
                 shortcutTipText = uiState.shortcutTipText,
             )
 
@@ -650,6 +655,7 @@ fun VideoPlayerController(
                 isLooping = isLooping,
                 viewPoints = uiState.viewPoints,
                 skipRanges = uiState.skipRanges,
+                sponsorSegments = uiState.sponsorSegments,
                 heatmap = danmakuHeatmap,
                 sleepTimer = sleepTimer,
                 onDirectionLeft = ::onDirectionLeft,

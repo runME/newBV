@@ -55,6 +55,9 @@ internal object PrefKeys {
     val playerCustomShortcuts = stringPreferencesKey("player_custom_shortcuts")
     val skipIntro = booleanPreferencesKey("skip_intro")
     val skipOutro = booleanPreferencesKey("skip_outro")
+    val sponsorBlockMode = intPreferencesKey("sponsor_block_mode")
+    val sponsorBlockCategories = intPreferencesKey("sponsor_block_categories")
+    val sponsorBlockServer = intPreferencesKey("sponsor_block_server")
     val sleepTimerMinutes = intPreferencesKey("sleep_timer_minutes")
 
     // ===== 播放器 - 音频 =====

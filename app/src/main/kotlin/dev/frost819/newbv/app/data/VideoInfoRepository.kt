@@ -9,6 +9,10 @@ import dev.frost819.newbv.biliapi.entity.video.RelatedVideo
 import dev.frost819.newbv.biliapi.entity.video.VideoDetail
 import dev.frost819.newbv.biliapi.entity.video.VideoPage
 import dev.frost819.newbv.biliapi.entity.video.season.SkipRanges
+import dev.frost819.newbv.biliapi.entity.video.sponsor.SponsorBlockServer
+import dev.frost819.newbv.biliapi.entity.video.sponsor.SponsorCategory
+import dev.frost819.newbv.biliapi.entity.video.sponsor.SponsorSegment
+import dev.frost819.newbv.biliapi.repositories.SponsorBlockRepository
 import dev.frost819.newbv.biliapi.repositories.VideoDetailRepository
 import dev.frost819.newbv.core.log.Loggers
 import dev.frost819.newbv.core.util.onFailureExceptCancellation
@@ -33,6 +37,9 @@ private const val PGC_EPISODES_TIMEOUT_MS = 10_000L
 
 /** 取片头 / 片尾范围的超时：它只决定要不要自动跳过，更不值得等。 */
 private const val PGC_SKIP_RANGES_TIMEOUT_MS = 5_000L
+
+/** 向空降助手的社区节点查分段的超时：它只决定要不要跳过恰饭片段，同样不值得等。 */
+private const val SPONSOR_SEGMENTS_TIMEOUT_MS = 5_000L
 
 /**
  * 「播放全部」的队列最多装多少个视频。
@@ -88,6 +95,8 @@ class VideoInfoRepository
     @Inject
     constructor(
         private val videoDetailRepository: VideoDetailRepository,
+        // 正式代码里由 NetworkModule 提供；给个默认值只是为了已有用例构造时少写一个参数
+        private val sponsorBlockRepository: SponsorBlockRepository = SponsorBlockRepository(),
     ) {
         private val logger = Loggers.get("VideoInfoRepository")
 
@@ -277,6 +286,39 @@ class VideoInfoRepository
             }.onFailureExceptCancellation { e ->
                 logger.warn(e) { "Failed to load pgc skip ranges: epid=$epid" }
             }.getOrDefault(SkipRanges.EMPTY)
+
+        /**
+         * 向空降助手的社区节点查当前分 P 的跳过分段，供播放器跳过恰饭片段。
+         *
+         * 只影响这一个功能：超时、节点故障都返回空列表，不影响播放。请求不带登录凭证，
+         * 见 [dev.frost819.newbv.biliapi.http.SponsorBlockHttpApi]。
+         *
+         * @param bvid 视频 BV 号
+         * @param cid 分 P CID
+         * @param categories 要查的类别；为空时不发请求
+         * @param server 问哪个社区节点
+         * @return 分段，按起点排好序；取不到时为空列表
+         * @throws kotlinx.coroutines.CancellationException 协程被取消时原样抛出
+         */
+        suspend fun getSponsorSegments(
+            bvid: String,
+            cid: Long,
+            categories: Collection<SponsorCategory>,
+            server: SponsorBlockServer,
+        ): List<SponsorSegment> =
+            runCatching {
+                withTimeout(SPONSOR_SEGMENTS_TIMEOUT_MS) {
+                    sponsorBlockRepository.getSkipSegments(
+                        bvid = bvid,
+                        cid = cid,
+                        categories = categories,
+                        server = server,
+                    )
+                }
+            }.onFailureExceptCancellation { e ->
+                // 节点是社区维护的，不通、限流都常见：只影响跳不跳，用 warn 免得刷屏
+                logger.warn(e) { "Failed to load sponsor segments: bvid=$bvid, cid=$cid" }
+            }.getOrDefault(emptyList())
 
         /**
          * 更新视频列表。

@@ -38,6 +38,9 @@ import dev.frost819.newbv.biliapi.entity.video.VideoPage
 import dev.frost819.newbv.biliapi.entity.video.VideoViewPoint
 import dev.frost819.newbv.biliapi.entity.video.season.SkipRange
 import dev.frost819.newbv.biliapi.entity.video.season.SkipRanges
+import dev.frost819.newbv.biliapi.entity.video.sponsor.SponsorBlockServer
+import dev.frost819.newbv.biliapi.entity.video.sponsor.SponsorCategory
+import dev.frost819.newbv.biliapi.entity.video.sponsor.SponsorSegment
 import dev.frost819.newbv.biliapi.http.entity.video.OneClickTripleAction
 import dev.frost819.newbv.biliapi.repositories.AuthRepository
 import dev.frost819.newbv.biliapi.repositories.CoinRepository
@@ -45,12 +48,14 @@ import dev.frost819.newbv.biliapi.repositories.FavoriteRepository
 import dev.frost819.newbv.biliapi.repositories.LikeRepository
 import dev.frost819.newbv.biliapi.repositories.OneClickTripleActionRepository
 import dev.frost819.newbv.biliapi.repositories.VideoPlayRepository
+import dev.frost819.newbv.biliapi.util.toBv
 import dev.frost819.newbv.data.datastore.ActionAfterPlay
 import dev.frost819.newbv.data.datastore.Audio
 import dev.frost819.newbv.data.datastore.PlaySpeed
 import dev.frost819.newbv.data.datastore.Prefs
 import dev.frost819.newbv.data.datastore.Resolution
 import dev.frost819.newbv.data.datastore.SleepTimerOption
+import dev.frost819.newbv.data.datastore.SponsorBlockMode
 import dev.frost819.newbv.data.datastore.VideoCodec
 import dev.frost819.newbv.data.datastore.VideoEnhanceMode
 import dev.frost819.newbv.player.AbstractVideoPlayer
@@ -156,6 +161,10 @@ class PlayerViewModelTest {
         every { Prefs.hdrQualityEnabled } returns true
         every { Prefs.skipIntro } returns true
         every { Prefs.skipOutro } returns true
+        // 空降助手默认关闭：不在用例里打开就不会去问社区节点
+        every { Prefs.sponsorBlockMode } returns SponsorBlockMode.Off
+        every { Prefs.sponsorBlockCategoryMask } returns SponsorCategory.DEFAULT_MASK
+        every { Prefs.sponsorBlockServer } returns SponsorBlockServer.Primary
         every { Prefs.sleepTimerMinutes } returns 0
         every { Prefs.sleepTimerMinutes = any() } answers {}
         every { Prefs.defaultPlaySpeed = any() } answers {}
@@ -5670,5 +5679,626 @@ class PlayerViewModelTest {
             runCurrent()
 
             coVerify(exactly = 1) { videoInfoRepository.getPgcEpisodes(62780, BiliApiType.Web) }
+        }
+
+    // ── 空降助手（跳过恰饭片段） ───────────────────────────────
+
+    /** 打开空降助手：[mode] 决定跳过方式，[mask] 决定处理哪些类别。 */
+    private fun enableSponsorBlock(
+        mode: SponsorBlockMode,
+        mask: Int = SponsorCategory.DEFAULT_MASK,
+    ) {
+        every { Prefs.sponsorBlockMode } returns mode
+        every { Prefs.sponsorBlockCategoryMask } returns mask
+    }
+
+    /** 一个分段；提交时视频长 10 分钟，与 [playerReports] 的默认时长一致。 */
+    private fun sponsorSegment(
+        id: String,
+        startMs: Long,
+        endMs: Long,
+        category: SponsorCategory = SponsorCategory.Sponsor,
+        videoDurationMs: Long = 600_000L,
+    ) = SponsorSegment(
+        id = id,
+        category = category,
+        startMs = startMs,
+        endMs = endMs,
+        videoDurationMs = videoDurationMs,
+    )
+
+    /** 让取流一直挂着：用例只关心空降助手，不等播放真的起来。 */
+    private fun hangStreamLoading() {
+        coEvery { videoPlayRepository.getPlayData(any(), any(), any()) } coAnswers {
+            delay(Long.MAX_VALUE)
+            error("unreachable")
+        }
+    }
+
+    /** 社区节点对分 P [cid] 的应答由 [answer] 给出；别的分 P 一律回答没有分段。 */
+    private fun nodeAnswersFor(
+        cid: Long,
+        answer: suspend () -> List<SponsorSegment>,
+    ) {
+        coEvery {
+            videoInfoRepository.getSponsorSegments(bvid = any(), cid = any(), categories = any(), server = any())
+        } coAnswers {
+            if (secondArg<Long>() == cid) answer() else emptyList()
+        }
+    }
+
+    /** 播放位置在分段里，播放器记住 seek。 */
+    private fun playingInsideSegment(): MutableStateFlow<Long> {
+        setVideoPlayer(mockPlayer)
+        return playerReportsLive(initialPositionMs = 30_000L)
+    }
+
+    /** 装上播放器并报出位置；总时长 10 分钟。 */
+    private fun playingAt(positionMs: Long) {
+        setVideoPlayer(mockPlayer)
+        playerReports(positionMs = positionMs)
+    }
+
+    /**
+     * 走过一拍，并确认轮询真的读到了播放器的位置。
+     * 没装播放器时轮询什么都不做，「不跳」就成了假通过。
+     */
+    private fun TestScope.tickAndExpectPosition(positionMs: Long) {
+        tickSeeker()
+        assertThat(viewModel.seekerState.value.currentTime).isEqualTo(positionMs)
+    }
+
+    @Test
+    fun `sponsor segments are asked for once per video part`() =
+        runPlayerTest {
+            enableSponsorBlock(SponsorBlockMode.Auto)
+            hangStreamLoading()
+            nodeAnswersFor(111L) { listOf(sponsorSegment("a", 20_000L, 40_000L)) }
+
+            initSession(aid = 10, cid = 111L)
+            viewModel.loadVideoWithResources()
+            runCurrent()
+            // 重试、换画质都会重新经过加载入口：不能再去问节点一次
+            viewModel.loadVideoWithResources()
+            runCurrent()
+
+            coVerify(exactly = 1) {
+                videoInfoRepository.getSponsorSegments(
+                    bvid = 10L.toBv(),
+                    cid = 111L,
+                    categories = SponsorCategory.fromMask(SponsorCategory.DEFAULT_MASK),
+                    server = SponsorBlockServer.Primary,
+                )
+            }
+            assertThat(
+                viewModel.uiState.value.sponsorSegments
+                    .map { it.id },
+            ).containsExactly("a")
+        }
+
+    @Test
+    fun `sponsor segments are asked for once the detail reveals the part`() =
+        runPlayerTest {
+            // 首页直进时路由不带分 P 号：等详情补上之后才能问，问的是补上的那个分 P
+            enableSponsorBlock(SponsorBlockMode.Auto)
+            hangStreamLoading()
+            nodeAnswersFor(111L) { emptyList() }
+            every { videoInfoRepository.videoDetail } returns MutableStateFlow(fakeVideoDetail(cid = 111L))
+
+            initSession(aid = 10, cid = 0L)
+            viewModel.loadVideoWithResources()
+            runCurrent()
+            coVerify(exactly = 0) { videoInfoRepository.getSponsorSegments(any(), any(), any(), any()) }
+
+            viewModel.loadVideoDetail(aid = 10)
+            runCurrent()
+
+            coVerify(exactly = 1) { videoInfoRepository.getSponsorSegments(10L.toBv(), 111L, any(), any()) }
+        }
+
+    @Test
+    fun `a disabled sponsor block never asks the node`() =
+        runPlayerTest {
+            hangStreamLoading()
+
+            initSession(aid = 10, cid = 111L)
+            viewModel.loadVideoWithResources()
+            every { videoInfoRepository.videoDetail } returns MutableStateFlow(fakeVideoDetail(cid = 111L))
+            viewModel.loadVideoDetail(aid = 10)
+            runCurrent()
+
+            coVerify(exactly = 0) { videoInfoRepository.getSponsorSegments(any(), any(), any(), any()) }
+        }
+
+    @Test
+    fun `no category is requested when every category is switched off`() =
+        runPlayerTest {
+            // 仓库看到空集就不会去问节点（见 SponsorBlockRepositoryTest）
+            enableSponsorBlock(SponsorBlockMode.Auto, mask = 0)
+            hangStreamLoading()
+
+            initSession(aid = 10, cid = 111L)
+            viewModel.loadVideoWithResources()
+            runCurrent()
+
+            coVerify(exactly = 1) {
+                videoInfoRepository.getSponsorSegments(10L.toBv(), 111L, emptySet(), SponsorBlockServer.Primary)
+            }
+        }
+
+    @Test
+    fun `auto mode skips a sponsor segment once and tips`() =
+        runPlayerTest {
+            enableSponsorBlock(SponsorBlockMode.Auto)
+            // 播放器还没来得及跳过去，之后几拍报的仍是分段里的位置
+            playingAt(30_000L)
+            updateUiState {
+                it.copy(aid = 100L, cid = 200L, sponsorSegments = listOf(sponsorSegment("a", 20_000L, 40_000L)))
+            }
+
+            tickSeeker()
+            tickSeekerAgain()
+            tickSeekerAgain()
+
+            verify(exactly = 1) { mockPlayer.seekTo(40_000L) }
+            assertThat(viewModel.uiState.value.shortcutTipText).isEqualTo("已跳过恰饭/赞助广告")
+            assertThat(viewModel.uiState.value.sponsorSkipPrompt).isNull()
+        }
+
+    @Test
+    fun `manual mode only prompts until the viewer confirms`() =
+        runPlayerTest {
+            enableSponsorBlock(SponsorBlockMode.Manual)
+            val position = playingInsideSegment()
+            val segment = sponsorSegment("a", 20_000L, 40_000L)
+            updateUiState { it.copy(aid = 100L, cid = 200L, sponsorSegments = listOf(segment)) }
+
+            tickSeeker()
+            tickSeekerAgain()
+
+            verify(exactly = 0) { mockPlayer.seekTo(any()) }
+            assertThat(viewModel.uiState.value.sponsorSkipPrompt).isEqualTo(segment)
+            assertThat(viewModel.uiState.value.shortcutTipText).isNull()
+
+            // 确认键：跳到分段终点，提示收起；再按不会重复 seek
+            viewModel.skipSponsorSegment()
+            assertThat(position.value).isEqualTo(40_000L)
+            assertThat(viewModel.uiState.value.sponsorSkipPrompt).isNull()
+            assertThat(viewModel.uiState.value.shortcutTipText).isEqualTo("已跳过恰饭/赞助广告")
+            viewModel.skipSponsorSegment()
+            tickSeekerAgain()
+
+            verify(exactly = 1) { mockPlayer.seekTo(40_000L) }
+        }
+
+    @Test
+    fun `manual prompt follows the position and clears outside the segments`() =
+        runPlayerTest {
+            enableSponsorBlock(SponsorBlockMode.Manual)
+            playingAt(10_000L)
+            updateUiState {
+                it.copy(
+                    aid = 100L,
+                    cid = 200L,
+                    sponsorSegments =
+                        listOf(
+                            sponsorSegment("a", 20_000L, 40_000L),
+                            sponsorSegment("b", 60_000L, 70_000L, category = SponsorCategory.SelfPromo),
+                        ),
+                )
+            }
+
+            tickAndExpectPosition(10_000L)
+            assertThat(viewModel.uiState.value.sponsorSkipPrompt).isNull()
+
+            playerReports(positionMs = 30_000L)
+            tickSeekerAgain()
+            assertThat(
+                viewModel.uiState.value.sponsorSkipPrompt
+                    ?.id,
+            ).isEqualTo("a")
+
+            playerReports(positionMs = 65_000L)
+            tickSeekerAgain()
+            assertThat(
+                viewModel.uiState.value.sponsorSkipPrompt
+                    ?.id,
+            ).isEqualTo("b")
+
+            playerReports(positionMs = 80_000L)
+            tickSeekerAgain()
+            assertThat(viewModel.uiState.value.sponsorSkipPrompt).isNull()
+
+            verify(exactly = 0) { mockPlayer.seekTo(any()) }
+        }
+
+    @Test
+    fun `skipping a segment without a prompt does nothing`() =
+        runPlayerTest {
+            enableSponsorBlock(SponsorBlockMode.Auto)
+            playingAt(10_000L)
+            updateUiState {
+                it.copy(
+                    aid = 100L,
+                    cid = 200L,
+                    sponsorSegments = listOf(sponsorSegment("a", 20_000L, 40_000L)),
+                )
+            }
+
+            viewModel.skipSponsorSegment()
+
+            verify(exactly = 0) { mockPlayer.seekTo(any()) }
+        }
+
+    @Test
+    fun `seeking into a sponsor segment by the viewer disables skipping it`() =
+        runPlayerTest {
+            enableSponsorBlock(SponsorBlockMode.Auto)
+            playingAt(10_000L)
+            updateUiState {
+                it.copy(
+                    aid = 100L,
+                    cid = 200L,
+                    sponsorSegments = listOf(sponsorSegment("a", 20_000L, 40_000L)),
+                )
+            }
+
+            // 观众自己拖进了恰饭片段：这是明确的意图，这一段不再跳
+            viewModel.seekToTime(30_000L)
+            playerReports(positionMs = 30_000L)
+            tickAndExpectPosition(30_000L)
+
+            verify(exactly = 1) { mockPlayer.seekTo(30_000L) }
+            verify(exactly = 0) { mockPlayer.seekTo(40_000L) }
+        }
+
+    @Test
+    fun `back to start keeps a sponsor segment at the beginning`() =
+        runPlayerTest {
+            enableSponsorBlock(SponsorBlockMode.Auto)
+            playingAt(300_000L)
+            updateUiState {
+                it.copy(
+                    aid = 100L,
+                    cid = 200L,
+                    sponsorSegments = listOf(sponsorSegment("a", 0L, 10_000L)),
+                )
+            }
+
+            viewModel.backToStart()
+            playerReports(positionMs = 0L)
+            tickAndExpectPosition(0L)
+
+            verify(exactly = 1) { mockPlayer.seekTo(0L) }
+            verify(exactly = 0) { mockPlayer.seekTo(10_000L) }
+        }
+
+    @Test
+    fun `segments recorded for another cut of the video are not skipped`() =
+        runPlayerTest {
+            enableSponsorBlock(SponsorBlockMode.Auto)
+            playingAt(30_000L)
+            // 提交这一段时视频长 5 分钟，现在是 10 分钟：起止已经对不上
+            val stale = sponsorSegment("a", 20_000L, 40_000L, videoDurationMs = 300_000L)
+            updateUiState { it.copy(aid = 100L, cid = 200L, sponsorSegments = listOf(stale)) }
+
+            tickAndExpectPosition(30_000L)
+
+            verify(exactly = 0) { mockPlayer.seekTo(any()) }
+        }
+
+    @Test
+    fun `a category switched off while playing is no longer skipped`() =
+        runPlayerTest {
+            enableSponsorBlock(SponsorBlockMode.Auto, mask = SponsorCategory.Intro.mask)
+            playingAt(30_000L)
+            updateUiState {
+                it.copy(
+                    aid = 100L,
+                    cid = 200L,
+                    sponsorSegments =
+                        listOf(
+                            sponsorSegment("ad", 20_000L, 40_000L),
+                            sponsorSegment("intro", 50_000L, 60_000L, category = SponsorCategory.Intro),
+                        ),
+                )
+            }
+
+            tickAndExpectPosition(30_000L)
+            verify(exactly = 0) { mockPlayer.seekTo(any()) }
+
+            playerReports(positionMs = 55_000L)
+            tickSeekerAgain()
+            verify(exactly = 1) { mockPlayer.seekTo(60_000L) }
+            assertThat(viewModel.uiState.value.shortcutTipText).isEqualTo("已跳过片头")
+        }
+
+    @Test
+    fun `turning sponsor block off while playing stops skipping and clears the prompt`() =
+        runPlayerTest {
+            enableSponsorBlock(SponsorBlockMode.Manual)
+            playingAt(30_000L)
+            updateUiState {
+                it.copy(
+                    aid = 100L,
+                    cid = 200L,
+                    sponsorSegments = listOf(sponsorSegment("a", 20_000L, 40_000L)),
+                )
+            }
+            tickAndExpectPosition(30_000L)
+            assertThat(viewModel.uiState.value.sponsorSkipPrompt).isNotNull()
+
+            every { Prefs.sponsorBlockMode } returns SponsorBlockMode.Off
+            tickSeekerAgain()
+
+            assertThat(viewModel.uiState.value.sponsorSkipPrompt).isNull()
+            verify(exactly = 0) { mockPlayer.seekTo(any()) }
+        }
+
+    @Test
+    fun `switching to auto while a prompt is showing skips right away`() =
+        runPlayerTest {
+            enableSponsorBlock(SponsorBlockMode.Manual)
+            playingInsideSegment()
+            updateUiState {
+                it.copy(
+                    aid = 100L,
+                    cid = 200L,
+                    sponsorSegments = listOf(sponsorSegment("a", 20_000L, 40_000L)),
+                )
+            }
+            tickSeeker()
+
+            every { Prefs.sponsorBlockMode } returns SponsorBlockMode.Auto
+            tickSeekerAgain()
+
+            verify(exactly = 1) { mockPlayer.seekTo(40_000L) }
+            assertThat(viewModel.uiState.value.sponsorSkipPrompt).isNull()
+        }
+
+    @Test
+    fun `a segment inside the last second of the video is not skipped backwards`() =
+        runPlayerTest {
+            enableSponsorBlock(SponsorBlockMode.Auto)
+            // 落点要离末尾留一秒，算下来反而早于当前位置：这时只记为处理过，不往回跳
+            playingAt(599_600L)
+            updateUiState {
+                it.copy(
+                    aid = 100L,
+                    cid = 200L,
+                    sponsorSegments = listOf(sponsorSegment("a", 599_500L, 599_900L)),
+                )
+            }
+
+            tickAndExpectPosition(599_600L)
+            tickSeekerAgain()
+
+            verify(exactly = 0) { mockPlayer.seekTo(any()) }
+        }
+
+    @Test
+    fun `an outro sponsor segment lands one second before the end`() =
+        runPlayerTest {
+            enableSponsorBlock(SponsorBlockMode.Auto)
+            playingAt(590_000L)
+            updateUiState {
+                it.copy(
+                    aid = 100L,
+                    cid = 200L,
+                    sponsorSegments = listOf(sponsorSegment("a", 585_000L, 600_000L)),
+                )
+            }
+
+            tickSeeker()
+
+            verify(exactly = 1) { mockPlayer.seekTo(599_000L) }
+        }
+
+    @Test
+    fun `the intro skip wins when a sponsor segment lies inside the intro`() =
+        runPlayerTest {
+            enableSponsorBlock(SponsorBlockMode.Auto)
+            playingAt(30_000L)
+            updateUiState {
+                it.copy(
+                    aid = 100L,
+                    cid = 200L,
+                    epid = 300,
+                    skipRanges = introAndOutro(),
+                    sponsorSegments = listOf(sponsorSegment("a", 30_000L, 45_000L)),
+                )
+            }
+
+            tickSeeker()
+
+            // 播放器还报着旧位置（仍在恰饭分段里）：落点在片头终点之前，不能往回跳
+            tickSeekerAgain()
+            verify(exactly = 0) { mockPlayer.seekTo(45_000L) }
+            verify(exactly = 1) { mockPlayer.seekTo(90_000L) }
+        }
+
+    @Test
+    fun `after an auto skip a later segment is still skipped and a stale position cannot jump back`() =
+        runPlayerTest {
+            enableSponsorBlock(SponsorBlockMode.Auto)
+            // 播放器记住 seek，位置跟着走
+            val position = playingInsideSegment()
+            updateUiState {
+                it.copy(
+                    aid = 100L,
+                    cid = 200L,
+                    sponsorSegments =
+                        listOf(
+                            sponsorSegment("a", 20_000L, 40_000L),
+                            sponsorSegment("b", 60_000L, 70_000L),
+                            sponsorSegment("c", 10_000L, 15_000L),
+                        ),
+                )
+            }
+
+            tickSeeker()
+            assertThat(position.value).isEqualTo(40_000L)
+            // 进度条立刻跟到分段终点，不会先画出分段里的位置
+            assertThat(viewModel.seekerState.value.currentTime).isEqualTo(40_000L)
+
+            position.value = 65_000L
+            tickSeekerAgain()
+            assertThat(position.value).isEqualTo(70_000L)
+
+            verify(exactly = 1) { mockPlayer.seekTo(40_000L) }
+            verify(exactly = 1) { mockPlayer.seekTo(70_000L) }
+            verify(exactly = 0) { mockPlayer.seekTo(15_000L) }
+        }
+
+    @Test
+    fun `a viewer seek lets auto skip jump again`() =
+        runPlayerTest {
+            enableSponsorBlock(SponsorBlockMode.Auto)
+            val position = playingInsideSegment()
+            updateUiState {
+                it.copy(
+                    aid = 100L,
+                    cid = 200L,
+                    sponsorSegments =
+                        listOf(sponsorSegment("a", 20_000L, 40_000L), sponsorSegment("c", 10_000L, 15_000L)),
+                )
+            }
+            tickSeeker()
+            verify(exactly = 1) { mockPlayer.seekTo(40_000L) }
+
+            // 观众拖回开头：之后再播到前面的分段照常跳
+            viewModel.seekToTime(0L)
+            position.value = 12_000L
+            tickSeekerAgain()
+
+            verify(exactly = 1) { mockPlayer.seekTo(15_000L) }
+        }
+
+    @Test
+    fun `looping back to the start skips the segments again`() =
+        runPlayerTest {
+            enableSponsorBlock(SponsorBlockMode.Auto)
+            val position = playingInsideSegment()
+            position.value = 5_000L
+            updateUiState {
+                it.copy(
+                    aid = 100L,
+                    cid = 200L,
+                    sponsorSegments =
+                        listOf(sponsorSegment("a", 0L, 10_000L), sponsorSegment("b", 20_000L, 40_000L)),
+                )
+            }
+
+            tickSeeker()
+            assertThat(position.value).isEqualTo(10_000L)
+            position.value = 25_000L
+            tickSeekerAgain()
+            assertThat(position.value).isEqualTo(40_000L)
+
+            // 循环播放从头再来：上一遍跳过的这一遍照常跳
+            position.value = 0L
+            tickSeekerAgain()
+
+            assertThat(position.value).isEqualTo(10_000L)
+            verify(exactly = 2) { mockPlayer.seekTo(10_000L) }
+            verify(exactly = 1) { mockPlayer.seekTo(40_000L) }
+        }
+
+    @Test
+    fun `a small backwards jitter does not undo the handled segments`() =
+        runPlayerTest {
+            enableSponsorBlock(SponsorBlockMode.Auto)
+            val position = playingInsideSegment()
+            updateUiState {
+                it.copy(aid = 100L, cid = 200L, sponsorSegments = listOf(sponsorSegment("a", 20_000L, 40_000L)))
+            }
+
+            tickSeeker()
+            assertThat(position.value).isEqualTo(40_000L)
+
+            // 播放器报的位置偶尔往回抖一两秒（换线重播、续播点的误差）：不算重播，不能再跳一次
+            position.value = 38_000L
+            tickSeekerAgain()
+
+            verify(exactly = 1) { mockPlayer.seekTo(40_000L) }
+        }
+
+    @Test
+    fun `sponsor segments that arrive after switching to another video are discarded`() =
+        runPlayerTest {
+            enableSponsorBlock(SponsorBlockMode.Auto)
+            hangStreamLoading()
+            val pending = CompletableDeferred<List<SponsorSegment>>()
+            nodeAnswersFor(111L) { pending.await() }
+
+            initSession(aid = 10, cid = 111L)
+            viewModel.loadVideoWithResources()
+            runCurrent()
+            coVerify(exactly = 1) { videoInfoRepository.getSponsorSegments(10L.toBv(), 111L, any(), any()) }
+
+            // 切到另一个视频：上一个视频的分段还在路上
+            viewModel.playNewVideo(VideoListItem(aid = 20L, cid = 222L, title = "other"))
+            runCurrent()
+            coVerify(exactly = 1) { videoInfoRepository.getSponsorSegments(20L.toBv(), 222L, any(), any()) }
+            pending.complete(listOf(sponsorSegment("a", 20_000L, 40_000L)))
+            runCurrent()
+
+            assertThat(viewModel.uiState.value.sponsorSegments).isEmpty()
+        }
+
+    @Test
+    fun `sponsor segments are asked for again when the viewer comes back to a video`() =
+        runPlayerTest {
+            enableSponsorBlock(SponsorBlockMode.Auto)
+            hangStreamLoading()
+            nodeAnswersFor(111L) { listOf(sponsorSegment("a", 20_000L, 40_000L)) }
+
+            initSession(aid = 10, cid = 111L)
+            viewModel.loadVideoWithResources()
+            runCurrent()
+            viewModel.playNewVideo(VideoListItem(aid = 20L, cid = 222L, title = "other"))
+            runCurrent()
+            // 又切回原来的视频：按「重新播一次」算，重新问一次
+            viewModel.playNewVideo(VideoListItem(aid = 10L, cid = 111L, title = "back"))
+            runCurrent()
+
+            coVerify(exactly = 2) { videoInfoRepository.getSponsorSegments(10L.toBv(), 111L, any(), any()) }
+            assertThat(
+                viewModel.uiState.value.sponsorSegments
+                    .map { it.id },
+            ).containsExactly("a")
+        }
+
+    @Test
+    fun `a node without segments changes nothing`() =
+        runPlayerTest {
+            enableSponsorBlock(SponsorBlockMode.Auto)
+            hangStreamLoading()
+            playingAt(30_000L)
+            nodeAnswersFor(111L) { emptyList() }
+
+            initSession(aid = 10, cid = 111L)
+            viewModel.loadVideoWithResources()
+            runCurrent()
+            tickAndExpectPosition(30_000L)
+
+            assertThat(viewModel.uiState.value.sponsorSegments).isEmpty()
+            assertThat(viewModel.uiState.value.sponsorSkipPrompt).isNull()
+            verify(exactly = 0) { mockPlayer.seekTo(any()) }
+        }
+
+    @Test
+    fun `playNewVideo resets sponsor segments and the prompt`() =
+        runPlayerTest {
+            hangStreamLoading()
+            val segment = sponsorSegment("a", 20_000L, 40_000L)
+            updateUiState {
+                it.copy(aid = 100L, cid = 200L, sponsorSegments = listOf(segment), sponsorSkipPrompt = segment)
+            }
+
+            viewModel.playNewVideo(VideoListItem(aid = 101L, cid = 201L, title = "next"))
+
+            assertThat(viewModel.uiState.value.sponsorSegments).isEmpty()
+            assertThat(viewModel.uiState.value.sponsorSkipPrompt).isNull()
         }
 }

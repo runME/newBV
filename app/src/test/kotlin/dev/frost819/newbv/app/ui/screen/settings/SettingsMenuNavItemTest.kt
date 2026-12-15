@@ -9,19 +9,20 @@ import org.junit.jupiter.api.Test
 class SettingsMenuNavItemTest {
     @Test
     fun enum_hasEightEntries() {
-        assertThat(SettingsMenuNavItem.entries).hasSize(8)
+        assertThat(SettingsMenuNavItem.entries).hasSize(9)
     }
 
     @Test
     fun enum_entriesInExpectedOrder() {
         assertThat(SettingsMenuNavItem.entries[0]).isEqualTo(SettingsMenuNavItem.AudioVideo)
-        assertThat(SettingsMenuNavItem.entries[1]).isEqualTo(SettingsMenuNavItem.UI)
-        assertThat(SettingsMenuNavItem.entries[2]).isEqualTo(SettingsMenuNavItem.Other)
-        assertThat(SettingsMenuNavItem.entries[3]).isEqualTo(SettingsMenuNavItem.Block)
-        assertThat(SettingsMenuNavItem.entries[4]).isEqualTo(SettingsMenuNavItem.Backup)
-        assertThat(SettingsMenuNavItem.entries[5]).isEqualTo(SettingsMenuNavItem.Storage)
-        assertThat(SettingsMenuNavItem.entries[6]).isEqualTo(SettingsMenuNavItem.Info)
-        assertThat(SettingsMenuNavItem.entries[7]).isEqualTo(SettingsMenuNavItem.About)
+        assertThat(SettingsMenuNavItem.entries[1]).isEqualTo(SettingsMenuNavItem.SponsorBlock)
+        assertThat(SettingsMenuNavItem.entries[2]).isEqualTo(SettingsMenuNavItem.UI)
+        assertThat(SettingsMenuNavItem.entries[3]).isEqualTo(SettingsMenuNavItem.Other)
+        assertThat(SettingsMenuNavItem.entries[4]).isEqualTo(SettingsMenuNavItem.Block)
+        assertThat(SettingsMenuNavItem.entries[5]).isEqualTo(SettingsMenuNavItem.Backup)
+        assertThat(SettingsMenuNavItem.entries[6]).isEqualTo(SettingsMenuNavItem.Storage)
+        assertThat(SettingsMenuNavItem.entries[7]).isEqualTo(SettingsMenuNavItem.Info)
+        assertThat(SettingsMenuNavItem.entries[8]).isEqualTo(SettingsMenuNavItem.About)
     }
 
     @Test
@@ -34,6 +35,7 @@ class SettingsMenuNavItemTest {
     @Test
     fun displayNames_knownValues() {
         assertThat(SettingsMenuNavItem.AudioVideo.displayName).isEqualTo("播放设置")
+        assertThat(SettingsMenuNavItem.SponsorBlock.displayName).isEqualTo("空降助手")
         assertThat(SettingsMenuNavItem.UI.displayName).isEqualTo("界面设置")
         assertThat(SettingsMenuNavItem.Other.displayName).isEqualTo("更多设置")
         assertThat(SettingsMenuNavItem.Block.displayName).isEqualTo("屏蔽管理")
