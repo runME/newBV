@@ -4,12 +4,15 @@ import android.graphics.BitmapFactory
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Phone
 import androidx.compose.runtime.Composable
@@ -76,7 +79,8 @@ fun PhoneInputButton(onClick: () -> Unit) {
  * 搜索输入页和搜索结果页留着（人在结果页时手机能接着发），别的页面一关弹窗就停。
  *
  * 用 [Dialog] 而不是叠层，方向键不会漏到下面的页面（§11.2.1）；初始焦点在关闭按钮上，
- * 且只在首次布局后请求一次（§11.2.6）。
+ * 且只在首次布局后请求一次（§11.2.6）。电视上可用高度 720dp，照常排；手机横屏只有 411dp，
+ * 会裁掉下半截，所以可用高度不足 460dp 时改用紧凑排法（二维码 130dp、内边距 16dp、说明只留一句）。
  *
  * @param viewModel 取服务的把手
  * @param onDismiss 关闭弹窗
@@ -106,13 +110,17 @@ fun PhoneInputDialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false),
     ) {
-        Box(
+        BoxWithConstraints(
             modifier =
                 Modifier
                     .fillMaxSize()
-                    .padding(48.dp),
+                    .padding(horizontal = 48.dp, vertical = 24.dp),
             contentAlignment = Alignment.Center,
         ) {
+            // 电视高 720dp，什么都放得下；手机横屏只有 411dp 高，照电视的尺寸排会裁掉下半截——
+            // 地址、说明和关闭按钮都看不见。可用高度不到 460dp 时缩小二维码和间距、说明只留一句；再矮就靠滚动
+            val compact = maxHeight < 460.dp
+
             Surface(
                 modifier =
                     Modifier
@@ -125,18 +133,27 @@ fun PhoneInputDialog(
                         contentColor = MaterialTheme.colorScheme.onSurface,
                     ),
             ) {
+                // 放不下时整列可以滚：初始焦点在关闭按钮上，它不在屏内时会自己滚过去
                 Column(
-                    modifier = Modifier.padding(24.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                    modifier =
+                        Modifier
+                            .verticalScroll(rememberScrollState())
+                            .padding(if (compact) 16.dp else 24.dp),
+                    verticalArrangement = Arrangement.spacedBy(if (compact) 8.dp else 12.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
                     Text(
                         text = "手机辅助输入",
-                        style = MaterialTheme.typography.titleLarge,
+                        style =
+                            if (compact) {
+                                MaterialTheme.typography.titleMedium
+                            } else {
+                                MaterialTheme.typography.titleLarge
+                            },
                     )
 
                     Box(
-                        modifier = Modifier.size(200.dp),
+                        modifier = Modifier.size(if (compact) 130.dp else 200.dp),
                         contentAlignment = Alignment.Center,
                     ) {
                         val image = qrImage
@@ -163,9 +180,14 @@ fun PhoneInputDialog(
                     )
 
                     Text(
+                        // 矮屏放不下完整说明，只留怎么用
                         text =
-                            "手机连上和电视同一个 Wi-Fi，扫码打开网页：在手机上输入搜索词点「发送」，电视直接开始搜索；" +
-                                "网页里还能管理屏蔽名单。离开搜索页后，这个二维码就不能用了。",
+                            if (compact) {
+                                "手机连上同一个 Wi-Fi 扫码打开网页，输入搜索词点「发送」；离开搜索页后二维码失效。"
+                            } else {
+                                "手机连上和电视同一个 Wi-Fi，扫码打开网页：在手机上输入搜索词点「发送」，电视直接开始搜索；" +
+                                    "网页里还能管理屏蔽名单。离开搜索页后，这个二维码就不能用了。"
+                            },
                         style = MaterialTheme.typography.bodyMedium,
                     )
 
