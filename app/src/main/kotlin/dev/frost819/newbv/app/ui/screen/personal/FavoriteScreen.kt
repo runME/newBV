@@ -192,7 +192,12 @@ fun FavoriteScreen(
                         )
                     }
                 SmallVideoCard(
-                    modifier = Modifier.focusSaverItem(focusSaver, "favorite_$index"),
+                    modifier =
+                        Modifier.focusSaverItem(
+                            focusSaver,
+                            "favorite_${item.id}",
+                            slotKey = "favorite_slot_$index",
+                        ),
                     data = cardData,
                     onClick = {
                         navController.navigateFromVideoCard(cardData)

@@ -142,7 +142,12 @@ fun HistoryScreen(
                     )
                 }
             SmallVideoCard(
-                modifier = Modifier.focusSaverItem(focusSaver, "history_$index"),
+                modifier =
+                    Modifier.focusSaverItem(
+                        focusSaver,
+                        "history_${item.stableKey}",
+                        slotKey = "history_slot_$index",
+                    ),
                 data = cardData,
                 onClick = {
                     navController.navigateFromVideoCard(cardData)

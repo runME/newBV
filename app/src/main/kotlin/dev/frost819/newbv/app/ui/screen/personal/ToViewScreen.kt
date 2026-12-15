@@ -140,7 +140,12 @@ fun ToViewScreen(
                         )
                     }
                 SmallVideoCard(
-                    modifier = Modifier.focusSaverItem(focusSaver, "toview_unwatched_$index"),
+                    modifier =
+                        Modifier.focusSaverItem(
+                            focusSaver,
+                            "toview_unwatched_${item.oid}",
+                            slotKey = "toview_unwatched_slot_$index",
+                        ),
                     data = cardData,
                     onClick = {
                         navController.navigateFromVideoCard(cardData)
@@ -183,7 +188,12 @@ fun ToViewScreen(
                         )
                     }
                 SmallVideoCard(
-                    modifier = Modifier.focusSaverItem(focusSaver, "toview_watched_$index"),
+                    modifier =
+                        Modifier.focusSaverItem(
+                            focusSaver,
+                            "toview_watched_${item.oid}",
+                            slotKey = "toview_watched_slot_$index",
+                        ),
                     data = cardData,
                     onClick = {
                         navController.navigateFromVideoCard(cardData)

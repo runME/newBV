@@ -377,7 +377,12 @@ private fun SearchHistoryColumn(
         ) {
             itemsIndexed(histories) { index, history ->
                 SearchKeyword(
-                    modifier = Modifier.focusSaverItem(focusSaver, "search_history_$index"),
+                    modifier =
+                        Modifier.focusSaverItem(
+                            focusSaver,
+                            "search_history_${history.keyword}",
+                            slotKey = "search_history_slot_$index",
+                        ),
                     keyword = history.keyword,
                     onClick = {
                         if (deleteMode) {
