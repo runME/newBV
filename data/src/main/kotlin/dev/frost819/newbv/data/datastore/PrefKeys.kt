@@ -40,6 +40,8 @@ internal object PrefKeys {
     val ipFamilyPreference = intPreferencesKey("ip_family")
     val crashReportEnabled = booleanPreferencesKey("crash_report_enabled")
     val autoSelectCdn = booleanPreferencesKey("auto_select_cdn")
+    val castReceiverEnabled = booleanPreferencesKey("cast_receiver_enabled")
+    val castDeviceUuid = stringPreferencesKey("cast_device_uuid")
 
     // ===== 播放器 - 视频 =====
     val defaultQuality = intPreferencesKey("dq")
@@ -51,9 +53,15 @@ internal object PrefKeys {
     val enableSoftwareVideoDecoder = booleanPreferencesKey("enable_software_video_decoder")
     val actionAfterPlay = intPreferencesKey("action_after_play")
     val playerCustomShortcuts = stringPreferencesKey("player_custom_shortcuts")
+    val skipIntro = booleanPreferencesKey("skip_intro")
+    val skipOutro = booleanPreferencesKey("skip_outro")
+    val sleepTimerMinutes = intPreferencesKey("sleep_timer_minutes")
 
     // ===== 播放器 - 音频 =====
     val defaultAudio = intPreferencesKey("da")
+
+    // ===== 屏蔽 =====
+    val blockedUsers = stringPreferencesKey("blocked_users")
 
     // ===== 播放器 - 弹幕 =====
     val defaultDanmakuTypes = stringPreferencesKey("ddts")
@@ -77,6 +85,7 @@ internal object PrefKeys {
     val showVideoInfo = booleanPreferencesKey("show_video_info")
     val showPersistentSeek = booleanPreferencesKey("show_persistent_seek")
     val showPlayerDebugInfo = booleanPreferencesKey("show_player_debug_info")
+    val danmakuHeatmapEnabled = booleanPreferencesKey("danmaku_heatmap_enabled")
 
     // ===== 应用界面 =====
     val showCommentReplyPreview = booleanPreferencesKey("show_comment_reply_preview")

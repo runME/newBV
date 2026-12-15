@@ -226,6 +226,33 @@ enum class PlaySpeed(
 // ===== 应用界面 =====
 
 /**
+ * 定时关闭的档位。
+ *
+ * 通过 [minutes] 持久化（[Prefs.sleepTimerMinutes]），反序列化时未知取值回退到 [OFF]。
+ *
+ * @property minutes 倒计时时长（分钟）；[END_OF_EPISODE] 用 -1 表示「播完当前这一集就停」，不计时
+ */
+enum class SleepTimerOption(
+    val minutes: Int,
+) {
+    OFF(0),
+    M15(15),
+    M30(30),
+    M60(60),
+    M90(90),
+    END_OF_EPISODE(-1),
+    ;
+
+    /** 是否为倒计时档位（有时长、会在到点后触发）。 */
+    val isCountdown: Boolean get() = minutes > 0
+
+    companion object {
+        /** 从分钟数安全解析，未知取值返回 [OFF]。 */
+        fun fromMinutes(minutes: Int): SleepTimerOption = entries.find { it.minutes == minutes } ?: OFF
+    }
+}
+
+/**
  * 左侧导航项（启动页）。
  *
  * 通过 ordinal 持久化，反序列化时越界回退到 [Home]。

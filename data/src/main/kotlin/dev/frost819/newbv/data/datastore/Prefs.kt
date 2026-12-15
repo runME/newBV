@@ -9,6 +9,8 @@ import androidx.datastore.preferences.core.emptyPreferences
 import dev.frost819.newbv.biliapi.entity.IpFamilyPreference
 import dev.frost819.newbv.core.log.Loggers
 import dev.frost819.newbv.core.util.onFailureExceptCancellation
+import dev.frost819.newbv.data.security.AndroidKeyStoreSecretKeySource
+import dev.frost819.newbv.data.security.CredentialCipher
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -189,6 +191,33 @@ object Prefs {
         restore: (P) -> T,
     ): PrefDelegate<T, P> = PrefDelegate(key, default, save, restore).also { registerDelegate(key, it) }
 
+    /**
+     * 创建登录凭证字段（落盘加密）的委托：内存里是明文，写盘经 [CredentialCipher.encrypt]、读盘经 decrypt。
+     *
+     * 加密器在 [init] 之前都还能换（测试注入 JVM 密钥），所以 lambda 里是延迟读取 [credentialCipher]。
+     * 这些键登记到 [credentialKeys]，[migratePlaintextCredentials] 据此把升级上来的明文改成密文。
+     */
+    private fun credential(key: Preferences.Key<String>): PrefDelegate<String, String> =
+        pref(
+            key,
+            "",
+            save = { credentialCipher.encrypt(it) },
+            restore = { credentialCipher.decrypt(it) },
+        ).also {
+            registerDelegate(key, it)
+            credentialKeys += key
+        }
+
+    /**
+     * 凭证字段的加解密器。默认用 AndroidKeyStore（API 23+；21–22 与 KeyStore 不可用时退回明文）。
+     * 只能在 [init] 之前替换。
+     */
+    @Volatile
+    internal var credentialCipher: CredentialCipher = CredentialCipher(AndroidKeyStoreSecretKeySource())
+
+    /** 落盘加密的凭证键，见 [credential]。 */
+    private val credentialKeys = mutableListOf<Preferences.Key<String>>()
+
     /** 注册委托到映射表，供 [init] 同步内存缓存使用。 */
     private fun <T, P> registerDelegate(
         key: Preferences.Key<P>,
@@ -208,13 +237,13 @@ object Prefs {
     var uid by pref(PrefKeys.uid, 0L)
 
     /** SID（会话标识）。 */
-    var sid by pref(PrefKeys.sid, "")
+    var sid by credential(PrefKeys.sid)
 
     /** SESSDATA Cookie 值。 */
-    var sessData by pref(PrefKeys.sessData, "")
+    var sessData by credential(PrefKeys.sessData)
 
     /** bili_jct（csrf token）。 */
-    var biliJct by pref(PrefKeys.biliJct, "")
+    var biliJct by credential(PrefKeys.biliJct)
 
     /** uid_ck_md5（登录校验值）。 */
     var uidCkMd5 by pref(PrefKeys.uidCkMd5, "")
@@ -228,10 +257,10 @@ object Prefs {
     )
 
     /** Access Token。 */
-    var accessToken by pref(PrefKeys.accessToken, "")
+    var accessToken by credential(PrefKeys.accessToken)
 
     /** Refresh Token。 */
-    var refreshToken by pref(PrefKeys.refreshToken, "")
+    var refreshToken by credential(PrefKeys.refreshToken)
 
     /** buvid（设备标识），首次启动自动生成。 */
     var buvid by pref(PrefKeys.buvid, "")
@@ -279,6 +308,17 @@ object Prefs {
      * 开启后会对候选播放地址做小流量测速，选择吞吐最优的节点，并缓存测速结果。
      */
     var autoSelectCdn by pref(PrefKeys.autoSelectCdn, false)
+
+    /**
+     * 投屏接收端（手机 B 站 App 的投屏列表里出现本机，默认开启）。
+     *
+     * 开启后在局域网里应答 SSDP 发现、每秒组播一次 NOTIFY，并监听 9958 端口接收 NVA 命令。
+     * 局域网内的任何人都能让电视播放 aid/cid/epid 指定的视频，介意的话可以关掉。
+     */
+    var castReceiverEnabled by pref(PrefKeys.castReceiverEnabled, true)
+
+    /** 投屏设备 UUID：手机端用它标识这台电视，首次启动时生成后不变。空串表示还没生成。 */
+    var castDeviceUuid by pref(PrefKeys.castDeviceUuid, "")
 
     // --- 播放器 - 视频（PRD 7.1） ---
 
@@ -351,6 +391,24 @@ object Prefs {
     /** 自定义播放快捷键（JSON 字符串）。 */
     var playerCustomShortcuts by pref(PrefKeys.playerCustomShortcuts, "")
 
+    /**
+     * 自动跳过番剧片头（默认开启）。
+     *
+     * 播放位置进入服务端下发的片头范围时自动定位到片头结束；用户自己拖回片头后本集不再跳。
+     */
+    var skipIntro by pref(PrefKeys.skipIntro, true)
+
+    /** 自动跳过番剧片尾（默认开启），规则同 [skipIntro]。 */
+    var skipOutro by pref(PrefKeys.skipOutro, true)
+
+    /**
+     * 定时关闭的默认时长（分钟），0 表示关闭；[SleepTimerOption.END_OF_EPISODE] 表示播完本集停止。
+     *
+     * 作为「每次打开播放器时的默认值」持久化：播放器里改了定时，下一次打开播放仍按它计时。
+     * 可选值见 [SleepTimerOption]，不是任意分钟数。
+     */
+    var sleepTimerMinutes by pref(PrefKeys.sleepTimerMinutes, 0)
+
     // --- 播放器 - 音频（PRD 7.1） ---
 
     /** 默认音频编码。 */
@@ -360,6 +418,11 @@ object Prefs {
         save = { it.code },
         restore = { Audio.fromCode(it) },
     )
+
+    // --- 屏蔽 ---
+
+    /** 用户黑名单（JSON 字符串，编解码在 app 侧的 `BlockRepository`）：推荐、搜索、相关视频里不再出现这些 UP 的稿件。 */
+    var blockedUsers by pref(PrefKeys.blockedUsers, "")
 
     // --- 播放器 - 弹幕（PRD 7.3） ---
 
@@ -432,6 +495,14 @@ object Prefs {
 
     /** 显示常显进度条。 */
     var showPersistentSeek by pref(PrefKeys.showPersistentSeek, false)
+
+    /**
+     * 进度条上显示弹幕热力（高能进度条，默认开启）。
+     *
+     * 按秒统计弹幕条数画在进度条上方。弹幕是分段加载的，开着它时播放器会在后台把其余分段
+     * 也取一遍（每段一个请求、串行慢速），否则热力只覆盖已经播放到的部分。
+     */
+    var danmakuHeatmapEnabled by pref(PrefKeys.danmakuHeatmapEnabled, true)
 
     /**
      * 评论列表在根评论下直接展示楼中楼预览（最多 3 条）。
@@ -541,6 +612,33 @@ object Prefs {
             }
         }
         checkAndInitBuvid(initialPrefs)
+        migratePlaintextCredentials(initialPrefs)
+    }
+
+    /**
+     * 把升级前落盘的明文凭证改成密文。
+     *
+     * 读的时候明文照常透传，所以这不影响功能；但明文既然还在盘上，就趁启动后加密一次。
+     * 放在持久化协程里做：拿密钥要碰 KeyStore，不该卡主线程的 `init`。拿不到密钥（API 21–22）就什么都不做。
+     */
+    private fun migratePlaintextCredentials(prefs: Preferences) {
+        val plaintexts = mutableMapOf<Preferences.Key<String>, String>()
+        for (credentialKey in credentialKeys) {
+            val stored = prefs[credentialKey]
+            if (!stored.isNullOrEmpty() && !stored.startsWith(CredentialCipher.ENCRYPTED_PREFIX)) {
+                plaintexts[credentialKey] = stored
+            }
+        }
+        if (plaintexts.isEmpty()) return
+        launchPersist {
+            if (!credentialCipher.isEncryptionAvailable) return@launchPersist
+            dataStore.edit { stored ->
+                for ((credentialKey, plain) in plaintexts) {
+                    stored[credentialKey] = credentialCipher.encrypt(plain)
+                }
+            }
+            logger.debug { "Encrypted ${plaintexts.size} credential preference(s) at rest" }
+        }
     }
 
     /** 检查 buvid / buvid3 是否缺失，缺失则自动生成并持久化。 */
@@ -608,6 +706,8 @@ object Prefs {
     fun resetForTesting() {
         initialized = false
         dataStoreRef = null
+        // 测试可能换成了 JVM 密钥的加密器，还原成默认（JVM 上默认加密器拿不到密钥，等同明文）
+        credentialCipher = CredentialCipher(AndroidKeyStoreSecretKeySource())
         delegateMap.forEach { (_, delegate) -> delegate.resetToDefault() }
     }
 }

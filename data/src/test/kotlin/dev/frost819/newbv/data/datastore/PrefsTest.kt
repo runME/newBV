@@ -6,8 +6,10 @@ import androidx.datastore.core.okio.OkioStorage
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.PreferencesSerializer
+import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.emptyPreferences
 import com.google.common.truth.Truth.assertThat
+import dev.frost819.newbv.data.security.CredentialCipher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -23,6 +25,8 @@ import org.junit.jupiter.api.Test
 import java.io.File
 import java.io.IOException
 import java.util.concurrent.CopyOnWriteArrayList
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
 
 /**
  * [Prefs] 的单元测试。
@@ -571,6 +575,117 @@ class PrefsTest {
                 Thread.setDefaultUncaughtExceptionHandler(previousHandler)
             }
         }
+
+    // ===== 登录凭证落盘加密（CredentialCipher）=====
+
+    @Test
+    fun `credential fields are encrypted at rest when a key is available`() =
+        runBlocking {
+            // Given: 能拿到密钥（生产上是 AndroidKeyStore）
+            Prefs.resetForTesting()
+            Prefs.credentialCipher = CredentialCipher { persistedKey }
+            Prefs.init(dataStore)
+
+            // When
+            Prefs.sessData = "secret-sessdata"
+            Prefs.accessToken = "secret-token"
+            Prefs.isLogin = true
+            Prefs.awaitPendingWrites()
+
+            // Then: 盘上是密文，内存里是明文，非凭证字段照旧
+            val raw = dataStore.data.first()
+            assertThat(raw[PrefKeys.sessData]).startsWith(CredentialCipher.ENCRYPTED_PREFIX)
+            assertThat(raw[PrefKeys.sessData]).doesNotContain("secret-sessdata")
+            assertThat(raw[PrefKeys.accessToken]).doesNotContain("secret-token")
+            assertThat(Prefs.sessData).isEqualTo("secret-sessdata")
+            assertThat(Prefs.accessToken).isEqualTo("secret-token")
+            assertThat(raw[PrefKeys.isLogin]).isTrue()
+        }
+
+    @Test
+    fun `credentials survive a restart through the cipher`() =
+        runBlocking {
+            // Given
+            Prefs.resetForTesting()
+            Prefs.credentialCipher = CredentialCipher { persistedKey }
+            Prefs.init(dataStore)
+            Prefs.sessData = "persist-me"
+            Prefs.biliJct = "csrf"
+            Prefs.refreshToken = "refresh"
+            Prefs.awaitPendingWrites()
+
+            // When: 模拟重启
+            Prefs.resetForTesting()
+            Prefs.credentialCipher = CredentialCipher { persistedKey }
+            Prefs.init(dataStore)
+
+            // Then
+            assertThat(Prefs.sessData).isEqualTo("persist-me")
+            assertThat(Prefs.biliJct).isEqualTo("csrf")
+            assertThat(Prefs.refreshToken).isEqualTo("refresh")
+        }
+
+    @Test
+    fun `legacy plaintext credentials still read and are re-encrypted at rest`() =
+        runBlocking {
+            // Given: 升级前写下的明文
+            dataStore.edit { stored ->
+                stored[PrefKeys.sessData] = "legacy"
+                stored[PrefKeys.biliJct] = "legacy-csrf"
+            }
+            Prefs.resetForTesting()
+            Prefs.credentialCipher = CredentialCipher { persistedKey }
+            Prefs.init(dataStore)
+
+            // When
+            Prefs.awaitPendingWrites()
+
+            // Then: 读得到，盘上已变成密文
+            assertThat(Prefs.sessData).isEqualTo("legacy")
+            assertThat(Prefs.biliJct).isEqualTo("legacy-csrf")
+            val raw = dataStore.data.first()
+            assertThat(raw[PrefKeys.sessData]).startsWith(CredentialCipher.ENCRYPTED_PREFIX)
+            assertThat(raw[PrefKeys.biliJct]).startsWith(CredentialCipher.ENCRYPTED_PREFIX)
+            assertThat(raw.asMap().values.none { it == "legacy" || it == "legacy-csrf" }).isTrue()
+        }
+
+    @Test
+    fun `without a key credentials stay plaintext and still work`() =
+        runBlocking {
+            // Given: API 21–22 / KeyStore 不可用
+            Prefs.resetForTesting()
+            Prefs.credentialCipher = CredentialCipher { null }
+            Prefs.init(dataStore)
+
+            // When
+            Prefs.sessData = "plain"
+            Prefs.awaitPendingWrites()
+
+            // Then
+            assertThat(dataStore.data.first()[PrefKeys.sessData]).isEqualTo("plain")
+            assertThat(Prefs.sessData).isEqualTo("plain")
+        }
+
+    @Test
+    fun `ciphertext that lost its key reads as empty instead of crashing`() =
+        runBlocking {
+            // Given: 备份恢复到别的设备 / 密钥被清，密文还在
+            dataStore.edit { stored -> stored[PrefKeys.sessData] = CredentialCipher { persistedKey }.encrypt("gone") }
+            Prefs.resetForTesting()
+            Prefs.credentialCipher = CredentialCipher { null }
+            Prefs.init(dataStore)
+
+            // Then: 相当于未登录
+            assertThat(Prefs.sessData).isEmpty()
+        }
+
+    /** 同一把密钥贯穿「重启」前后：模拟 AndroidKeyStore 里 alias 不变、密钥不变。 */
+    private val persistedKey: SecretKey by lazy {
+        KeyGenerator
+            .getInstance("AES")
+            .apply { init(256) }
+            .generateKey()
+    }
 
     /** 在临时目录里用指定的序列化器建一份偏好存储。 */
     private fun storeWith(
