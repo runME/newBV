@@ -100,7 +100,39 @@ private fun Map<String, String>.toSortedQueryString(): String =
         .map { (k, v) -> "$k=${URLEncoder.encode(v, "utf-8")}" }
         .joinToString("&")
 
-private fun getMixinKey(orig: String): String = mixinKeyEncTab.fold("") { s, i -> s + orig[i] }.substring(0, 32)
+/** WBI 签名时从参数值里剔除的字符（B 站 web 端的行为，`!"'()*` 不参与摘要）。 */
+private val WBI_FILTERED_CHARS = setOf('!', '\'', '(', ')', '*')
+
+/**
+ * WBI 的 mixin key：按固定打乱表从 `imgKey + subKey` 里挑字符，再截前 32 位。
+ *
+ * 抽成可测的纯函数（[encWbi] 调它），属性测试见 `ApiSignTest`。
+ *
+ * @param orig `imgKey + subKey`（各 32 位）
+ */
+internal fun getMixinKey(orig: String): String = mixinKeyEncTab.fold("") { s, i -> s + orig[i] }.substring(0, 32)
+
+/**
+ * 计算 WBI 签名 `w_rid`：参数按键名排序，值去掉 [WBI_FILTERED_CHARS]，拼成查询串后接 mixinKey 取 MD5。
+ *
+ * 纯函数，不读时钟、不发请求；`encWbi` 负责把 `wts` 放进参数再调它。参数里同一个键只取第一个值
+ * （与 Ktor 查询参数取值一致）。
+ *
+ * @param params 全部查询参数（含 `wts`）
+ * @param mixinKey [getMixinKey] 的结果
+ * @return 32 位小写十六进制
+ */
+internal fun wbiRid(
+    params: Map<String, String>,
+    mixinKey: String,
+): String {
+    val sortedParams =
+        params
+            .toSortedMap()
+            .map { (key, value) -> "$key=${value.filter { c -> c !in WBI_FILTERED_CHARS }}" }
+            .joinToString("&")
+    return (sortedParams + mixinKey).md5()
+}
 
 private val HttpRequestBuilder.isAppRequest: Boolean
     get() = url.parameters.contains("access_key") || url.host == "app.bilibili.com"
@@ -144,18 +176,13 @@ suspend fun HttpRequestBuilder.encWbi() {
     val wts = (System.currentTimeMillis() / 1000).toInt()
     parameter("wts", wts)
 
-    val sortedParams =
-        url.encodedParameters
-            .entries()
-            .associate { it.key to it.value.first() }
-            .toSortedMap()
-            .map { (key, value) ->
-                // 过滤特殊字符 !"!'()*
-                val filteredValue = value.filter { c -> c !in setOf('!', '\'', '(', ')', '*') }
-                "$key=$filteredValue"
-            }.joinToString("&")
-
-    val wRid = (sortedParams + mixinKey).md5()
+    val wRid =
+        wbiRid(
+            url.encodedParameters
+                .entries()
+                .associate { it.key to it.value.first() },
+            mixinKey,
+        )
     parameter("w_rid", wRid)
 }
 
@@ -179,11 +206,13 @@ fun HttpClient.encApiSign() =
             // 逐请求的签名明细只在 Debug 级别输出：URL 里带着搜索词、视频号，Release 包不落 logcat
             when (request.method) {
                 HttpMethod.Get -> {
+                    // 路径不含 wbi 但要 WBI 签名的接口逐个列在这里（见各接口的 KDoc）
                     val isWbiRequest =
                         request.url.encodedPath.contains("wbi") ||
                             request.url.encodedPath.contains("/pgc/player/web/playurl") ||
                             request.url.encodedPath.contains("/pgc/player/web/v2/playurl") ||
-                            request.url.encodedPath.contains("/xlive/web-room/v1/index/getDanmuInfo")
+                            request.url.encodedPath.contains("/xlive/web-room/v1/index/getDanmuInfo") ||
+                            request.url.encodedPath.contains("/x/web-interface/view/conclusion/get")
                     if (isWbiRequest) {
                         request.encWbi()
                         BiliLogger.debug { "Enc wbi for get request: ${getUrlWithoutAccessToken(request.url)}" }

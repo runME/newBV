@@ -36,6 +36,13 @@ data class VideoDetail(
      * 与 [redirectToEp] 的区别：课程（`cheese/play/ep…`）同样带分集 ID，但不算番剧。
      */
     val redirectsToBangumi: Boolean = false,
+    /**
+     * 视频分段看点（章节）。
+     *
+     * 只有 Web 接口 `/x/player/wbi/v2` 下发（[VideoDetailRepository.getVideoDetail] 的 Web 分支填入），
+     * App gRPC 的 `ViewReply` 不带这个字段，走 App 接口时为空列表。
+     */
+    val viewPoints: List<VideoViewPoint> = emptyList(),
 ) {
     companion object {
         /**

@@ -39,6 +39,8 @@ dependencies {
     testImplementation(libs.kotlin.test)
     testImplementation(libs.mockk)
     testImplementation(libs.truth)
+    // 属性测试 / fuzz：只用 Arb + forAll，跑在 JUnit 5 上（docs/agents/testing.md §5.6）
+    testImplementation(libs.kotest.property)
     testImplementation(libs.kotlinx.coroutines.test)
     testImplementation(libs.ktor.client.mock)
     testImplementation(libs.turbine)

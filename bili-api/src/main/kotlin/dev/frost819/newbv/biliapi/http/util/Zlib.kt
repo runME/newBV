@@ -18,18 +18,27 @@ fun ByteArray.zlibCompress(): ByteArray {
     return output.copyOfRange(0, compressedDataLength)
 }
 
+/**
+ * zlib 解压。
+ *
+ * 输入损坏时抛 `DataFormatException`（fuzz 用例保证不会是别的异常，见 `DanmakuSegFuzzTest`）；
+ * `Inflater` 持有原生内存，成功失败都要 `end()`，所以放在 finally 里。
+ */
 fun ByteArray.zlibDecompress(): ByteArray {
-    val inflater = Inflater()
     val outputStream = ByteArrayOutputStream()
     return outputStream.use {
         val buffer = ByteArray(1024)
-        inflater.setInput(this)
-        var count = -1
-        while (count != 0) {
-            count = inflater.inflate(buffer)
-            outputStream.write(buffer, 0, count)
+        val inflater = Inflater()
+        try {
+            inflater.setInput(this)
+            var count = -1
+            while (count != 0) {
+                count = inflater.inflate(buffer)
+                outputStream.write(buffer, 0, count)
+            }
+        } finally {
+            inflater.end()
         }
-        inflater.end()
         outputStream.toByteArray()
     }
 }

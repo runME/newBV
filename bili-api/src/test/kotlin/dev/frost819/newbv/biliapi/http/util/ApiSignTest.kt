@@ -2,6 +2,10 @@ package dev.frost819.newbv.biliapi.http.util
 
 import com.google.common.truth.Truth.assertThat
 import dev.frost819.newbv.biliapi.http.BiliHttpApi
+import io.kotest.property.Arb
+import io.kotest.property.arbitrary.map
+import io.kotest.property.arbitrary.string
+import io.kotest.property.forAll
 import io.ktor.client.request.forms.FormDataContent
 import io.ktor.client.request.parameter
 import io.ktor.client.request.setBody
@@ -425,5 +429,68 @@ class ApiSignTest {
                 .first { it.name == "toSortedQueryString" }
         method.isAccessible = true
         return method.invoke(null, params) as String
+    }
+
+    // ===== WBI 签名的已知值与属性（纯函数 wbiRid / getMixinKey，encWbi 只是包了一层 Ktor）=====
+
+    @Test
+    fun `mixin key matches the reference example from the api docs`() {
+        assertThat(
+            getMixinKey("7cd084941338484aae1ad9425b84077c" + "4932caff0ff746eab6f01bf08b70ac45"),
+        ).isEqualTo("ea1db124af3c7062474693fa704f4ff8")
+    }
+
+    @Test
+    fun `mixin key is always 32 chars picked from the concatenated keys`() {
+        runTest {
+            forAll(Arb.string(64..64), Arb.string(64..64)) { imgKey, subKey ->
+                val mixinKey = getMixinKey(imgKey + subKey)
+                mixinKey.length == 32 && mixinKey.all { (imgKey + subKey).contains(it) }
+            }
+        }
+    }
+
+    @Test
+    fun `wbi rid is a 32 char lowercase hex digest for any parameters`() {
+        runTest {
+            forAll(Arb.map(Arb.string(1..8), Arb.string(0..20))) { params ->
+                wbiRid(params, MIXIN_KEY).matches(Regex("^[0-9a-f]{32}$"))
+            }
+        }
+    }
+
+    @Test
+    fun `wbi rid does not depend on the iteration order of the parameters`() {
+        runTest {
+            forAll(Arb.map(Arb.string(1..8), Arb.string(0..20))) { params ->
+                val reversed = LinkedHashMap<String, String>()
+                params.entries.reversed().forEach { reversed[it.key] = it.value }
+                wbiRid(params, MIXIN_KEY) == wbiRid(reversed, MIXIN_KEY)
+            }
+        }
+    }
+
+    @Test
+    fun `wbi rid drops the filtered characters from values`() {
+        runTest {
+            forAll(Arb.string(0..10), Arb.string(0..10)) { a, b ->
+                wbiRid(mapOf("q" to "$a!'()*$b"), MIXIN_KEY) == wbiRid(mapOf("q" to "$a$b"), MIXIN_KEY)
+            }
+        }
+    }
+
+    @Test
+    fun `wbi rid changes when any parameter value changes`() {
+        runTest {
+            forAll(Arb.map(Arb.string(1..8), Arb.string(0..20)), Arb.string(1..20)) { params, marker ->
+                val changed = params + ("zzz" to marker)
+                val again = params + ("zzz" to "${marker}x")
+                wbiRid(changed, MIXIN_KEY) != wbiRid(again, MIXIN_KEY)
+            }
+        }
+    }
+
+    private companion object {
+        const val MIXIN_KEY = "ea1db124af3c7062474693fa704f4ff8"
     }
 }

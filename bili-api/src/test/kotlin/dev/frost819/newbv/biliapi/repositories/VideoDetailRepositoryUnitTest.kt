@@ -2,11 +2,15 @@ package dev.frost819.newbv.biliapi.repositories
 
 import com.google.common.truth.Truth.assertThat
 import dev.frost819.newbv.biliapi.entity.ApiType
+import dev.frost819.newbv.biliapi.entity.video.VideoViewPoint
+import dev.frost819.newbv.biliapi.entity.video.season.SkipRange
+import dev.frost819.newbv.biliapi.entity.video.season.SkipRanges
 import dev.frost819.newbv.biliapi.http.BiliHttpApi
 import dev.frost819.newbv.biliapi.http.entity.BiliResponse
 import dev.frost819.newbv.biliapi.http.entity.season.AppSeasonData
 import dev.frost819.newbv.biliapi.http.entity.season.Episode
 import dev.frost819.newbv.biliapi.http.entity.season.NewEP
+import dev.frost819.newbv.biliapi.http.entity.season.PgcSeasonUserStatusResponse
 import dev.frost819.newbv.biliapi.http.entity.season.Publish
 import dev.frost819.newbv.biliapi.http.entity.season.SeasonRights
 import dev.frost819.newbv.biliapi.http.entity.season.WebSeasonData
@@ -14,6 +18,7 @@ import dev.frost819.newbv.biliapi.http.entity.video.Dimension
 import dev.frost819.newbv.biliapi.http.entity.video.OnlineTotal
 import dev.frost819.newbv.biliapi.http.entity.video.OnlineTotalApp
 import dev.frost819.newbv.biliapi.http.entity.video.RelatedVideoInfo
+import dev.frost819.newbv.biliapi.http.entity.video.VideoAiSummaryResponse
 import dev.frost819.newbv.biliapi.http.entity.video.VideoDetail
 import dev.frost819.newbv.biliapi.http.entity.video.VideoMoreInfo
 import dev.frost819.newbv.biliapi.http.entity.video.VideoOwner
@@ -26,8 +31,10 @@ import io.mockk.mockk
 import io.mockk.mockkObject
 import io.mockk.unmockkObject
 import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonPrimitive
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Disabled
@@ -150,6 +157,78 @@ class VideoDetailRepositoryUnitTest {
             assertThat(result.userActions.favorite).isFalse()
             assertThat(result.userActions.like).isFalse()
             assertThat(result.userActions.coin).isFalse()
+        }
+
+    @Test
+    fun `getVideoDetail Web carries viewPoints from player info`() =
+        runTest {
+            val viewPoints =
+                listOf(
+                    VideoViewPoint(type = 2, from = 0f, to = 27f, content = "狗啃的"),
+                    VideoViewPoint(type = 2, from = 27f, to = 63f, content = "椒牌泡菜"),
+                )
+            coEvery { BiliHttpApi.getVideoDetail(any()) } returns
+                BiliResponse(code = 0, message = "", data = fakeHttpVideoDetail())
+            coEvery { BiliHttpApi.getVideoMoreInfo(AID, CID) } returns
+                BiliResponse(code = 0, message = "", data = fakeVideoMoreInfo().copy(viewPoints = viewPoints))
+            coEvery { favoriteRepository.checkVideoFavoured(any(), any()) } returns false
+            coEvery { likeRepository.checkVideoLiked(any(), any()) } returns false
+            coEvery { coinRepository.checkVideoCoined(any(), any()) } returns false
+
+            val result = repository.getVideoDetail(aid = AID, preferApiType = ApiType.Web)
+
+            // 分段看点与历史进度出自同一个接口，一起带回详情
+            assertThat(result.viewPoints).containsExactlyElementsIn(viewPoints).inOrder()
+        }
+
+    @Test
+    fun `getVideoDetail Web defaults viewPoints when getVideoMoreInfo fails`() =
+        runTest {
+            coEvery { BiliHttpApi.getVideoDetail(any()) } returns
+                BiliResponse(code = 0, message = "", data = fakeHttpVideoDetail())
+            coEvery { BiliHttpApi.getVideoMoreInfo(any(), any()) } throws RuntimeException("network error")
+            coEvery { favoriteRepository.checkVideoFavoured(any(), any()) } returns false
+            coEvery { likeRepository.checkVideoLiked(any(), any()) } returns false
+            coEvery { coinRepository.checkVideoCoined(any(), any()) } returns false
+
+            val result = repository.getVideoDetail(aid = AID, preferApiType = ApiType.Web)
+
+            assertThat(result.viewPoints).isEmpty()
+            assertThat(result.history.progress).isEqualTo(0)
+        }
+
+    @Test
+    fun `getPgcSkipRanges parses intro and outro from season user status`() =
+        runTest {
+            val progress =
+                Json.parseToJsonElement(
+                    """{"last_ep_id":1,"intro":[23,90],"outro":[1430,1480],"hasIntro":true,"hasOutro":true}""",
+                )
+            coEvery { BiliHttpApi.getPgcSeasonUserStatus(seasonId = null, epId = 321) } returns
+                BiliResponse(code = 0, message = "", data = PgcSeasonUserStatusResponse(progress = progress))
+
+            val ranges = repository.getPgcSkipRanges(epid = 321)
+
+            assertThat(ranges.intro).isEqualTo(SkipRange(startMs = 23_000L, endMs = 90_000L))
+            assertThat(ranges.outro).isEqualTo(SkipRange(startMs = 1_430_000L, endMs = 1_480_000L))
+        }
+
+    @Test
+    fun `getPgcSkipRanges returns empty when not logged in`() =
+        runTest {
+            // 未登录时接口报 -101，不抛到播放器
+            coEvery { BiliHttpApi.getPgcSeasonUserStatus(seasonId = 9, epId = 321) } returns
+                BiliResponse(code = -101, message = "账号未登录", data = null)
+
+            assertThat(repository.getPgcSkipRanges(epid = 321, seasonId = 9)).isEqualTo(SkipRanges.EMPTY)
+        }
+
+    @Test
+    fun `getPgcSkipRanges returns empty when request fails`() =
+        runTest {
+            coEvery { BiliHttpApi.getPgcSeasonUserStatus(any(), any()) } throws RuntimeException("network error")
+
+            assertThat(repository.getPgcSkipRanges(epid = 321)).isEqualTo(SkipRanges.EMPTY)
         }
 
     @Test
@@ -727,6 +806,48 @@ class VideoDetailRepositoryUnitTest {
             }
         }
 
+    @Test
+    fun `getAiSummary returns the summary when the api has one`() =
+        runTest {
+            coEvery { BiliHttpApi.getVideoAiSummary(aid = 10L, bvid = "BV1xx411c7DD", cid = 111L, upMid = 42L) } returns
+                BiliResponse(
+                    code = 0,
+                    message = "0",
+                    data =
+                        VideoAiSummaryResponse(
+                            code = 0,
+                            stid = JsonPrimitive("511"),
+                            modelResult =
+                                Json.parseToJsonElement(
+                                    """{"result_type":2,"summary":"总结","outline":[{"title":"一","timestamp":5,"part_outline":[]}]}""",
+                                ),
+                        ),
+                )
+
+            val summary = repository.getAiSummary(aid = 10L, cid = 111L, bvid = "BV1xx411c7DD", upMid = 42L)
+
+            assertThat(summary?.summary).isEqualTo("总结")
+            assertThat(summary?.outline?.single()?.title).isEqualTo("一")
+        }
+
+    @Test
+    fun `getAiSummary returns null when not logged in`() =
+        runTest {
+            coEvery { BiliHttpApi.getVideoAiSummary(any(), any(), any(), any()) } returns
+                BiliResponse(code = -101, message = "账号未登录", data = null)
+
+            assertThat(repository.getAiSummary(aid = 10L, cid = 111L)).isNull()
+        }
+
+    @Test
+    fun `getAiSummary returns null when request fails`() =
+        runTest {
+            coEvery { BiliHttpApi.getVideoAiSummary(any(), any(), any(), any()) } throws
+                RuntimeException("network error")
+
+            assertThat(repository.getAiSummary(aid = 10L, cid = 111L)).isNull()
+        }
+
     // ------------------------------------------------------------------
     // getPgcVideoDetail helpers
     // ------------------------------------------------------------------
@@ -991,7 +1112,7 @@ class VideoDetailRepositoryUnitTest {
             dmMask = null,
             subtitle = null,
             playerIcon = null,
-            viewPoints = kotlinx.serialization.json.JsonArray(emptyList()),
+            viewPoints = emptyList(),
             isUgcPayPreview = false,
             previewToast = "",
             pcdnLoader = null,

@@ -3,11 +3,15 @@ package dev.frost819.newbv.biliapi.repositories
 import bilibili.app.view.v1.ViewGrpcKt
 import bilibili.app.view.v1.viewReq
 import dev.frost819.newbv.biliapi.entity.ApiType
+import dev.frost819.newbv.biliapi.entity.video.VideoAiSummary
 import dev.frost819.newbv.biliapi.entity.video.VideoDetail
 import dev.frost819.newbv.biliapi.entity.video.VideoPage
+import dev.frost819.newbv.biliapi.entity.video.VideoViewPoint
 import dev.frost819.newbv.biliapi.entity.video.season.SeasonDetail
+import dev.frost819.newbv.biliapi.entity.video.season.SkipRanges
 import dev.frost819.newbv.biliapi.grpc.utils.handleGrpcException
 import dev.frost819.newbv.biliapi.http.BiliHttpApi
+import dev.frost819.newbv.biliapi.http.entity.season.parseSkipRanges
 import dev.frost819.newbv.biliapi.http.util.BiliAppConf
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -80,7 +84,8 @@ class VideoDetailRepository(
                             }.getOrDefault(false)
                         }
 
-                    val historyAndPlayerIcon =
+                    // 播放器信息与历史进度出自同一个接口：分段看点（章节）也一并带回来
+                    val playerInfo =
                         async {
                             runCatching {
                                 val videoModeInfo =
@@ -94,9 +99,9 @@ class VideoDetailRepository(
                                         progress = videoModeInfo.lastPlayTime / 1000,
                                         lastPlayedCid = videoModeInfo.lastPlayCid,
                                     )
-                                history
+                                history to videoModeInfo.viewPoints
                             }.onFailure {
-                            }.getOrDefault(VideoDetail.History(0, 0))
+                            }.getOrDefault(VideoDetail.History(0, 0) to emptyList<VideoViewPoint>())
                         }
 
                     videoDetailWithoutUserActions.await().let { detail ->
@@ -106,10 +111,11 @@ class VideoDetailRepository(
                                 like = isLiked.await(),
                                 coin = isCoined.await(),
                             )
-                        val newHistory = historyAndPlayerIcon.await()
+                        val (newHistory, viewPoints) = playerInfo.await()
                         detail.copy(
                             userActions = newUserActions,
                             history = newHistory,
+                            viewPoints = viewPoints,
                         )
                     }
                 }
@@ -317,4 +323,60 @@ class VideoDetailRepository(
             }
         }
     }
+
+    /**
+     * 获取番剧分集的片头 / 片尾时间范围，供播放器跳过。
+     *
+     * 走 Web 接口（App 接口没有对应字段），需要登录；未登录、接口报错或没有可跳过的内容时返回 [SkipRanges.EMPTY]。
+     * 只影响「跳过片头片尾」这一个功能，任何失败都不该影响播放。
+     *
+     * @param epid 分集 ID
+     * @param seasonId 番剧 season ID，可选；带上它服务端按整季返回
+     * @return 片头 / 片尾范围
+     * @throws kotlinx.coroutines.CancellationException 协程被取消时原样抛出
+     */
+    suspend fun getPgcSkipRanges(
+        epid: Int,
+        seasonId: Int? = null,
+    ): SkipRanges =
+        try {
+            withContext(Dispatchers.IO) {
+                val response = BiliHttpApi.getPgcSeasonUserStatus(seasonId = seasonId, epId = epid)
+                parseSkipRanges(response.takeIf { it.code == 0 }?.data?.progress)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            SkipRanges.EMPTY
+        }
+
+    /**
+     * 获取视频的 AI 总结。
+     *
+     * 只有 Web 接口，且必须登录（未登录接口返回 -101）。不支持 AI 摘要、没有摘要、请求出错都返回 null：
+     * 它只喂播放器里的一个面板，任何失败都不该冒泡。
+     *
+     * @param aid 稿件 avid
+     * @param bvid 稿件 bvid，可选；web 端两个都带，能带上就带
+     * @param cid 视频 CID
+     * @param upMid UP 主 mid，可选
+     * @return AI 总结；没有或取不到时为 null
+     * @throws kotlinx.coroutines.CancellationException 协程被取消时原样抛出
+     */
+    suspend fun getAiSummary(
+        aid: Long,
+        cid: Long,
+        bvid: String? = null,
+        upMid: Long? = null,
+    ): VideoAiSummary? =
+        try {
+            withContext(Dispatchers.IO) {
+                val response = BiliHttpApi.getVideoAiSummary(aid = aid, bvid = bvid, cid = cid, upMid = upMid)
+                response.takeIf { it.code == 0 }?.data?.toSummary()
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            null
+        }
 }

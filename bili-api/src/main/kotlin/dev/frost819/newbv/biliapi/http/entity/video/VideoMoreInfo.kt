@@ -1,5 +1,6 @@
 package dev.frost819.newbv.biliapi.http.entity.video
 
+import dev.frost819.newbv.biliapi.entity.video.VideoViewPoint
 import dev.frost819.newbv.biliapi.http.entity.user.LevelInfo
 import dev.frost819.newbv.biliapi.http.entity.user.Vip
 import kotlinx.serialization.SerialName
@@ -35,7 +36,7 @@ import kotlinx.serialization.json.JsonArray
  * @param dmMask
  * @param subtitle
  * @param playerIcon
- * @param viewPoints
+ * @param viewPoints 视频分段看点（章节）
  * @param isUgcPayPreview
  * @param previewToast
  * @param pcdnLoader
@@ -94,8 +95,9 @@ data class VideoMoreInfo(
     val subtitle: Subtitle? = null,
     @SerialName("player_icon")
     val playerIcon: PlayerIcon? = null,
+    /** 视频分段看点（章节），见 [VideoViewPoint]；接口未下发时为空列表。 */
     @SerialName("view_points")
-    val viewPoints: JsonArray,
+    val viewPoints: List<VideoViewPoint> = emptyList(),
     @SerialName("is_ugc_pay_preview")
     val isUgcPayPreview: Boolean,
     @SerialName("preview_toast")

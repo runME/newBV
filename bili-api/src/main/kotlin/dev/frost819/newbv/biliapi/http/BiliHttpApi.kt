@@ -33,6 +33,7 @@ import dev.frost819.newbv.biliapi.http.entity.search.WebSearchSquareData
 import dev.frost819.newbv.biliapi.http.entity.season.AppSeasonData
 import dev.frost819.newbv.biliapi.http.entity.season.FollowingSeasonAppData
 import dev.frost819.newbv.biliapi.http.entity.season.FollowingSeasonWebData
+import dev.frost819.newbv.biliapi.http.entity.season.PgcSeasonUserStatusResponse
 import dev.frost819.newbv.biliapi.http.entity.season.SeasonFollowData
 import dev.frost819.newbv.biliapi.http.entity.season.WebSeasonData
 import dev.frost819.newbv.biliapi.http.entity.toview.ToViewData
@@ -68,6 +69,7 @@ import dev.frost819.newbv.biliapi.http.entity.video.TagDetail
 import dev.frost819.newbv.biliapi.http.entity.video.TagTopVideosResponse
 import dev.frost819.newbv.biliapi.http.entity.video.Timeline
 import dev.frost819.newbv.biliapi.http.entity.video.TimelineAppData
+import dev.frost819.newbv.biliapi.http.entity.video.VideoAiSummaryResponse
 import dev.frost819.newbv.biliapi.http.entity.video.VideoDetail
 import dev.frost819.newbv.biliapi.http.entity.video.VideoInfo
 import dev.frost819.newbv.biliapi.http.entity.video.VideoMoreInfo
@@ -581,7 +583,8 @@ object BiliHttpApi {
             val danmakuNode = danmakuNodes.item(i)
             val p = danmakuNode.attributes.item(0).textContent
             val text = danmakuNode.textContent
-            data.add(DanmakuData.fromString(p, text))
+            // 单条坏弹幕跳过，不让整段解析失败
+            DanmakuData.fromString(p, text)?.let(data::add)
         }
 
         return DanmakuResponse(chatServer, chatId, maxLimit, state, realName, source, data)
@@ -665,6 +668,38 @@ object BiliHttpApi {
             .body<BiliResponse<DanmakuFilterRuleData>>()
             .getResponseData()
             .rule
+
+    /**
+     * 添加一条账号云端弹幕屏蔽规则（规则备份导入时用）。
+     *
+     * 端点：POST /x/dm/filter/user/add。鉴权：SESSDATA Cookie + csrf（bili_jct）。
+     * `type` 与 [getDanmakuFilterRules] 一致：0=关键词、1=正则、2=用户。
+     *
+     * @param type 规则类型
+     * @param filter 规则内容：关键词 / 正则表达式 / 用户 UID 的 crc32 hex
+     * @param csrf 即 bili_jct
+     * @return (是否成功, 服务端消息)
+     */
+    suspend fun addDanmakuFilterRule(
+        type: Int,
+        filter: String,
+        csrf: String,
+    ): Pair<Boolean, String> {
+        val response =
+            client
+                .post("/x/dm/filter/user/add") {
+                    setBody(
+                        FormDataContent(
+                            Parameters.build {
+                                append("type", "$type")
+                                append("filter", filter)
+                                append("csrf", csrf)
+                            },
+                        ),
+                    )
+                }.body<BiliResponseWithoutData>()
+        return Pair(response.code == 0, response.message)
+    }
 
     /**
      * 获取动态列表
@@ -1150,6 +1185,31 @@ object BiliHttpApi {
             }.body()
 
     /**
+     * 获取视频的 AI 总结。
+     *
+     * 对应文档：docs/video/summary.md。路径里没有 `wbi` 但要 WBI 签名（[encApiSign] 拦截器里单独列了这个路径），
+     * 且必须带登录 Cookie，未登录返回 -101。
+     *
+     * @param aid 稿件 avid，与 [bvid] 至少给一个；web 端两个都带
+     * @param bvid 稿件 bvid，与 [aid] 至少给一个
+     * @param cid 视频 CID
+     * @param upMid UP 主 mid，可选
+     */
+    suspend fun getVideoAiSummary(
+        aid: Long? = null,
+        bvid: String? = null,
+        cid: Long,
+        upMid: Long? = null,
+    ): BiliResponse<VideoAiSummaryResponse> =
+        client
+            .get("/x/web-interface/view/conclusion/get") {
+                parameter("cid", cid)
+                aid?.let { parameter("aid", it) }
+                bvid?.takeIf { it.isNotBlank() }?.let { parameter("bvid", it) }
+                upMid?.takeIf { it > 0 }?.let { parameter("up_mid", it) }
+            }.body()
+
+    /**
      * 获取视频同时观看人数（在线人数）。
      *
      * 对应文档：docs/bilibili-API-collect-master/docs/video/online.md
@@ -1548,6 +1608,26 @@ object BiliHttpApi {
     ): BiliResponse<WebSeasonData> =
         client
             .get("/pgc/view/web/season") {
+                require(seasonId != null || epId != null) { "seasonId and epId cannot be null at the same time" }
+                seasonId?.let { parameter("season_id", it) }
+                epId?.let { parameter("ep_id", it) }
+                header("referer", "https://www.bilibili.com")
+            }.body()
+
+    /**
+     * 获取当前用户对某部剧的观看状态 (Web)，其中按分集下发片头 / 片尾的时间范围。
+     *
+     * 对应网页播放器「跳过片头 / 片尾」的数据来源。鉴权：Cookie(SESSDATA)，未登录时 `progress` 为空。
+     *
+     * @param seasonId 番剧 season ID，与 [epId] 至少提供一个
+     * @param epId 分集 ID，与 [seasonId] 至少提供一个；按分集下发的范围以它为准
+     */
+    suspend fun getPgcSeasonUserStatus(
+        seasonId: Int? = null,
+        epId: Int? = null,
+    ): BiliResponse<PgcSeasonUserStatusResponse> =
+        client
+            .get("/pgc/view/web/season/user/status") {
                 require(seasonId != null || epId != null) { "seasonId and epId cannot be null at the same time" }
                 seasonId?.let { parameter("season_id", it) }
                 epId?.let { parameter("ep_id", it) }

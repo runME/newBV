@@ -41,23 +41,38 @@ data class DanmakuData(
     val aiFlagScore: Int = 0,
 ) {
     companion object {
+        private const val XML_ATTRIBUTE_COUNT = 9
+
+        /**
+         * 从旧版 XML 弹幕接口的 `p` 属性解析：`时间,模式,字号,颜色,时间戳,弹幕池,用户哈希,dmid,权重`。
+         *
+         * 服务端给出缺字段、非数字的 `p` 时返回 null，不抛异常：一条坏弹幕不该让整个解析崩掉，
+         * 调用方用 `mapNotNull` 收集（fuzz 用例见 `DanmakuSegFuzzTest`）。
+         *
+         * @param p `<d p="…">` 的属性值
+         * @param text 弹幕正文
+         * @return 解析成功的数据；格式不对时为 null
+         */
         fun fromString(
             p: String,
             text: String,
-        ): DanmakuData {
+        ): DanmakuData? {
             val data = p.split(",")
-            return DanmakuData(
-                time = data[0].toFloat(),
-                type = data[1].toInt(),
-                size = data[2].toInt(),
-                color = data[3].toInt(),
-                timestamp = data[4].toInt(),
-                pool = data[5].toInt(),
-                midHash = data[6],
-                dmid = data[7].toLong(),
-                level = data[8].toInt(),
-                text = text,
-            )
+            if (data.size < XML_ATTRIBUTE_COUNT) return null
+            return runCatching {
+                DanmakuData(
+                    time = data[0].toFloat(),
+                    type = data[1].toInt(),
+                    size = data[2].toInt(),
+                    color = data[3].toInt(),
+                    timestamp = data[4].toInt(),
+                    pool = data[5].toInt(),
+                    midHash = data[6],
+                    dmid = data[7].toLong(),
+                    level = data[8].toInt(),
+                    text = text,
+                )
+            }.getOrNull()
         }
 
         /**
