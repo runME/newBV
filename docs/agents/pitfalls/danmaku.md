@@ -66,3 +66,11 @@
 #### 11.13.7 Web 分段的下载与解析在 IO 线程
 
 `VideoPlayRepository.getDanmakuSegment` 的 Web 分支原先直接在调用方线程上下载并解析 protobuf，而调用方是 `viewModelScope`（主线程），一段弹幕多的有上万条。现在与 App 分支一样包在 `withContext(Dispatchers.IO)` 里；过滤与转换另在 `DanmakuViewModel.filterDispatcher` 上做。
+
+#### 11.13.8 高能进度条：热力按分段累加，开启后台补全
+
+- `DanmakuHeatmap`（240 个桶的归一化密度 + 跨度 `spanMs`）由 `DanmakuHeatmapBuilder` 在每个分段到达时登记「每秒计数」（`histogramOf`），随时可出图：只有前几段时热力先覆盖那一段
+- 计数用的是**过滤前的原始弹幕**（`recordHeatmap` 在 `fetchSegmentWithRetry` 里拿原始数据）：高级弹幕、被规则屏蔽的弹幕都是「有人在这里发弹幕」，引擎渲不渲染是另一回事
+- 跨度按 `dm/view` 元数据算：分段大小 × 分段总数；总数未知时按最后一个有数据的分段估
+- **开启后有额外请求**：渲染只加载当前分段附近的两段，热力要整集的，`startHeatmapPrefetch` 在 1.5s 后串行把剩下的分段取一遍（每段间隔 500ms，最多 60 段；总数未知时遇到第一个空分段就停），正在加载的分段不重复请求。`Prefs.danmakuHeatmapEnabled` 默认开，`Prefs` 的 KDoc 里写明了这一点；切视频 / `release` 时取消
+- 进度条 `VideoProgressSeek` 画三样：章节刻度、片头片尾的暗色带、热力条（`BVColors.PlayerSeekHeat`）；热力跨度比视频略长时按 `spanMs / duration` 换算横向位置

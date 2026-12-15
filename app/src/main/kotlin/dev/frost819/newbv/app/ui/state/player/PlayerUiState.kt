@@ -6,6 +6,8 @@ import dev.frost819.newbv.app.ui.component.videocard.VideoCardData
 import dev.frost819.newbv.biliapi.entity.danmaku.DanmakuMask
 import dev.frost819.newbv.biliapi.entity.video.Subtitle
 import dev.frost819.newbv.biliapi.entity.video.VideoShot
+import dev.frost819.newbv.biliapi.entity.video.VideoViewPoint
+import dev.frost819.newbv.biliapi.entity.video.season.SkipRanges
 import dev.frost819.newbv.bilisubtitle.entity.SubtitleItem
 import dev.frost819.newbv.danmaku.config.DanmakuState
 import dev.frost819.newbv.data.datastore.Audio
@@ -68,6 +70,10 @@ data class PlayerUiState(
     // 列表
     val videoList: List<VideoListItem> = emptyList(),
     val relatedVideos: List<VideoCardData> = emptyList(),
+    /** 视频分段看点（章节）：进度条上画刻度、信息栏显示当前章节名；只有 Web 接口下发。 */
+    val viewPoints: List<VideoViewPoint> = emptyList(),
+    /** 番剧本集的片头 / 片尾范围（分段与跳过）：进入范围时自动跳过，判定见 `SkipRangesPolicy`。 */
+    val skipRanges: SkipRanges = SkipRanges.EMPTY,
 ) {
     /**
      * 是否为番剧（PGC）播放内容。

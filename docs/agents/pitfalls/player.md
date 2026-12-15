@@ -1,6 +1,6 @@
 # 踩坑：播放器与直播
 
-> 本文是 [AGENTS.md](../../../AGENTS.md) 的分册：§11.10 播放器多 ViewModel 协调与切集时序、§11.12 直播播放器与弹幕 WebSocket、§11.16 Media3 视频效果。章节号与拆分前一致，其余章节见根文件和 `docs/agents/` 下的其他分册；正文里写的「§x.y」都按原章节号引用。
+> 本文是 [AGENTS.md](../../../AGENTS.md) 的分册：§11.10 播放器多 ViewModel 协调与切集时序、§11.12 直播播放器与弹幕 WebSocket、§11.16 Media3 视频效果、§11.19 跳过片头 / 片尾、定时关闭、长按倍速、AI 总结。章节号与拆分前一致，其余章节见根文件和 `docs/agents/` 下的其他分册；正文里写的「§x.y」都按原章节号引用。
 
 ---
 
@@ -375,3 +375,41 @@ wsClient.newWebSocket(request, listener)
 - `setVideoEffects` 至少要在 `prepare()` 之前调用过一次。规格未知时先下发「只锐化」，拿到规格后再改（之后可以在播放中改）
 - 最后一个效果的输出会被按宽高比缩放进显示区域，差 1 像素也要多一次重采样。显示区域常是奇数（854×480 的视频在 1080P 屏上是 1920×1079），所以输出取最近的整像素、不强制取偶，相差不超过 2 像素就直接对齐
 - 丢帧回调按累计数量攒批（每 50 帧一次），`elapsedMs` 是从起播或上一次回调算起的窗口时长。判断「GPU 跟不上」要看密度（每秒丢几帧），不能数次数
+
+---
+
+### 11.19 自动跳过片头 / 片尾、定时关闭、长按倍速
+
+三个都是「小改动、确定收益」的播放器功能，接线上的约定记在这里。
+
+#### 11.19.1 跳过片头 / 片尾：范围从 `pgc/view/web/season/user/status` 来，判定在 `SkipRangesPolicy`
+
+- `view_points`（Web `/x/player/wbi/v2`）只是章节标记，不是片头片尾范围；App 端 gRPC 的 `ViewReply` 里没有它。现在 `VideoMoreInfo.viewPoints` 类型化成 `List<VideoViewPoint>`（秒），`VideoDetail.viewPoints` 透传给进度条画章节刻度与章节名（`chapterAt`）
+- 范围由 `BiliHttpApi.getPgcSeasonUserStatus(seasonId, epId)`（`GET /pgc/view/web/season/user/status`）给，`PgcSeasonUserStatusResponse.parseSkipRanges` 宽松解析：`[start, end]` 数组或 `{start, end}` / `{from, to}` 对象都认，秒转毫秒，`hasIntro/hasOutro` 为 false 或 0 时清空对应范围，非法范围丢弃。**接口的真实 JSON 形状没有凭证验证过**（`local.properties` 里没有测试账号），解析失败一律退到空范围、不跳
+- `VideoInfoRepository.getPgcSkipRanges` 5 秒超时、任何失败返回 `SkipRanges.EMPTY`；只有 Web 接口有它，App 端一律不跳
+- 判定在 `SkipRangesPolicy.evaluate`（纯函数，有单测）：位置落在半开区间 `[startMs, endMs)` 内就跳到区间末尾；`skipIntro`/`skipOutro` 两个偏好各管一段，默认都开
+- **「本集已跳过」标记归属 `(epid, seasonId)`**（`skipFlagsFor`）：换集才清，同一集重取范围不清。用户自己拖进片头/片尾（`seekToTime`/`backToStart` → `suppressSkipAt`）只压制落点所在的那一段，并且要把标记归属到当前这一集——否则重取范围时会被当成换集清掉（回归测试 `skip flags survive reloading the ranges of the same episode`）
+- 自动跳转由进度轮询驱动（`updateSeekerState` → `evaluateSkipRanges`），任何改变位置的路径（断点续播、换线重播）都会经过它；跳转前 `expectSeekRebuffer()`，别让紧随其后的缓冲被算成线路卡顿。跳完 `showShortcutTip("已跳过片头")`
+- 范围迟到（详情比取流晚到）时按 `aid/epid/seasonId` 核对，换了视频就直接丢弃
+
+#### 11.19.2 定时关闭：墙钟计时、档位即默认值、「播完本集」压过连播
+
+- `SleepTimerOption`（`Off`/15/30/60/90 分钟/播完本集）同时是菜单项与设置项：播放器菜单选过的档位写回 `Prefs.sleepTimerMinutes`，下次进播放器按它计时（`init`）
+- 倒计时按**墙钟**（`now()`，可注入）算，不用虚拟时间累加：1Hz 只是发布频率，系统休眠、卡顿后剩余时间仍然对
+- 到点：`playbackWanted` 为 true 就暂停并提示「定时关闭时间到，已暂停播放」，否则只提示；不能看 `isPlaying`（缓冲期间它恒为 false，§11.10.11）
+- 「播完本集」置 `stopAfterCurrentEpisode`，`onPlaybackEnded` 里优先于循环/自动连播，提示「定时关闭：本集播放结束，不再连播」
+- 菜单里正在倒计时的档位显示剩余时间（`sleepTimerLabel`，向上取整到秒），控制器顶部有 `SleepTimerBadge`
+
+#### 11.19.3 长按倍速 = 当前倍速 × 2，只有菜单选的档位才记住
+
+- 长按走 `VideoPlayerController.longPressSpeed(current)`：`(current * 2).coerceIn(1f, 4f)`，松手回到原速；与固定切到 2x 相比，看着 1.25x 的人长按得到 2.5x
+- `PlayerViewModel.selectPlaySpeed(speed, persist)` 只有预设档位（`PlaySpeed` 枚举里有）才写 `Prefs.defaultPlaySpeed`，长按的临时倍速不记
+
+#### 11.19.4 AI 总结：B 站 `conclusion/get`，面板按需请求
+
+- 接口 `GET /x/web-interface/view/conclusion/get`（bvid/aid、cid、up_mid）**路径里没有 `wbi` 但要 WBI 签名**，还必须带登录 Cookie（未登录 -101）。签名靠 `ApiSign.kt` 的 `encApiSign` 拦截器按路径判断，这类接口要单独列进它的 `isWbiRequest`，否则不会签
+- 响应 `data.code`：-1 不支持、0 有摘要、1 无摘要；`code == 1` 且 `stid == 0` 是刚排进总结队列。`model_result` **经常是一段 JSON 字符串而不是对象**（web 端自己再 parse），`VideoAiSummaryResponse.toSummary` 两种都认，空摘要、坏结构一律落到 null
+- `VideoDetailRepository.getAiSummary` 任何失败返回 null；`AiSummaryViewModel` 只在设置菜单的导航焦点落到「AI 总结」时才请求（`onNavItemFocused`），同一视频只请求一次，刷新 / 重试走 `refresh`，换视频 `reset`；请求用 `LatestRequest`，迟到结果按代次丢弃
+- **未登录在 ViewModel 里就拦住**：`load`/`refresh` 先看 `Prefs.isLogin`，没登录不请求（未登录接口回 -101，`getAiSummary` 会把它吞成 null，面板就会错说「这个视频暂无 AI 总结」），直接置 `AiSummaryUiState(loginRequired = true)`，面板据此提示「AI 总结需要登录后才能查看」、不给「重试」；登录后再按「重新获取」走正常请求，`start` 要把 `loginRequired` 清掉。别再从 Composable 里读 `Prefs.isLogin` 另传一个布尔进来（曾是这样，和状态里的对不上）
+- 面板 `AiSummaryMenuList` 比普通值面板宽（440dp），正文用 `ScrollableText`（超出一屏才可聚焦），提纲每行「时间 标题」选中即跳；跳转走 `onGoTime` + `closeAllControllers()`，不用进度条那套 1 秒倒计时
+- 真机验证过（UGOOS AM6，已登录）：有总结的视频正文 + 提纲都出来、选中提纲跳到对应位置并收起菜单；短测试视频（`test.video.aid`）接口就是没有总结，「暂无」是真实结果，不是请求失败

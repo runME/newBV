@@ -29,6 +29,7 @@ import dev.frost819.newbv.data.datastore.Audio
 import dev.frost819.newbv.data.datastore.PlaySpeed
 import dev.frost819.newbv.data.datastore.Prefs
 import dev.frost819.newbv.data.datastore.Resolution
+import dev.frost819.newbv.data.datastore.SleepTimerOption
 import dev.frost819.newbv.data.datastore.VideoCodec
 import dev.frost819.newbv.data.datastore.VideoEnhanceMode
 
@@ -54,6 +55,10 @@ fun AudioVideoSetting(modifier: Modifier = Modifier) {
     var selectedAudioCodec by remember { mutableStateOf(Prefs.defaultAudio) }
     var selectedPlaySpeed by remember { mutableStateOf(Prefs.defaultPlaySpeed) }
     var selectedActionAfterPlay by remember { mutableStateOf(Prefs.actionAfterPlay) }
+    var skipIntro by remember { mutableStateOf(Prefs.skipIntro) }
+    var skipOutro by remember { mutableStateOf(Prefs.skipOutro) }
+    var sleepTimer by remember { mutableStateOf(SleepTimerOption.fromMinutes(Prefs.sleepTimerMinutes)) }
+    var showSleepTimerDialog by remember { mutableStateOf(false) }
     var playerCustomShortcuts by remember { mutableStateOf(PlayerCustomShortcutsStore.get()) }
 
     var enableSoftwareVideoDecoder by remember { mutableStateOf(Prefs.enableSoftwareVideoDecoder) }
@@ -111,6 +116,29 @@ fun AudioVideoSetting(modifier: Modifier = Modifier) {
             title = "播放结束动作",
             supportText = "当前：${selectedActionAfterPlay.displayName}",
             onClick = { showActionAfterPlayDialog = true },
+        )
+        SettingListItem(
+            title = "定时关闭",
+            supportText = "当前：${sleepTimer.displayName}。打开播放器时按它计时，到点暂停播放；播放器的设置菜单里也能随时改",
+            onClick = { showSleepTimerDialog = true },
+        )
+        SettingSwitchListItem(
+            title = "跳过番剧片头",
+            supportText = "播到片头时自动跳到片头结束；自己拖回去看的话本集不再跳",
+            checked = skipIntro,
+            onCheckedChange = {
+                skipIntro = it
+                Prefs.skipIntro = it
+            },
+        )
+        SettingSwitchListItem(
+            title = "跳过番剧片尾",
+            supportText = "播到片尾时自动跳到片尾结束（通常是连播下一集）",
+            checked = skipOutro,
+            onCheckedChange = {
+                skipOutro = it
+                Prefs.skipOutro = it
+            },
         )
         SettingListItem(
             title = "自定义播放快捷键",
@@ -220,6 +248,19 @@ fun AudioVideoSetting(modifier: Modifier = Modifier) {
             onSelect = {
                 Prefs.actionAfterPlay = it
                 selectedActionAfterPlay = it
+            },
+            getDisplayName = { it.displayName },
+        )
+    }
+
+    if (showSleepTimerDialog) {
+        OptionDialog(
+            options = SleepTimerOption.entries.toTypedArray(),
+            selectedOption = sleepTimer,
+            onDismiss = { showSleepTimerDialog = false },
+            onSelect = {
+                Prefs.sleepTimerMinutes = it.minutes
+                sleepTimer = it
             },
             getDisplayName = { it.displayName },
         )

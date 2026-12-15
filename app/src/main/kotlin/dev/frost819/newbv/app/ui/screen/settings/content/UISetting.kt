@@ -52,7 +52,7 @@ import kotlin.math.roundToInt
 /**
  * 界面设置页。
  *
- * 启动页/首页 Tab/个人页 Tab/显示视频详情/常显进度条/楼中楼预览/Density/主题模式。
+ * 启动页/首页 Tab/个人页 Tab/显示视频详情/常显进度条/弹幕热力条/楼中楼预览/Density/主题模式。
  */
 @Composable
 fun UISetting(modifier: Modifier = Modifier) {
@@ -67,6 +67,7 @@ fun UISetting(modifier: Modifier = Modifier) {
 
     var showVideoInfo by remember { mutableStateOf(Prefs.showVideoInfo) }
     var showPersistentSeek by remember { mutableStateOf(Prefs.showPersistentSeek) }
+    var danmakuHeatmapEnabled by remember { mutableStateOf(Prefs.danmakuHeatmapEnabled) }
     var showCommentReplyPreview by remember { mutableStateOf(Prefs.showCommentReplyPreview) }
     var selectedLeftNavItem by remember { mutableStateOf(Prefs.homeLeftNavItem) }
     var selectedFirstHomeTopNavItem by remember { mutableStateOf(Prefs.firstHomeTopNavItem) }
@@ -138,6 +139,17 @@ fun UISetting(modifier: Modifier = Modifier) {
                         onCheckedChange = {
                             showPersistentSeek = it
                             Prefs.showPersistentSeek = it
+                        },
+                    )
+                }
+                item {
+                    SettingSwitchListItem(
+                        title = "弹幕热力条",
+                        supportText = "进度条上方按每秒弹幕数画高能分布；开着时会在后台把整段弹幕都取一遍",
+                        checked = danmakuHeatmapEnabled,
+                        onCheckedChange = {
+                            danmakuHeatmapEnabled = it
+                            Prefs.danmakuHeatmapEnabled = it
                         },
                     )
                 }

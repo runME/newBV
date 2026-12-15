@@ -9,12 +9,17 @@ import dev.frost819.newbv.app.data.VideoInfoRepository
 import dev.frost819.newbv.app.data.VideoSharedState
 import dev.frost819.newbv.app.entity.player.VideoAspectRatio
 import dev.frost819.newbv.app.entity.player.VideoListItem
+import dev.frost819.newbv.app.network.cast.CastCommand
+import dev.frost819.newbv.app.network.cast.CastCommandBus
+import dev.frost819.newbv.app.network.cast.CastPlayState
+import dev.frost819.newbv.app.network.cast.CastReport
 import dev.frost819.newbv.app.ui.action.player.MediaProfileSettingAction
 import dev.frost819.newbv.app.ui.state.player.MediaProfileState
 import dev.frost819.newbv.app.ui.state.player.PlayerState
 import dev.frost819.newbv.app.ui.state.player.PlayerUiEffect
 import dev.frost819.newbv.app.ui.state.player.PlayerUiState
 import dev.frost819.newbv.app.ui.state.player.SeekerState
+import dev.frost819.newbv.app.ui.state.player.SleepTimerState
 import dev.frost819.newbv.app.util.FakeAndroidMainDispatcher
 import dev.frost819.newbv.app.util.PlaybackCandidate
 import dev.frost819.newbv.app.util.PlayerConstants
@@ -28,6 +33,9 @@ import dev.frost819.newbv.biliapi.entity.video.Dimension
 import dev.frost819.newbv.biliapi.entity.video.RelatedVideo
 import dev.frost819.newbv.biliapi.entity.video.VideoDetail
 import dev.frost819.newbv.biliapi.entity.video.VideoPage
+import dev.frost819.newbv.biliapi.entity.video.VideoViewPoint
+import dev.frost819.newbv.biliapi.entity.video.season.SkipRange
+import dev.frost819.newbv.biliapi.entity.video.season.SkipRanges
 import dev.frost819.newbv.biliapi.http.entity.video.OneClickTripleAction
 import dev.frost819.newbv.biliapi.repositories.AuthRepository
 import dev.frost819.newbv.biliapi.repositories.CoinRepository
@@ -40,6 +48,7 @@ import dev.frost819.newbv.data.datastore.Audio
 import dev.frost819.newbv.data.datastore.PlaySpeed
 import dev.frost819.newbv.data.datastore.Prefs
 import dev.frost819.newbv.data.datastore.Resolution
+import dev.frost819.newbv.data.datastore.SleepTimerOption
 import dev.frost819.newbv.data.datastore.VideoCodec
 import dev.frost819.newbv.data.datastore.VideoEnhanceMode
 import dev.frost819.newbv.player.AbstractVideoPlayer
@@ -108,6 +117,7 @@ class PlayerViewModelTest {
     private lateinit var favoriteRepository: FavoriteRepository
     private lateinit var oneClickTripleActionRepository: OneClickTripleActionRepository
     private lateinit var cdnSelector: CdnSelector
+    private lateinit var castBus: CastCommandBus
     private lateinit var viewModel: PlayerViewModel
     private lateinit var mockPlayer: AbstractVideoPlayer
 
@@ -139,6 +149,11 @@ class PlayerViewModelTest {
         every { Prefs.autoSelectCdn } returns false
         every { Prefs.videoEnhanceMode } returns VideoEnhanceMode.Off
         every { Prefs.hdrQualityEnabled } returns true
+        every { Prefs.skipIntro } returns true
+        every { Prefs.skipOutro } returns true
+        every { Prefs.sleepTimerMinutes } returns 0
+        every { Prefs.sleepTimerMinutes = any() } answers {}
+        every { Prefs.defaultPlaySpeed = any() } answers {}
 
         mockPlayer = mockk(relaxed = true)
 
@@ -147,6 +162,7 @@ class PlayerViewModelTest {
         every { videoInfoRepository.videoDetail } returns MutableStateFlow(null)
         every { videoInfoRepository.videoSharedState } returns MutableStateFlow(null)
 
+        castBus = CastCommandBus()
         viewModel =
             PlayerViewModel(
                 videoPlayRepository = videoPlayRepository,
@@ -159,6 +175,7 @@ class PlayerViewModelTest {
                 favoriteRepository = favoriteRepository,
                 oneClickTripleActionRepository = oneClickTripleActionRepository,
                 cdnSelector = cdnSelector,
+                castCommandBus = castBus,
             )
         // 取流与地址解析默认跑在真实 IO 线程上，测试调度器管不到；换成测试调度器后加载的每一步都由用例推进
         viewModel.ioDispatcher = testDispatcher
@@ -2591,6 +2608,7 @@ class PlayerViewModelTest {
         every { detail.redirectToEp } returns false
         every { detail.epid } returns null
         every { detail.pages } returns pages
+        every { detail.viewPoints } returns emptyList()
         return detail
     }
 
@@ -4979,6 +4997,567 @@ class PlayerViewModelTest {
                 advanceUntilIdle()
 
                 expectNoEvents()
+            }
+        }
+
+    // ── 章节与跳过片头 / 片尾 ─────────────────────────────────
+
+    /** 片头 0–90 秒、片尾 1430–1480 秒，总时长按 10 分钟算。 */
+    private fun introAndOutro() =
+        SkipRanges(
+            intro = SkipRange(startMs = 0L, endMs = 90_000L),
+            outro = SkipRange(startMs = 1_430_000L, endMs = 1_480_000L),
+        )
+
+    private fun chapters() =
+        listOf(
+            VideoViewPoint(type = 2, from = 0f, to = 27f, content = "开场"),
+            VideoViewPoint(type = 2, from = 27f, to = 63f, content = "正片"),
+        )
+
+    /** 播放器报出的位置与时长；进度轮询每 [PlayerConstants.SEEKER_UPDATE_INTERVAL_MS] 读一次。 */
+    private fun playerReports(
+        positionMs: Long,
+        durationMs: Long = 600_000L,
+    ) {
+        every { mockPlayer.currentPosition } returns positionMs
+        every { mockPlayer.duration } returns durationMs
+        every { mockPlayer.bufferedPercentage } returns 0
+    }
+
+    /**
+     * 像真播放器一样记住 seek：跳过片头后再轮询到的位置就是片头结束处。
+     *
+     * @return 当前位置（毫秒），用例可以随时改它来模拟播放推进
+     */
+    private fun playerReportsLive(initialPositionMs: Long): MutableStateFlow<Long> {
+        val position = MutableStateFlow(initialPositionMs)
+        every { mockPlayer.currentPosition } answers { position.value }
+        every { mockPlayer.duration } returns 600_000L
+        every { mockPlayer.bufferedPercentage } returns 0
+        every { mockPlayer.seekTo(any()) } answers { position.value = firstArg() }
+        return position
+    }
+
+    /** 启动进度轮询（onReady）并走过一拍，让 ViewModel 读到播放器位置。 */
+    private fun TestScope.tickSeeker() {
+        getVideoPlayerListener().onReady()
+        advanceTimeBy(PlayerConstants.SEEKER_UPDATE_INTERVAL_MS)
+        runCurrent()
+    }
+
+    /** 再走一拍。 */
+    private fun TestScope.tickSeekerAgain() {
+        advanceTimeBy(PlayerConstants.SEEKER_UPDATE_INTERVAL_MS)
+        runCurrent()
+    }
+
+    @Test
+    fun `loadVideoDetail copies chapters from the detail`() =
+        runPlayerTest {
+            val detail = fakeVideoDetail(cid = 111L)
+            every { detail.viewPoints } returns chapters()
+            every { videoInfoRepository.videoDetail } returns MutableStateFlow(detail)
+            updateUiState { it.copy(aid = 10L) }
+
+            viewModel.loadVideoDetail(aid = 10)
+
+            assertThat(viewModel.uiState.value.viewPoints).isEqualTo(chapters())
+        }
+
+    @Test
+    fun `pgc episode loads skip ranges after the detail reveals its episode id`() =
+        runPlayerTest {
+            currentDetailIs(detailRedirectingToEpisode(epid = 62780))
+            coEvery { videoInfoRepository.getPgcEpisodes(62780, BiliApiType.Web) } returns gourdBrothersEpisodes()
+            coEvery { videoInfoRepository.getPgcSkipRanges(62780, 0) } returns introAndOutro()
+
+            initSession(aid = 10, cid = 111L)
+            viewModel.loadVideoDetail(aid = 10)
+            runCurrent()
+
+            assertThat(viewModel.uiState.value.skipRanges).isEqualTo(introAndOutro())
+        }
+
+    @Test
+    fun `skip ranges that arrive after switching to another video are discarded`() =
+        runPlayerTest {
+            currentDetailIs(detailRedirectingToEpisode(epid = 1))
+            val pending = CompletableDeferred<SkipRanges>()
+            coEvery { videoInfoRepository.getPgcSkipRanges(1, 0) } coAnswers { pending.await() }
+            coEvery { videoPlayRepository.getPlayData(any(), any(), any()) } coAnswers {
+                delay(Long.MAX_VALUE)
+                error("unreachable")
+            }
+            initSession(aid = 10, cid = 111L)
+            viewModel.loadVideoDetail(aid = 10)
+            runCurrent()
+            coVerify(exactly = 1) { videoInfoRepository.getPgcSkipRanges(1, 0) }
+
+            // 切到一部普通视频：上一集的范围还在路上
+            viewModel.playNewVideo(VideoListItem(aid = 20L, cid = 222L, title = "other"))
+            pending.complete(introAndOutro())
+            runCurrent()
+
+            assertThat(viewModel.uiState.value.skipRanges).isEqualTo(SkipRanges.EMPTY)
+        }
+
+    @Test
+    fun `entering the intro range seeks to its end and tips`() =
+        runPlayerTest {
+            setVideoPlayer(mockPlayer)
+            playerReportsLive(initialPositionMs = 30_000L)
+            updateUiState { it.copy(aid = 100L, cid = 200L, epid = 300, skipRanges = introAndOutro()) }
+
+            tickSeeker()
+
+            verify(exactly = 1) { mockPlayer.seekTo(90_000L) }
+            // 进度条立刻跟到片头结束处，不会先画出片头里的位置
+            assertThat(viewModel.seekerState.value.currentTime).isEqualTo(90_000L)
+            assertThat(viewModel.uiState.value.shortcutTipText).isEqualTo("已跳过片头")
+        }
+
+    @Test
+    fun `the intro is skipped only once per episode`() =
+        runPlayerTest {
+            setVideoPlayer(mockPlayer)
+            // 播放器还没来得及跳过去，下一拍报的仍是片头里的位置
+            playerReports(positionMs = 30_000L)
+            updateUiState { it.copy(aid = 100L, cid = 200L, epid = 300, skipRanges = introAndOutro()) }
+
+            tickSeeker()
+            tickSeekerAgain()
+            tickSeekerAgain()
+
+            verify(exactly = 1) { mockPlayer.seekTo(90_000L) }
+        }
+
+    @Test
+    fun `entering the outro range seeks to its end`() =
+        runPlayerTest {
+            setVideoPlayer(mockPlayer)
+            playerReports(positionMs = 1_450_000L, durationMs = 1_480_000L)
+            updateUiState { it.copy(aid = 100L, cid = 200L, epid = 300, skipRanges = introAndOutro()) }
+
+            tickSeeker()
+
+            verify(exactly = 1) { mockPlayer.seekTo(1_480_000L) }
+            assertThat(viewModel.uiState.value.shortcutTipText).isEqualTo("已跳过片尾")
+        }
+
+    @Test
+    fun `disabling skip intro in settings keeps playing through the intro`() =
+        runPlayerTest {
+            setVideoPlayer(mockPlayer)
+            every { Prefs.skipIntro } returns false
+            playerReports(positionMs = 30_000L)
+            updateUiState { it.copy(aid = 100L, cid = 200L, epid = 300, skipRanges = introAndOutro()) }
+
+            tickSeeker()
+
+            verify(exactly = 0) { mockPlayer.seekTo(any()) }
+            assertThat(viewModel.uiState.value.shortcutTipText).isNull()
+        }
+
+    @Test
+    fun `seeking back into the intro by the user disables the auto skip for this episode`() =
+        runPlayerTest {
+            setVideoPlayer(mockPlayer)
+            playerReports(positionMs = 30_000L)
+            updateUiState { it.copy(aid = 100L, cid = 200L, epid = 300, skipRanges = introAndOutro()) }
+
+            // 观众自己拖回片头里：这是明确的意图
+            viewModel.seekToTime(10_000L)
+            tickSeeker()
+
+            verify(exactly = 1) { mockPlayer.seekTo(10_000L) }
+            verify(exactly = 0) { mockPlayer.seekTo(90_000L) }
+        }
+
+    @Test
+    fun `seeking into the body keeps the outro skip`() =
+        runPlayerTest {
+            setVideoPlayer(mockPlayer)
+            playerReports(positionMs = 1_450_000L, durationMs = 1_480_000L)
+            updateUiState { it.copy(aid = 100L, cid = 200L, epid = 300, skipRanges = introAndOutro()) }
+
+            // 从片尾拖回正文：对片尾没有表达意见，之后播到片尾照样跳
+            viewModel.seekToTime(600_000L)
+            playerReports(positionMs = 600_000L, durationMs = 1_480_000L)
+            tickSeeker()
+            verify(exactly = 0) { mockPlayer.seekTo(1_480_000L) }
+
+            playerReports(positionMs = 1_450_000L, durationMs = 1_480_000L)
+            tickSeekerAgain()
+            verify(exactly = 1) { mockPlayer.seekTo(1_480_000L) }
+        }
+
+    @Test
+    fun `skip flags survive reloading the ranges of the same episode`() =
+        runPlayerTest {
+            setVideoPlayer(mockPlayer)
+            playerReports(positionMs = 30_000L)
+            updateUiState { it.copy(aid = 10L, cid = 111L, epid = 62780, skipRanges = introAndOutro()) }
+            viewModel.seekToTime(10_000L)
+            currentDetailIs(detailRedirectingToEpisode(epid = 62780))
+            coEvery { videoInfoRepository.getPgcSkipRanges(62780, 0) } returns introAndOutro()
+
+            // 同一集的详情又加载了一次（范围重取）：用户刚才的意图不能被重置
+            viewModel.loadVideoDetail(aid = 10)
+            runCurrent()
+            assertThat(viewModel.uiState.value.skipRanges).isEqualTo(introAndOutro())
+            tickSeeker()
+
+            verify(exactly = 1) { mockPlayer.seekTo(10_000L) }
+            verify(exactly = 0) { mockPlayer.seekTo(90_000L) }
+        }
+
+    @Test
+    fun `playNewVideo resets chapters and skip ranges`() =
+        runPlayerTest {
+            coEvery { videoPlayRepository.getPlayData(any(), any(), any()) } coAnswers {
+                delay(Long.MAX_VALUE)
+                error("unreachable")
+            }
+            updateUiState {
+                it.copy(aid = 100L, cid = 200L, epid = 300, viewPoints = chapters(), skipRanges = introAndOutro())
+            }
+
+            viewModel.playNewVideo(VideoListItem(aid = 101L, cid = 201L, title = "next"))
+
+            assertThat(viewModel.uiState.value.viewPoints).isEmpty()
+            assertThat(viewModel.uiState.value.skipRanges).isEqualTo(SkipRanges.EMPTY)
+        }
+
+    // ── 定时关闭 ─────────────────────────────────────────────
+
+    /** 让定时关闭按虚拟时钟计时。 */
+    private fun TestScope.useVirtualClockForSleepTimer() {
+        viewModel.now = { testScheduler.currentTime }
+    }
+
+    @Test
+    fun `countdown publishes the remaining time every second and pauses at expiry`() =
+        runPlayerTest {
+            useVirtualClockForSleepTimer()
+            setVideoPlayer(mockPlayer)
+            wantPlayback()
+
+            viewModel.uiEffect.test {
+                viewModel.setSleepTimer(SleepTimerOption.M15)
+
+                // 档位同时写回设置，作为下次打开播放器的默认值
+                verify { Prefs.sleepTimerMinutes = 15 }
+                assertThat(viewModel.sleepTimer.value)
+                    .isEqualTo(SleepTimerState.Countdown(SleepTimerOption.M15, 900_000L))
+
+                advanceTimeBy(1_000L)
+                runCurrent()
+                assertThat(viewModel.sleepTimer.value)
+                    .isEqualTo(SleepTimerState.Countdown(SleepTimerOption.M15, 899_000L))
+
+                // 走完剩下的时间：到点暂停、提示一句、状态归零
+                advanceTimeBy(899_000L)
+                runCurrent()
+                assertThat(viewModel.sleepTimer.value).isEqualTo(SleepTimerState.Off)
+                verify(exactly = 1) { mockPlayer.pause() }
+                assertThat(expectMostRecentItem())
+                    .isEqualTo(PlayerUiEffect.ShowToast("定时关闭时间到，已暂停播放"))
+            }
+        }
+
+    @Test
+    fun `countdown keeps running while paused and only tips at expiry`() =
+        runPlayerTest {
+            useVirtualClockForSleepTimer()
+            setVideoPlayer(mockPlayer)
+            viewModel.setSleepTimer(SleepTimerOption.M15)
+            advanceTimeBy(600_000L)
+            runCurrent()
+
+            // 暂停中的播放器没有可停的东西：到点不调 pause，只提示
+            advanceTimeBy(300_000L)
+            runCurrent()
+            assertThat(viewModel.sleepTimer.value).isEqualTo(SleepTimerState.Off)
+            verify(exactly = 0) { mockPlayer.pause() }
+        }
+
+    @Test
+    fun `expiry while paused tips without pausing`() =
+        runPlayerTest {
+            useVirtualClockForSleepTimer()
+            setVideoPlayer(mockPlayer)
+
+            viewModel.uiEffect.test {
+                viewModel.setSleepTimer(SleepTimerOption.M30)
+                advanceTimeBy(1_800_000L)
+                runCurrent()
+
+                verify(exactly = 0) { mockPlayer.pause() }
+                assertThat(expectMostRecentItem()).isEqualTo(PlayerUiEffect.ShowToast("定时关闭时间到"))
+                assertThat(viewModel.sleepTimer.value).isEqualTo(SleepTimerState.Off)
+            }
+        }
+
+    @Test
+    fun `turning the timer off cancels a running countdown`() =
+        runPlayerTest {
+            useVirtualClockForSleepTimer()
+            setVideoPlayer(mockPlayer)
+            wantPlayback()
+            viewModel.setSleepTimer(SleepTimerOption.M15)
+            advanceTimeBy(5_000L)
+            runCurrent()
+
+            viewModel.setSleepTimer(SleepTimerOption.OFF)
+            verify { Prefs.sleepTimerMinutes = 0 }
+            assertThat(viewModel.sleepTimer.value).isEqualTo(SleepTimerState.Off)
+
+            advanceTimeBy(20 * 60_000L)
+            runCurrent()
+            verify(exactly = 0) { mockPlayer.pause() }
+        }
+
+    @Test
+    fun `choosing another duration restarts the countdown from full`() =
+        runPlayerTest {
+            useVirtualClockForSleepTimer()
+            setVideoPlayer(mockPlayer)
+            viewModel.setSleepTimer(SleepTimerOption.M15)
+            advanceTimeBy(10 * 60_000L)
+            runCurrent()
+            assertThat(viewModel.sleepTimer.value)
+                .isEqualTo(SleepTimerState.Countdown(SleepTimerOption.M15, 300_000L))
+
+            viewModel.setSleepTimer(SleepTimerOption.M60)
+            assertThat(viewModel.sleepTimer.value)
+                .isEqualTo(SleepTimerState.Countdown(SleepTimerOption.M60, 3_600_000L))
+            verify { Prefs.sleepTimerMinutes = 60 }
+        }
+
+    @Test
+    fun `end of episode stops looping and auto play next`() =
+        runPlayerTest {
+            setVideoPlayer(mockPlayer)
+            every { Prefs.actionAfterPlay } returns ActionAfterPlay.PlayNext
+            updateUiState { it.copy(aid = 100L, cid = 200L, isLooping = true) }
+            viewModel.setSleepTimer(SleepTimerOption.END_OF_EPISODE)
+            assertThat(viewModel.sleepTimer.value).isEqualTo(SleepTimerState.EndOfEpisode)
+            verify { Prefs.sleepTimerMinutes = -1 }
+
+            viewModel.uiEffect.test {
+                viewModel.onPlaybackEnded()
+                runCurrent()
+
+                // 循环会 seek 回开头、连播会起倒计时：两者都不该发生
+                verify(exactly = 0) { mockPlayer.seekTo(any()) }
+                assertThat(viewModel.uiState.value.showSkipToNextEp).isFalse()
+                assertThat(viewModel.sleepTimer.value).isEqualTo(SleepTimerState.Off)
+                assertThat(expectMostRecentItem()).isEqualTo(PlayerUiEffect.ShowToast("定时关闭：本集播放结束，不再连播"))
+            }
+        }
+
+    @Test
+    fun `end of episode applies once`() =
+        runPlayerTest {
+            setVideoPlayer(mockPlayer)
+            every { Prefs.actionAfterPlay } returns ActionAfterPlay.Exit
+            viewModel.setSleepTimer(SleepTimerOption.END_OF_EPISODE)
+
+            viewModel.uiEffect.test {
+                viewModel.onPlaybackEnded()
+                runCurrent()
+                expectMostRecentItem()
+
+                // 第二次播完是普通结束：按「播放结束动作」退出
+                viewModel.onPlaybackEnded()
+                runCurrent()
+                assertThat(expectMostRecentItem()).isEqualTo(PlayerUiEffect.FinishActivity)
+            }
+        }
+
+    @Test
+    fun `init starts the timer saved in settings`() {
+        every { Prefs.sleepTimerMinutes } returns 30
+
+        viewModel.init(
+            aid = 100L,
+            cid = 200L,
+            epid = null,
+            title = "Video",
+            lastPlayed = 0,
+            fromSeason = false,
+            subType = 0,
+            seasonId = 0,
+            authorName = "",
+        )
+
+        val state = viewModel.sleepTimer.value
+        assertThat(state).isInstanceOf(SleepTimerState.Countdown::class.java)
+        assertThat((state as SleepTimerState.Countdown).option).isEqualTo(SleepTimerOption.M30)
+        runCatching { viewModel.viewModelScope.cancel() }
+    }
+
+    @Test
+    fun `init without a saved timer leaves the timer off`() {
+        every { Prefs.sleepTimerMinutes } returns 0
+
+        viewModel.init(
+            aid = 100L,
+            cid = 200L,
+            epid = null,
+            title = "Video",
+            lastPlayed = 0,
+            fromSeason = false,
+            subType = 0,
+            seasonId = 0,
+            authorName = "",
+        )
+
+        assertThat(viewModel.sleepTimer.value).isEqualTo(SleepTimerState.Off)
+        runCatching { viewModel.viewModelScope.cancel() }
+    }
+
+    // ── 倍速记忆 ─────────────────────────────────────────────
+
+    @Test
+    fun `selecting a preset speed in the menu remembers it as the default`() =
+        runPlayerTest {
+            setVideoPlayer(mockPlayer)
+
+            viewModel.selectPlaySpeed(1.5f)
+
+            assertThat(viewModel.uiState.value.playSpeed).isEqualTo(1.5f)
+            verify { mockPlayer.speed = 1.5f }
+            verify { Prefs.defaultPlaySpeed = PlaySpeed.X1_5 }
+        }
+
+    @Test
+    fun `a temporary speed such as long press is applied but not remembered`() =
+        runPlayerTest {
+            setVideoPlayer(mockPlayer)
+
+            viewModel.selectPlaySpeed(1.25f)
+            viewModel.selectPlaySpeed(3f)
+
+            assertThat(viewModel.uiState.value.playSpeed).isEqualTo(3f)
+            // 只有预设的 1.25x 被记住；3x 不是档位
+            verify(exactly = 1) { Prefs.defaultPlaySpeed = any() }
+            verify(exactly = 1) { Prefs.defaultPlaySpeed = PlaySpeed.X1_25 }
+        }
+
+    // ── 投屏指令与回报（CastCommandBus）────────────────────────────
+
+    /** 走一遍 init（投屏桥接在那里挂上）并装上播放器。 */
+    private fun TestScope.startPlayerWithCast() {
+        viewModel.init(
+            aid = 100L,
+            cid = 200L,
+            epid = null,
+            title = "Test Video",
+            lastPlayed = 0,
+            fromSeason = false,
+            subType = 0,
+            seasonId = 0,
+            authorName = "TestUP",
+        )
+        setVideoPlayer(mockPlayer)
+        runCurrent()
+    }
+
+    @Test
+    fun `cast pause and resume drive the player like the remote`() =
+        runPlayerTest {
+            startPlayerWithCast()
+
+            castBus.emit(CastCommand.Pause)
+            runCurrent()
+
+            verify(exactly = 1) { mockPlayer.pause() }
+            assertThat(viewModel.wantsPlayback).isFalse()
+
+            castBus.emit(CastCommand.Resume)
+            runCurrent()
+
+            verify(exactly = 1) { mockPlayer.start() }
+            assertThat(viewModel.wantsPlayback).isTrue()
+        }
+
+    @Test
+    fun `cast seek moves to the given seconds`() =
+        runPlayerTest {
+            startPlayerWithCast()
+
+            castBus.emit(CastCommand.Seek(positionSec = 90L))
+            runCurrent()
+
+            verify(exactly = 1) { mockPlayer.seekTo(90_000L) }
+            assertThat(viewModel.seekerState.value.currentTime).isEqualTo(90_000L)
+        }
+
+    @Test
+    fun `cast stop closes the player page and play commands are left to navigation`() =
+        runPlayerTest {
+            startPlayerWithCast()
+
+            viewModel.uiEffect.test {
+                castBus.emit(CastCommand.Stop)
+                runCurrent()
+                assertThat(awaitItem()).isEqualTo(PlayerUiEffect.FinishActivity)
+            }
+
+            castBus.emit(CastCommand.PlayVideo(aid = 1L, cid = 2L, epid = 0))
+            castBus.emit(CastCommand.PlayLive(roomId = 3L))
+            castBus.emit(CastCommand.SetDanmaku(open = true))
+            runCurrent()
+
+            verify(exactly = 0) { mockPlayer.pause() }
+            verify(exactly = 0) { mockPlayer.seekTo(any()) }
+        }
+
+    @Test
+    fun `player state changes are reported to the phone once per change`() =
+        runPlayerTest {
+            castBus.reports.test {
+                startPlayerWithCast()
+                assertThat(awaitItem()).isEqualTo(CastReport.PlayState(CastPlayState.Loading))
+
+                getVideoPlayerListener().onPlay()
+                runCurrent()
+                assertThat(awaitItem()).isEqualTo(CastReport.PlayState(CastPlayState.Playing))
+
+                viewModel.pausePlayback()
+                runCurrent()
+                assertThat(awaitItem()).isEqualTo(CastReport.PlayState(CastPlayState.Paused))
+
+                // 同一个状态不再重复报
+                viewModel.pausePlayback()
+                runCurrent()
+                expectNoEvents()
+            }
+        }
+
+    @Test
+    fun `progress is reported in whole seconds while a phone is listening`() =
+        runPlayerTest {
+            startPlayerWithCast()
+            playerReports(positionMs = 30_400L, durationMs = 600_000L)
+            getVideoPlayerListener().onReady()
+
+            castBus.reports.test {
+                advanceTimeBy(PlayerConstants.SEEKER_UPDATE_INTERVAL_MS)
+                runCurrent()
+                assertThat(awaitItem()).isEqualTo(CastReport.Progress(durationSec = 600L, positionSec = 30L))
+
+                // 同一秒内的下一拍不重复报
+                advanceTimeBy(PlayerConstants.SEEKER_UPDATE_INTERVAL_MS)
+                runCurrent()
+                expectNoEvents()
+
+                playerReports(positionMs = 31_000L, durationMs = 600_000L)
+                advanceTimeBy(PlayerConstants.SEEKER_UPDATE_INTERVAL_MS)
+                runCurrent()
+                assertThat(awaitItem()).isEqualTo(CastReport.Progress(durationSec = 600L, positionSec = 31L))
             }
         }
 }

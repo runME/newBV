@@ -30,6 +30,8 @@ import androidx.tv.material3.Surface
 import androidx.tv.material3.SurfaceDefaults
 import dev.frost819.newbv.app.entity.player.VideoAspectRatio
 import dev.frost819.newbv.app.ui.state.player.PlayerUiState
+import dev.frost819.newbv.app.ui.state.player.SleepTimerState
+import dev.frost819.newbv.app.viewmodel.player.AiSummaryUiState
 import dev.frost819.newbv.app.viewmodel.player.LocalMenuFocusStateData
 import dev.frost819.newbv.app.viewmodel.player.MenuFocusState
 import dev.frost819.newbv.app.viewmodel.player.MenuFocusStateData
@@ -40,6 +42,7 @@ import dev.frost819.newbv.biliapi.entity.video.SubtitleAiType
 import dev.frost819.newbv.biliapi.entity.video.SubtitleType
 import dev.frost819.newbv.data.datastore.Audio
 import dev.frost819.newbv.data.datastore.DanmakuType
+import dev.frost819.newbv.data.datastore.SleepTimerOption
 import dev.frost819.newbv.data.datastore.VideoCodec
 
 /**
@@ -66,6 +69,12 @@ import dev.frost819.newbv.data.datastore.VideoCodec
  * @param onSubtitleSizeChange 字幕大小变化回调
  * @param onSubtitleBackgroundOpacityChange 字幕透明度变化回调
  * @param onSubtitleBottomPadding 字幕间距变化回调
+ * @param sleepTimer 定时关闭的当前状态（倒计时中带剩余时间）
+ * @param onSleepTimerChange 选择定时关闭档位回调
+ * @param aiSummary AI 总结面板的状态
+ * @param onAiSummaryRetry AI 总结重试 / 重新获取
+ * @param onAiSummarySeek 从 AI 总结的提纲跳到某一段（秒）
+ * @param onNavItemFocused 导航项获得焦点：面板随焦点切换，AI 总结在这里按需请求
  */
 @Composable
 @Suppress("LongParameterList")
@@ -73,6 +82,12 @@ fun MenuController(
     modifier: Modifier = Modifier,
     show: Boolean,
     uiState: PlayerUiState,
+    sleepTimer: SleepTimerState = SleepTimerState.Off,
+    onSleepTimerChange: (SleepTimerOption) -> Unit = {},
+    aiSummary: AiSummaryUiState = AiSummaryUiState(),
+    onAiSummaryRetry: () -> Unit = {},
+    onAiSummarySeek: (Long) -> Unit = {},
+    onNavItemFocused: (VideoPlayerMenuNavItem) -> Unit = {},
     onResolutionChange: (Int) -> Unit = {},
     onCodecChange: (VideoCodec) -> Unit = {},
     onAspectRatioChange: (VideoAspectRatio) -> Unit,
@@ -135,6 +150,12 @@ fun MenuController(
                 onSubtitleSizeChange = onSubtitleSizeChange,
                 onSubtitleBackgroundOpacityChange = onSubtitleBackgroundOpacityChange,
                 onSubtitleBottomPadding = onSubtitleBottomPadding,
+                sleepTimer = sleepTimer,
+                onSleepTimerChange = onSleepTimerChange,
+                aiSummary = aiSummary,
+                onAiSummaryRetry = onAiSummaryRetry,
+                onAiSummarySeek = onAiSummarySeek,
+                onNavItemFocused = onNavItemFocused,
             )
         }
     }
@@ -166,6 +187,12 @@ private fun MenuControllerContent(
     onSubtitleSizeChange: (Int) -> Unit,
     onSubtitleBackgroundOpacityChange: (Float) -> Unit,
     onSubtitleBottomPadding: (Int) -> Unit,
+    sleepTimer: SleepTimerState,
+    onSleepTimerChange: (SleepTimerOption) -> Unit,
+    aiSummary: AiSummaryUiState,
+    onAiSummaryRetry: () -> Unit,
+    onAiSummarySeek: (Long) -> Unit,
+    onNavItemFocused: (VideoPlayerMenuNavItem) -> Unit,
 ) {
     var selectedNavItem by remember { mutableStateOf(VideoPlayerMenuNavItem.PlaySpeed) }
     var focusState by remember { mutableStateOf(MenuFocusState.MenuNav) }
@@ -207,6 +234,11 @@ private fun MenuControllerContent(
                     onSubtitleSizeChange = onSubtitleSizeChange,
                     onSubtitleBackgroundOpacityChange = onSubtitleBackgroundOpacityChange,
                     onSubtitleBottomPadding = onSubtitleBottomPadding,
+                    sleepTimer = sleepTimer,
+                    onSleepTimerChange = onSleepTimerChange,
+                    aiSummary = aiSummary,
+                    onAiSummaryRetry = onAiSummaryRetry,
+                    onAiSummarySeek = onAiSummarySeek,
                 )
                 MenuNavList(
                     modifier =
@@ -225,7 +257,10 @@ private fun MenuControllerContent(
                     isFocusing = focusState == MenuFocusState.MenuNav,
                     label = { it.displayName },
                     icon = { it.icon },
-                    onSelectedChanged = { selectedNavItem = it },
+                    onSelectedChanged = {
+                        selectedNavItem = it
+                        onNavItemFocused(it)
+                    },
                 )
             }
         }
@@ -260,6 +295,11 @@ private fun MenuList(
     onSubtitleSizeChange: (Int) -> Unit,
     onSubtitleBackgroundOpacityChange: (Float) -> Unit,
     onSubtitleBottomPadding: (Int) -> Unit,
+    sleepTimer: SleepTimerState,
+    onSleepTimerChange: (SleepTimerOption) -> Unit,
+    aiSummary: AiSummaryUiState,
+    onAiSummaryRetry: () -> Unit,
+    onAiSummarySeek: (Long) -> Unit,
 ) {
     Box(contentAlignment = Alignment.Center) {
         when (selectedNavMenu) {
@@ -321,6 +361,24 @@ private fun MenuList(
                     onDanmakuBlockRepeatEnabledChange = onDanmakuBlockRepeatEnabledChange,
                     onDanmakuBlockByUserFilterEnabledChange = onDanmakuBlockByUserFilterEnabledChange,
                     onDanmakuAiCloudLevelChange = onDanmakuAiCloudLevelChange,
+                    onFocusStateChange = onFocusStateChange,
+                )
+
+            VideoPlayerMenuNavItem.AiSummary ->
+                AiSummaryMenuList(
+                    modifier = Modifier,
+                    state = aiSummary,
+                    onSeek = onAiSummarySeek,
+                    onRetry = onAiSummaryRetry,
+                    onFocusBackToParent = { onFocusStateChange(MenuFocusState.Menu) },
+                )
+
+            VideoPlayerMenuNavItem.SleepTimer ->
+                SleepTimerMenuList(
+                    current = sleepTimer.currentOption,
+                    running = (sleepTimer as? SleepTimerState.Countdown)?.option,
+                    remainingMs = (sleepTimer as? SleepTimerState.Countdown)?.remainingMs,
+                    onSelect = onSleepTimerChange,
                     onFocusStateChange = onFocusStateChange,
                 )
 

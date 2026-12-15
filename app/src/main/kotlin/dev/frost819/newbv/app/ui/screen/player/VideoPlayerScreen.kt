@@ -38,10 +38,13 @@ import dev.frost819.newbv.app.ui.state.player.PlayerState
 import dev.frost819.newbv.app.util.ToastUtils
 import dev.frost819.newbv.app.util.VideoShotImageCache
 import dev.frost819.newbv.app.viewmodel.comment.CommentViewModel
+import dev.frost819.newbv.app.viewmodel.player.AiSummaryViewModel
 import dev.frost819.newbv.app.viewmodel.player.DanmakuViewModel
 import dev.frost819.newbv.app.viewmodel.player.PlayerViewModel
 import dev.frost819.newbv.app.viewmodel.player.SubtitleViewModel
 import dev.frost819.newbv.app.viewmodel.player.VideoListViewModel
+import dev.frost819.newbv.app.viewmodel.player.VideoPlayerMenuNavItem
+import dev.frost819.newbv.app.viewmodel.settings.BlockViewModel
 import dev.frost819.newbv.biliapi.entity.danmaku.DanmakuMaskFrame
 import dev.frost819.newbv.core.log.Loggers
 import dev.frost819.newbv.danmaku.component.DanmakuPlayerCompose
@@ -68,6 +71,8 @@ fun VideoPlayerScreen(
     subtitleViewModel: SubtitleViewModel = hiltViewModel(),
     videoListViewModel: VideoListViewModel = hiltViewModel(),
     commentViewModel: CommentViewModel = hiltViewModel(),
+    aiSummaryViewModel: AiSummaryViewModel = hiltViewModel(),
+    blockViewModel: BlockViewModel = hiltViewModel(),
 ) {
     val logger = Loggers.get("VideoPlayerScreen")
     val context = LocalContext.current
@@ -95,6 +100,16 @@ fun VideoPlayerScreen(
     var resumeAfterInteraction by remember { mutableStateOf(false) }
 
     val videoShotCache by remember(uiState.videoShot) { mutableStateOf(VideoShotImageCache()) }
+
+    // 弹幕热力以 State 透传给进度条叶子节点：分段每加载一段就更新一次，不该重组整个控制层
+    val danmakuHeatmapState = danmakuViewModel.danmakuHeatmap.collectAsState()
+    // 定时关闭的剩余时间每秒更新一次：只在顶部信息栏与定时面板里显示
+    val sleepTimer by playerViewModel.sleepTimer.collectAsState()
+    // AI 总结按需加载：导航焦点落到「AI 总结」上才请求，换视频后清空
+    val aiSummary by aiSummaryViewModel.uiState.collectAsState()
+    // 黑名单：交互弹窗里「屏蔽TA」的按钮状态要跟着变
+    val blockedUsers by blockViewModel.blockedUsers.collectAsState()
+    val blockedMids = remember(blockedUsers) { blockedUsers.mapTo(HashSet()) { it.mid } }
 
     // 打开评论面板：暂停播放与弹幕，并记录关闭后是否需要恢复
     fun openComments() {
@@ -160,6 +175,11 @@ fun VideoPlayerScreen(
             )
         }
 
+    // 屏蔽备份的导入 / 导出结果只提示一句
+    LaunchedEffect(Unit) {
+        blockViewModel.uiEffect.collect { ToastUtils.show(context, it) }
+    }
+
     // UI Effect 收集
     LaunchedEffect(Unit) {
         playerViewModel.uiEffect.collect { effect ->
@@ -196,6 +216,7 @@ fun VideoPlayerScreen(
             danmakuViewModel.loadDanmakuMask()
             subtitleViewModel.clearSubtitle()
             subtitleViewModel.loadSubtitleList(event.aid, event.cid)
+            aiSummaryViewModel.reset()
         }
     }
 
@@ -301,6 +322,16 @@ fun VideoPlayerScreen(
         videoShotCache = videoShotCache,
         uiState = mergedUiState,
         seekerState = seekerState,
+        danmakuHeatmap = danmakuHeatmapState,
+        sleepTimer = sleepTimer,
+        onSleepTimerChange = { option -> playerViewModel.setSleepTimer(option) },
+        aiSummary = aiSummary,
+        onAiSummaryRetry = { aiSummaryViewModel.refresh(uiState.aid, uiState.cid, uiState.authorMid) },
+        onNavItemFocused = { item ->
+            if (item == VideoPlayerMenuNavItem.AiSummary) {
+                aiSummaryViewModel.load(aid = uiState.aid, cid = uiState.cid, upMid = uiState.authorMid)
+            }
+        },
         onPlay = {
             logger.info { "[PLAYBACK] play aid=${uiState.aid}, cid=${uiState.cid}" }
             playerViewModel.togglePlayPause()
@@ -361,6 +392,8 @@ fun VideoPlayerScreen(
             playerViewModel.updatePlaySpeed(speed)
             // 弹幕倍速由 LaunchedEffect(uiState.playSpeed) 统一同步，此处无需直接调用
         },
+        // 菜单里选的倍速要记住：下次打开播放器还是它。手势/快捷键的临时切换不记
+        onPlaySpeedSelected = { speed -> playerViewModel.selectPlaySpeed(speed) },
         onDanmakuSettingChange = { action -> danmakuViewModel.updateDanmakuState(action) },
         onSubtitleChange = { subtitle -> subtitleViewModel.selectSubtitle(subtitle.id) },
         onSubtitleSettingChange = { action -> subtitleViewModel.updateSubtitleState(action) },
@@ -428,6 +461,8 @@ fun VideoPlayerScreen(
             onCoin = { playerViewModel.sendVideoCoin() },
             onFavorite = { playerViewModel.toggleVideoFavorite() },
             onOneClickTriple = { playerViewModel.oneClickTripleAction() },
+            authorBlocked = uiState.authorMid.takeIf { it > 0 }?.let { it in blockedMids },
+            onToggleBlock = { blockViewModel.toggleBlock(mid = uiState.authorMid, name = uiState.authorName) },
             onDismiss = { dismissInteraction() },
             onShortcutAction = { action ->
                 if (action == PlayerCustomShortcutAction.OpenInteraction) {

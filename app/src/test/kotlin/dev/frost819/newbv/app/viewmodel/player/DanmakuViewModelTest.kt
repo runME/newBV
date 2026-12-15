@@ -4,6 +4,9 @@ import com.google.common.truth.Truth.assertThat
 import com.kuaishou.akdanmaku.data.DanmakuItemData
 import com.kuaishou.akdanmaku.ui.DanmakuPlayer
 import dev.frost819.newbv.app.data.danmaku.DanmakuFilterRepository
+import dev.frost819.newbv.app.entity.player.DanmakuHeatmap
+import dev.frost819.newbv.app.network.cast.CastCommand
+import dev.frost819.newbv.app.network.cast.CastCommandBus
 import dev.frost819.newbv.app.ui.action.player.DanmakuSettingAction
 import dev.frost819.newbv.app.ui.state.player.PlayerState
 import dev.frost819.newbv.biliapi.entity.danmaku.DanmakuMeta
@@ -28,6 +31,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runCurrent
@@ -55,6 +59,7 @@ class DanmakuViewModelTest {
     private lateinit var authRepository: AuthRepository
     private lateinit var danmakuFilterRepository: DanmakuFilterRepository
     private lateinit var viewModel: DanmakuViewModel
+    private lateinit var castBus: CastCommandBus
 
     @BeforeEach
     fun setUp() {
@@ -79,6 +84,8 @@ class DanmakuViewModelTest {
         every { Prefs.defaultDanmakuBlockRepeatEnabled } returns false
         every { Prefs.defaultDanmakuBlockByUserFilterEnabled } returns true
         every { Prefs.defaultDanmakuAiCloudLevel } returns 0
+        // 热力补全默认关：只有专门的用例才打开，否则每个用例都会多出一串分段请求
+        every { Prefs.danmakuHeatmapEnabled } returns false
         every { Prefs.defaultDanmakuScale = any() } answers {}
         every { Prefs.defaultDanmakuOpacity = any() } answers {}
         every { Prefs.defaultDanmakuArea = any() } answers {}
@@ -99,7 +106,8 @@ class DanmakuViewModelTest {
         authRepository.mid = 12345L
         danmakuFilterRepository = DanmakuFilterRepository(authRepository = authRepository)
         danmakuFilterRepository.scope = CoroutineScope(testDispatcher + SupervisorJob())
-        viewModel = DanmakuViewModel(videoPlayRepository, danmakuFilterRepository)
+        castBus = CastCommandBus()
+        viewModel = DanmakuViewModel(videoPlayRepository, danmakuFilterRepository, castBus)
         // 分段过滤/合并默认跑在 Dispatchers.Default，测试需换到测试调度器才能被 advanceUntilIdle 驱动
         viewModel.filterDispatcher = testDispatcher
     }
@@ -304,7 +312,7 @@ class DanmakuViewModelTest {
             every { Prefs.defaultDanmakuMask } returns true
             stubDanmakuLoading()
             coEvery { videoPlayRepository.getDanmakuMask(any(), any(), any()) } returns null
-            val enabledViewModel = DanmakuViewModel(videoPlayRepository, danmakuFilterRepository)
+            val enabledViewModel = DanmakuViewModel(videoPlayRepository, danmakuFilterRepository, CastCommandBus())
             enabledViewModel.filterDispatcher = testDispatcher
 
             enabledViewModel.loadDanmaku(aid = 1L, cid = 2L)
@@ -880,5 +888,177 @@ class DanmakuViewModelTest {
             }
             // 彩色弹幕变化需要重组 filter 列表并推配置，但不应重新下载分段
             verify(exactly = 1) { player.updateConfig(any()) }
+        }
+
+    // ── 弹幕热力（高能进度条） ────────────────────────────────
+
+    @Test
+    fun `heatmap stays null and no extra segments are fetched when heatmap is disabled`() =
+        runTest(testDispatcher) {
+            every { Prefs.danmakuHeatmapEnabled } returns false
+            coEvery { videoPlayRepository.getDanmakuMeta(any(), any()) } returns DanmakuMeta(360_000, 4, false, 100)
+            coEvery { videoPlayRepository.getDanmakuSegment(any(), any(), any(), any()) } returns
+                listOf(fakeDanmakuData(1, 10f))
+
+            viewModel.loadDanmaku(aid = 1, cid = 2)
+            advanceUntilIdle()
+
+            assertThat(viewModel.danmakuHeatmap.value).isNull()
+            // 只有渲染用的第 1、2 段
+            coVerify(exactly = 2) { videoPlayRepository.getDanmakuSegment(any(), any(), any(), any()) }
+        }
+
+    @Test
+    fun `heatmap is built from loaded segments using the raw danmaku`() =
+        runTest(testDispatcher) {
+            every { Prefs.danmakuHeatmapEnabled } returns true
+            coEvery { videoPlayRepository.getDanmakuMeta(any(), any()) } returns DanmakuMeta(360_000, 2, false, 100)
+            coEvery { videoPlayRepository.getDanmakuSegment(1, 2, 1, any()) } returns
+                listOf(
+                    fakeDanmakuData(1, 10f),
+                    fakeDanmakuData(2, 10.5f),
+                    // 高级弹幕引擎渲染不了、会被加载级过滤丢掉，但它仍然是这一秒的弹幕
+                    fakeDanmakuData(3, 20f, type = 9),
+                )
+            coEvery { videoPlayRepository.getDanmakuSegment(1, 2, 2, any()) } returns listOf(fakeDanmakuData(4, 5f))
+
+            viewModel.loadDanmaku(aid = 1, cid = 2)
+            advanceUntilIdle()
+
+            val heatmap = viewModel.danmakuHeatmap.value
+            assertThat(heatmap).isNotNull()
+            // 720 秒 / 240 桶 = 3 秒一桶：10 秒与 10.5 秒同桶最热；20 秒的高级弹幕也计入；第 2 段第 5 秒（=365 秒）1 条
+            val bucketMs = 720_000.0 / DanmakuHeatmap.BUCKET_COUNT
+            assertThat(heatmap?.spanMs).isEqualTo(720_000L)
+            assertThat(heatmap?.density?.get((10_000.0 / bucketMs).toInt())).isEqualTo(1f)
+            assertThat(heatmap?.density?.get((20_000.0 / bucketMs).toInt())).isEqualTo(0.5f)
+            assertThat(heatmap?.density?.get(((360_000.0 + 5_000.0) / bucketMs).toInt())).isEqualTo(0.5f)
+            // 两段各请求一次，补全不重复请求已加载的段
+            coVerify(exactly = 1) { videoPlayRepository.getDanmakuSegment(1, 2, 1, any()) }
+            coVerify(exactly = 1) { videoPlayRepository.getDanmakuSegment(1, 2, 2, any()) }
+        }
+
+    @Test
+    fun `heatmap prefetch fetches the remaining segments serially when enabled`() =
+        runTest(testDispatcher) {
+            every { Prefs.danmakuHeatmapEnabled } returns true
+            coEvery { videoPlayRepository.getDanmakuMeta(any(), any()) } returns DanmakuMeta(360_000, 5, false, 100)
+            coEvery { videoPlayRepository.getDanmakuSegment(any(), any(), any(), any()) } returns
+                listOf(fakeDanmakuData(1, 1f))
+
+            viewModel.loadDanmaku(aid = 1, cid = 2)
+            advanceUntilIdle()
+
+            // 1、2 由渲染加载；3、4、5 由补全取，每段一次、不重复
+            for (segment in 1..5) {
+                coVerify(exactly = 1) { videoPlayRepository.getDanmakuSegment(1, 2, segment, any()) }
+            }
+            coVerify(exactly = 5) { videoPlayRepository.getDanmakuSegment(any(), any(), any(), any()) }
+            // 补全先让首段走一会儿（1.5s），之后每段间隔 0.5s：至少要过去这么多虚拟时间
+            assertThat(testScheduler.currentTime).isAtLeast(1_500L + 2 * 500L)
+        }
+
+    @Test
+    fun `heatmap prefetch waits for a segment that is being loaded for rendering`() =
+        runTest(testDispatcher) {
+            every { Prefs.danmakuHeatmapEnabled } returns true
+            coEvery { videoPlayRepository.getDanmakuMeta(any(), any()) } returns DanmakuMeta(360_000, 2, false, 100)
+            // 第 1 段（渲染用）迟迟不回
+            val firstSegment = CompletableDeferred<List<DanmakuData>>()
+            coEvery { videoPlayRepository.getDanmakuSegment(1, 2, 1, any()) } coAnswers { firstSegment.await() }
+            coEvery { videoPlayRepository.getDanmakuSegment(1, 2, 2, any()) } returns listOf(fakeDanmakuData(2, 5f))
+
+            viewModel.loadDanmaku(aid = 1, cid = 2)
+            // 走到补全开始、并等过几轮：补全发现第 1 段在加载中，不能重复请求它
+            advanceTimeBy(1_500L + 3 * 500L)
+            runCurrent()
+
+            coVerify(exactly = 1) { videoPlayRepository.getDanmakuSegment(1, 2, 1, any()) }
+
+            firstSegment.complete(listOf(fakeDanmakuData(1, 1f)))
+            advanceUntilIdle()
+
+            assertThat(viewModel.danmakuHeatmap.value).isNotNull()
+            coVerify(exactly = 1) { videoPlayRepository.getDanmakuSegment(1, 2, 1, any()) }
+        }
+
+    @Test
+    fun `heatmap prefetch stops at the first empty segment when the total is unknown`() =
+        runTest(testDispatcher) {
+            every { Prefs.danmakuHeatmapEnabled } returns true
+            coEvery { videoPlayRepository.getDanmakuMeta(any(), any()) } returns DanmakuMeta(360_000, 0, false, 100)
+            coEvery { videoPlayRepository.getDanmakuSegment(any(), any(), any(), any()) } returns
+                listOf(fakeDanmakuData(1, 1f))
+            // 总数未知：第 4 段是空的，说明到头了
+            coEvery { videoPlayRepository.getDanmakuSegment(1, 2, 4, any()) } returns emptyList()
+
+            viewModel.loadDanmaku(aid = 1, cid = 2)
+            advanceUntilIdle()
+
+            coVerify(exactly = 1) { videoPlayRepository.getDanmakuSegment(1, 2, 4, any()) }
+            coVerify(exactly = 0) { videoPlayRepository.getDanmakuSegment(1, 2, 5, any()) }
+            // 空的那一段不登记，跨度按最后一个有数据的分段算
+            assertThat(viewModel.danmakuHeatmap.value?.spanMs).isEqualTo(3 * 360_000L)
+        }
+
+    @Test
+    fun `clearDanmaku cancels the heatmap prefetch and clears the heatmap`() =
+        runTest(testDispatcher) {
+            every { Prefs.danmakuHeatmapEnabled } returns true
+            coEvery { videoPlayRepository.getDanmakuMeta(any(), any()) } returns DanmakuMeta(360_000, 20, false, 100)
+            coEvery { videoPlayRepository.getDanmakuSegment(any(), any(), any(), any()) } returns
+                listOf(fakeDanmakuData(1, 1f))
+
+            viewModel.loadDanmaku(aid = 1, cid = 2)
+            // 只让首段渲染加载跑完，补全还在最初的等待里
+            runCurrent()
+            assertThat(viewModel.danmakuHeatmap.value).isNotNull()
+
+            viewModel.clearDanmaku()
+            advanceUntilIdle()
+
+            assertThat(viewModel.danmakuHeatmap.value).isNull()
+            coVerify(exactly = 2) { videoPlayRepository.getDanmakuSegment(any(), any(), any(), any()) }
+        }
+
+    @Test
+    fun `switching video discards a prefetch still in flight for the previous video`() =
+        runTest(testDispatcher) {
+            every { Prefs.danmakuHeatmapEnabled } returns true
+            coEvery { videoPlayRepository.getDanmakuMeta(any(), any()) } returns DanmakuMeta(360_000, 3, false, 100)
+            coEvery { videoPlayRepository.getDanmakuSegment(any(), any(), any(), any()) } returns
+                listOf(fakeDanmakuData(1, 1f))
+            every { Prefs.danmakuHeatmapEnabled } returns false
+
+            viewModel.loadDanmaku(aid = 1, cid = 2)
+            runCurrent()
+            viewModel.loadDanmaku(aid = 9, cid = 9)
+            advanceUntilIdle()
+
+            // 第二个视频关着热力：它只有渲染用的 1、2 段，第一个视频的补全没有再发请求
+            coVerify(exactly = 2) { videoPlayRepository.getDanmakuSegment(9, 9, any(), any()) }
+            coVerify(exactly = 0) { videoPlayRepository.getDanmakuSegment(1, 2, 3, any()) }
+            assertThat(viewModel.danmakuHeatmap.value).isNull()
+        }
+
+    @Test
+    fun `cast switch danmaku turns all types on or off and other commands are ignored`() =
+        runTest(testDispatcher) {
+            // init() 要造真的 DanmakuPlayer（依赖 Choreographer），JVM 里跑不了；桥接单独起，先让收集挂上
+            viewModel.startCastBridge()
+            runCurrent()
+            assertThat(viewModel.danmakuState.value.enabledTypes).isNotEmpty()
+
+            castBus.emit(CastCommand.SetDanmaku(open = false))
+            runCurrent()
+
+            assertThat(viewModel.danmakuState.value.enabledTypes).isEmpty()
+            verify { Prefs.defaultDanmakuTypes = emptyList() }
+
+            castBus.emit(CastCommand.SetDanmaku(open = true))
+            castBus.emit(CastCommand.Pause)
+            runCurrent()
+
+            assertThat(viewModel.danmakuState.value.enabledTypes).containsExactlyElementsIn(DanmakuType.entries)
         }
 }

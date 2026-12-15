@@ -13,6 +13,11 @@ import com.kuaishou.akdanmaku.render.SimpleRenderer
 import com.kuaishou.akdanmaku.ui.DanmakuPlayer
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dev.frost819.newbv.app.data.danmaku.DanmakuFilterRepository
+import dev.frost819.newbv.app.entity.player.DanmakuHeatmap
+import dev.frost819.newbv.app.entity.player.DanmakuHeatmapBuilder
+import dev.frost819.newbv.app.entity.player.histogramOf
+import dev.frost819.newbv.app.network.cast.CastCommand
+import dev.frost819.newbv.app.network.cast.CastCommandBus
 import dev.frost819.newbv.app.ui.action.player.DanmakuSettingAction
 import dev.frost819.newbv.app.ui.state.player.PlayerState
 import dev.frost819.newbv.biliapi.entity.ApiType
@@ -72,6 +77,7 @@ class DanmakuViewModel
     constructor(
         private val videoPlayRepository: VideoPlayRepository,
         private val danmakuFilterRepository: DanmakuFilterRepository,
+        private val castCommandBus: CastCommandBus,
     ) : ViewModel() {
         private val logger = Loggers.get("DanmakuViewModel")
 
@@ -114,6 +120,24 @@ class DanmakuViewModel
         /** 弹幕防遮挡蒙版数据，由 [loadDanmakuMask] 加载后存储。 */
         private val _danmakuMask = MutableStateFlow<DanmakuMask?>(null)
         val danmakuMask = _danmakuMask.asStateFlow()
+
+        /**
+         * 弹幕热力（高能进度条的数据），按秒统计弹幕条数归一化而成；没有任何分段数据时为 null。
+         *
+         * 每加载一个分段（渲染用或 [startHeatmapPrefetch] 补全用）就累加一次并重新发布，
+         * 界面拿到就能画，后面的分段到了再补。
+         */
+        private val _danmakuHeatmap = MutableStateFlow<DanmakuHeatmap?>(null)
+        val danmakuHeatmap = _danmakuHeatmap.asStateFlow()
+
+        /** 热力累加器，元数据就绪后创建；切集时丢弃。 */
+        private var heatmapBuilder: DanmakuHeatmapBuilder? = null
+
+        /** 热力补全任务，见 [startHeatmapPrefetch]；切集时取消。 */
+        private var heatmapPrefetchJob: Job? = null
+
+        /** 热力补全的代次：切集时自增，在途的补全凭此作废（不受重载当前分段影响）。 */
+        private var heatmapGeneration = 0
 
         /** 蒙版请求独立于弹幕数据请求，切集时 cancel 旧请求即可。 */
         private var maskFetchJob: Job? = null
@@ -183,6 +207,32 @@ class DanmakuViewModel
             if (danmakuPlayer != null) return
             danmakuPlayer = DanmakuPlayer(SimpleRenderer())
             initDanmakuConfig()
+            startCastBridge()
+        }
+
+        /** 投屏桥接是否已挂上收集：[init] 在 [release] 之后可能再被调用，不能重复挂。 */
+        private var castBridgeStarted = false
+
+        /**
+         * 手机端投屏时的弹幕开关（`SwitchDanmaku`）。
+         *
+         * 开就是全部类型、关就是全部关掉，与播放器里的弹幕开关键一致，设置也会写回默认值。
+         * 只认投屏指令里的这一种；其余指令由播放器与导航层处理。
+         */
+        @Suppress("MemberVisibilityCanBePrivate")
+        internal fun startCastBridge() {
+            if (castBridgeStarted) return
+            castBridgeStarted = true
+            viewModelScope.launch {
+                castCommandBus.commands.collect { command ->
+                    if (command !is CastCommand.SetDanmaku) return@collect
+                    updateDanmakuState(
+                        DanmakuSettingAction.SetEnabledTypes(
+                            if (command.open) DanmakuEntityDanmakuType.entries else emptyList(),
+                        ),
+                    )
+                }
+            }
         }
 
         /** 释放弹幕播放器资源。 */
@@ -191,9 +241,12 @@ class DanmakuViewModel
             maskFetchJob = null
             segmentWatchJob?.cancel()
             segmentWatchJob = null
+            heatmapPrefetchJob?.cancel()
+            heatmapPrefetchJob = null
             danmakuPlayer?.release()
             danmakuPlayer = null
             _danmakuMask.update { null }
+            _danmakuHeatmap.update { null }
         }
 
         override fun onCleared() {
@@ -212,6 +265,10 @@ class DanmakuViewModel
             maskFetchJob = null
             segmentWatchJob?.cancel()
             segmentWatchJob = null
+            heatmapPrefetchJob?.cancel()
+            heatmapPrefetchJob = null
+            heatmapGeneration++
+            heatmapBuilder = null
             loadGeneration++
             currentAid = 0L
             currentCid = 0L
@@ -222,6 +279,7 @@ class DanmakuViewModel
             // 引擎 updateData 是增量语义，必须调用 clearData 才能真正清空旧数据
             danmakuPlayer?.clearData()
             _danmakuMask.update { null }
+            _danmakuHeatmap.update { null }
         }
 
         /**
@@ -251,6 +309,12 @@ class DanmakuViewModel
             loadingSegments.clear()
             currentTimeFlow.value = initialPositionMs.coerceAtLeast(0L)
             danmakuPlayer?.clearData()
+            // 热力属于上一个视频：取消补全、清空累加器，元数据回来后再建
+            heatmapPrefetchJob?.cancel()
+            heatmapPrefetchJob = null
+            heatmapBuilder = null
+            val heatmapGeneration = ++this.heatmapGeneration
+            _danmakuHeatmap.update { null }
 
             viewModelScope.launch {
                 // 元数据决定分段大小与总数；失败仅记日志，回退默认分段大小继续加载
@@ -279,9 +343,11 @@ class DanmakuViewModel
                 // 通常 App 启动时已预热完成；未完成时异步补拉，不阻塞首段弹幕
                 danmakuFilterRepository.prefetch()
 
+                heatmapBuilder = DanmakuHeatmapBuilder(segmentSizeMs = segmentSizeMs, segmentTotal = segmentTotal)
                 startSegmentWatcher()
                 // 触发初始段加载：watcher 订阅 StateFlow 时会立即收到当前值
                 currentTimeFlow.value = initialPositionMs.coerceAtLeast(0L)
+                startHeatmapPrefetch(heatmapGeneration)
             }
         }
 
@@ -392,6 +458,84 @@ class DanmakuViewModel
             }
         }
 
+        // === 弹幕热力（高能进度条） ===
+
+        /**
+         * 把一个分段的弹幕按秒计数并累进热力，随即重新发布。
+         *
+         * 热力开关关着、或元数据还没到（累加器未建）时什么都不做。
+         *
+         * @param segmentIndex 分段号（从 1 开始）
+         * @param dataList 该分段的原始弹幕（过滤前）
+         */
+        private fun recordHeatmap(
+            segmentIndex: Int,
+            dataList: List<DanmakuData>,
+        ) {
+            if (!Prefs.danmakuHeatmapEnabled) return
+            val builder = heatmapBuilder ?: return
+            val segmentSeconds = (segmentSizeMs / 1000L).toInt()
+            builder.add(segmentIndex, histogramOf(dataList, segmentSeconds))
+            _danmakuHeatmap.update { builder.build() }
+        }
+
+        /**
+         * 后台把整段视频的弹幕分段都取一遍，只为热力补全。
+         *
+         * 渲染用的分段只加载播放位置附近，热力条却要覆盖整个进度条，所以另外串行、慢速地
+         * 把剩下的分段取来计数（每段一个请求，不解析进引擎）。先让首段渲染加载走一会儿再开始，
+         * 不和起播抢带宽。总数未知时取到第一个空段或失败为止；分段总数有上限，超长视频只补前面一部分。
+         * 切集（[heatmapGeneration] 变化）即停；渲染加载已经登记过的分段跳过，不重复请求。
+         *
+         * @param generation 发起时的热力代次
+         */
+        private fun startHeatmapPrefetch(generation: Int) {
+            heatmapPrefetchJob?.cancel()
+            if (!Prefs.danmakuHeatmapEnabled) return
+            heatmapPrefetchJob =
+                viewModelScope.launch {
+                    delay(HEATMAP_PREFETCH_INITIAL_DELAY_MS)
+                    val limit =
+                        if (segmentTotal > 0) {
+                            segmentTotal.coerceAtMost(HEATMAP_MAX_SEGMENTS)
+                        } else {
+                            HEATMAP_MAX_SEGMENTS
+                        }
+                    var seg = 1
+                    while (seg <= limit) {
+                        if (generation != heatmapGeneration) return@launch
+                        val builder = heatmapBuilder ?: return@launch
+                        when {
+                            builder.contains(seg) -> seg++
+                            // 这一段正在为渲染加载，它回来会自己登记：原地等一步再看，不重复请求
+                            seg in loadingSegments -> delay(HEATMAP_PREFETCH_INTERVAL_MS)
+
+                            else -> {
+                                val data =
+                                    runCatching {
+                                        withTimeout(SEGMENT_FETCH_TIMEOUT_MS) {
+                                            videoPlayRepository.getDanmakuSegment(
+                                                aid = currentAid,
+                                                cid = currentCid,
+                                                segmentIndex = seg,
+                                                preferApiType =
+                                                    if (Prefs.apiType == DataApiType.App) ApiType.App else ApiType.Web,
+                                            )
+                                        }
+                                    }.getOrNull()
+                                if (generation != heatmapGeneration) return@launch
+                                // 总数未知：第一个取不到或为空的分段就当是结尾
+                                if (data == null || (data.isEmpty() && segmentTotal == 0)) break
+                                recordHeatmap(seg, data.orEmpty())
+                                seg++
+                                delay(HEATMAP_PREFETCH_INTERVAL_MS)
+                            }
+                        }
+                    }
+                    logger.info { "Danmaku heatmap prefetch finished: segments=${heatmapBuilder?.size ?: 0}" }
+                }
+        }
+
         /**
          * 拉取单个分段并追加到弹幕引擎，带超时与重试。
          *
@@ -424,6 +568,8 @@ class DanmakuViewModel
                         // akdanmaku 内部维护有序数据并懒排序，无需预先排序
                         danmakuPlayer?.updateData(items)
                         loadedSegments.add(segmentIndex)
+                        // 热力按未过滤的原始数据算：视频哪里弹幕多与用户的屏蔽设置无关
+                        recordHeatmap(segmentIndex, dataList)
                         logger.info {
                             "Load danmaku segment $segmentIndex: raw=${dataList.size}, kept=$keptCount"
                         }
@@ -824,5 +970,14 @@ class DanmakuViewModel
 
             /** 重复弹幕合并的时间窗（秒），窗口内相同文本的弹幕合并为一条。 */
             private const val MERGE_WINDOW_SECONDS = 5f
+
+            /** 热力补全开始前先让首段渲染加载走一会儿（毫秒）。 */
+            private const val HEATMAP_PREFETCH_INITIAL_DELAY_MS = 1_500L
+
+            /** 热力补全每段之间的间隔（毫秒）：串行慢速，不给接口和带宽添压力。 */
+            private const val HEATMAP_PREFETCH_INTERVAL_MS = 500L
+
+            /** 热力补全最多取多少个分段：6 分钟一段，60 段是 6 小时，再长的视频只补前面。 */
+            private const val HEATMAP_MAX_SEGMENTS = 60
         }
     }

@@ -6,6 +6,7 @@ import dev.frost819.newbv.biliapi.entity.ApiType
 import dev.frost819.newbv.biliapi.entity.video.RelatedVideo
 import dev.frost819.newbv.biliapi.entity.video.VideoDetail
 import dev.frost819.newbv.biliapi.entity.video.VideoPage
+import dev.frost819.newbv.biliapi.entity.video.season.SkipRanges
 import dev.frost819.newbv.biliapi.repositories.VideoDetailRepository
 import dev.frost819.newbv.core.log.Loggers
 import dev.frost819.newbv.core.util.onFailureExceptCancellation
@@ -26,6 +27,9 @@ private const val UGC_PAGES_CONCURRENCY = 3
 
 /** 取整季分集的超时：它只决定选集列表能不能补上，不值得让协程一直挂着等。 */
 private const val PGC_EPISODES_TIMEOUT_MS = 10_000L
+
+/** 取片头 / 片尾范围的超时：它只决定要不要自动跳过，更不值得等。 */
+private const val PGC_SKIP_RANGES_TIMEOUT_MS = 5_000L
 
 /**
  * 视频共享状态（播放器与详情页同步）。
@@ -221,6 +225,28 @@ class VideoInfoRepository
                 // 只影响选集列表，不影响播放；超时与风控都可能发生，用 warn 免得刷屏
                 logger.warn(e) { "Failed to load pgc episodes: epid=$epid" }
             }.getOrNull()
+
+        /**
+         * 取番剧本集的片头 / 片尾范围，供播放器自动跳过。
+         *
+         * 只影响「跳过片头片尾」这一个功能：超时、未登录、接口报错都返回空范围，不影响播放。
+         *
+         * @param epid 分集 ID
+         * @param seasonId 番剧 season ID，0 表示未知
+         * @return 片头 / 片尾范围；取不到时为 [SkipRanges.EMPTY]
+         * @throws kotlinx.coroutines.CancellationException 协程被取消时原样抛出
+         */
+        suspend fun getPgcSkipRanges(
+            epid: Int,
+            seasonId: Int = 0,
+        ): SkipRanges =
+            runCatching {
+                withTimeout(PGC_SKIP_RANGES_TIMEOUT_MS) {
+                    videoDetailRepository.getPgcSkipRanges(epid = epid, seasonId = seasonId.takeIf { it != 0 })
+                }
+            }.onFailureExceptCancellation { e ->
+                logger.warn(e) { "Failed to load pgc skip ranges: epid=$epid" }
+            }.getOrDefault(SkipRanges.EMPTY)
 
         /**
          * 更新视频列表。

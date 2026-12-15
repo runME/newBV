@@ -9,6 +9,7 @@ import dev.frost819.newbv.data.datastore.HomeTopNavItem
 import dev.frost819.newbv.data.datastore.PersonalTopNavItem
 import dev.frost819.newbv.data.datastore.PlaySpeed
 import dev.frost819.newbv.data.datastore.Resolution
+import dev.frost819.newbv.data.datastore.SleepTimerOption
 import dev.frost819.newbv.data.datastore.ThemeMode
 import dev.frost819.newbv.data.datastore.VideoCodec
 import dev.frost819.newbv.data.datastore.VideoEnhanceMode
@@ -94,6 +95,18 @@ val ActionAfterPlay.displayName: String
             ActionAfterPlay.PlayNext -> "播放下一集"
             ActionAfterPlay.Exit -> "退出播放器"
             ActionAfterPlay.PlayRelated -> "播放首个相关视频"
+        }
+
+/** 定时关闭档位显示名称。 */
+val SleepTimerOption.displayName: String
+    get() =
+        when (this) {
+            SleepTimerOption.OFF -> "关闭"
+            SleepTimerOption.M15 -> "15 分钟"
+            SleepTimerOption.M30 -> "30 分钟"
+            SleepTimerOption.M60 -> "60 分钟"
+            SleepTimerOption.M90 -> "90 分钟"
+            SleepTimerOption.END_OF_EPISODE -> "播完本集"
         }
 
 /** 接口类型显示名称。 */

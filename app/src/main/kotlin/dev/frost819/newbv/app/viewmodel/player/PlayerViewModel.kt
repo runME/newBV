@@ -10,6 +10,10 @@ import dagger.hilt.android.lifecycle.HiltViewModel
 import dev.frost819.newbv.app.data.VideoInfoRepository
 import dev.frost819.newbv.app.entity.player.VideoAspectRatio
 import dev.frost819.newbv.app.entity.player.VideoListItem
+import dev.frost819.newbv.app.network.cast.CastCommand
+import dev.frost819.newbv.app.network.cast.CastCommandBus
+import dev.frost819.newbv.app.network.cast.CastPlayState
+import dev.frost819.newbv.app.network.cast.CastReport
 import dev.frost819.newbv.app.ui.action.player.MediaProfileSettingAction
 import dev.frost819.newbv.app.ui.component.settings.displayName
 import dev.frost819.newbv.app.ui.component.settings.qualityDisplayName
@@ -18,8 +22,11 @@ import dev.frost819.newbv.app.ui.state.player.PlayerState
 import dev.frost819.newbv.app.ui.state.player.PlayerUiEffect
 import dev.frost819.newbv.app.ui.state.player.PlayerUiState
 import dev.frost819.newbv.app.ui.state.player.SeekerState
+import dev.frost819.newbv.app.ui.state.player.SleepTimerState
 import dev.frost819.newbv.app.util.PlaybackCandidate
 import dev.frost819.newbv.app.util.PlayerConstants
+import dev.frost819.newbv.app.util.SkipRangesPolicy
+import dev.frost819.newbv.app.util.SkipSegment
 import dev.frost819.newbv.app.util.VideoCapabilityProvider
 import dev.frost819.newbv.app.util.VideoDecodeProfile
 import dev.frost819.newbv.app.util.collectCodecs
@@ -41,6 +48,7 @@ import dev.frost819.newbv.biliapi.entity.PlayUrlFlags
 import dev.frost819.newbv.biliapi.entity.video.HeartbeatVideoType
 import dev.frost819.newbv.biliapi.entity.video.VideoDetail
 import dev.frost819.newbv.biliapi.entity.video.VideoPage
+import dev.frost819.newbv.biliapi.entity.video.season.SkipRanges
 import dev.frost819.newbv.biliapi.repositories.AuthRepository
 import dev.frost819.newbv.biliapi.repositories.CoinRepository
 import dev.frost819.newbv.biliapi.repositories.FavoriteRepository
@@ -50,8 +58,10 @@ import dev.frost819.newbv.biliapi.repositories.VideoPlayRepository
 import dev.frost819.newbv.core.log.Loggers
 import dev.frost819.newbv.core.util.onFailureExceptCancellation
 import dev.frost819.newbv.data.datastore.Audio
+import dev.frost819.newbv.data.datastore.PlaySpeed
 import dev.frost819.newbv.data.datastore.Prefs
 import dev.frost819.newbv.data.datastore.Resolution
+import dev.frost819.newbv.data.datastore.SleepTimerOption
 import dev.frost819.newbv.data.datastore.VideoCodec
 import dev.frost819.newbv.player.AbstractVideoPlayer
 import dev.frost819.newbv.player.CdnSelector
@@ -75,6 +85,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
@@ -106,6 +117,18 @@ private const val CDN_ERROR_SWITCH_TOAST = "当前播放线路异常，已切换
 
 /** 播放中因持续或反复缓冲而换线的提示。 */
 private const val CDN_BUFFERING_SWITCH_TOAST = "当前线路缓冲缓慢，已切换到备用线路"
+
+/** 定时关闭剩余时间的发布间隔（毫秒）。 */
+private const val SLEEP_TIMER_TICK_MS = 1_000L
+
+/** 定时关闭到点时正在播放的提示。 */
+private const val SLEEP_TIMER_EXPIRED_TOAST = "定时关闭时间到，已暂停播放"
+
+/** 定时关闭到点时用户已经暂停了的提示。 */
+private const val SLEEP_TIMER_EXPIRED_WHILE_PAUSED_TOAST = "定时关闭时间到"
+
+/** 「播完本集就停」生效时的提示。 */
+private const val SLEEP_TIMER_EPISODE_END_TOAST = "定时关闭：本集播放结束，不再连播"
 
 /**
  * 音频解码失败时的回退顺序。
@@ -149,6 +172,7 @@ class PlayerViewModel
         private val favoriteRepository: FavoriteRepository,
         private val oneClickTripleActionRepository: OneClickTripleActionRepository,
         private val cdnSelector: CdnSelector,
+        private val castCommandBus: CastCommandBus,
     ) : ViewModel() {
         private val logger = Loggers.get("PlayerViewModel")
 
@@ -303,6 +327,42 @@ class PlayerViewModel
         /** 整季分集的加载任务与它在取的分集 ID，见 [loadPgcEpisodes]；切换视频时取消上一轮。 */
         private var pgcEpisodesJob: Job? = null
         private var pgcEpisodesEpid: Int? = null
+
+        /** 片头 / 片尾范围的加载任务与它在取的 (分集 ID, season ID)，见 [loadSkipRanges]。 */
+        private var skipRangesJob: Job? = null
+        private var skipRangesKey: Pair<Int, Int>? = null
+
+        /**
+         * 「已跳过」标记所属的分集 (分集 ID, season ID)。
+         *
+         * 标记按集算：同一集内范围重取不重置（用户拖回片头后不能又跳一次），换集才重置。
+         */
+        private var skipFlagsFor: Pair<Int, Int>? = null
+
+        /** 本集片头已经自动跳过，或用户自己拖回去过；见 [evaluateSkipRanges]。 */
+        private var introSkipDone = false
+
+        /** 本集片尾已经自动跳过，或用户自己拖回去过。 */
+        private var outroSkipDone = false
+
+        /** 定时关闭的倒计时任务（含每秒发布剩余时间），见 [setSleepTimer]。 */
+        private var sleepTimerJob: Job? = null
+
+        /** 「播完当前这一集就停」：下一次播放结束不再连播、不循环，见 [onPlaybackEnded]。 */
+        private var stopAfterCurrentEpisode = false
+
+        /** 定时关闭的当前状态，界面据此显示剩余时间。 */
+        private val _sleepTimer = MutableStateFlow<SleepTimerState>(SleepTimerState.Off)
+        val sleepTimer: StateFlow<SleepTimerState> = _sleepTimer.asStateFlow()
+
+        /** 投屏桥接是否已启动（[init] 只能挂一次收集，重复调用直接跳过）。 */
+        private var castBridgeStarted = false
+
+        /** 上一次报给手机的整秒位置：进度轮询 100ms 一次，秒数没变就不重复报。 */
+        private var lastCastPositionSec = -1L
+
+        /** 当前时刻（毫秒），定时关闭按它算剩余时间；测试里换成虚拟时钟。 */
+        internal var now: () -> Long = System::currentTimeMillis
 
         /**
          * 切换视频事件。
@@ -464,6 +524,11 @@ class PlayerViewModel
             startClockUpdater()
             // 同时观看人数观察者：监听 cid 变化即时拉取，就绪后周期刷新
             startOnlineWatchingObserver()
+            // 投屏指令（暂停 / 继续 / 跳转 / 停止）与状态回报
+            startCastBridge()
+            // 设置页里的定时关闭是「每次打开播放器时的默认值」：进播放器就按它计时
+            val defaultSleepTimer = SleepTimerOption.fromMinutes(Prefs.sleepTimerMinutes)
+            if (defaultSleepTimer != SleepTimerOption.OFF) setSleepTimer(defaultSleepTimer)
         }
 
         /**
@@ -531,6 +596,8 @@ class PlayerViewModel
                     // 经普通视频入口打开的番剧分集（视频详情页、搜索、历史）路由里没有分集 ID。
                     // 详情的重定向地址指向番剧页，分集 ID 从那里补上，取流才会走番剧接口
                     epid = state.epid ?: redirectedEpid,
+                    // 分段看点（章节）随详情一起来；App 接口不带它，没拿到就保持为空
+                    viewPoints = detail?.viewPoints ?: state.viewPoints,
                 )
             }
 
@@ -557,8 +624,10 @@ class PlayerViewModel
                 applyLateResume()
             }
 
-            // 分集 ID 此时就位（路由给的，或从详情的重定向地址补的），选集列表可以补整季分集了
+            // 分集 ID 此时就位（路由给的，或从详情的重定向地址补的），选集列表可以补整季分集了，
+            // 番剧的片头 / 片尾范围也可以取了
             loadPgcEpisodes()
+            loadSkipRanges()
         }
 
         /**
@@ -681,6 +750,140 @@ class PlayerViewModel
                     videoInfoRepository.updateVideoList(items)
                 }
         }
+
+        /**
+         * 给番剧分集取片头 / 片尾范围，供 [evaluateSkipRanges] 自动跳过。
+         *
+         * 同一集已经在取就不重复请求；换集时取消上一轮并重置「已跳过」标记。
+         * 取不到（未登录、超时、不是番剧）保持空范围，只是不跳，不影响播放。
+         * 加载期间切换了视频，迟到的范围直接丢弃。
+         */
+        private fun loadSkipRanges() {
+            val state = _uiState.value
+            val epid = state.epid ?: return
+            val key = epid to state.seasonId
+            if (skipRangesJob?.isActive == true && skipRangesKey == key) return
+
+            skipRangesJob?.cancel()
+            skipRangesKey = key
+            if (skipFlagsFor != key) {
+                skipFlagsFor = key
+                introSkipDone = false
+                outroSkipDone = false
+            }
+            _uiState.update { it.copy(skipRanges = SkipRanges.EMPTY) }
+            skipRangesJob =
+                viewModelScope.launch {
+                    val ranges = videoInfoRepository.getPgcSkipRanges(epid = epid, seasonId = state.seasonId)
+                    val current = _uiState.value
+                    if (current.epid != epid || current.seasonId != state.seasonId || current.aid != state.aid) {
+                        return@launch
+                    }
+                    if (ranges.isEmpty) return@launch
+                    _uiState.update { it.copy(skipRanges = ranges) }
+                    logger.info { "Skip ranges loaded: epid=$epid, intro=${ranges.intro}, outro=${ranges.outro}" }
+                }
+        }
+
+        /**
+         * 播放位置进入片头 / 片尾范围时自动跳到范围终点，由进度轮询驱动（见 [updateSeekerState]）。
+         *
+         * 判定规则在 [SkipRangesPolicy]；这里只负责记「本集已跳过」、执行 seek 并提示一句。
+         * 跳转也是一次 seek，先登记 [expectSeekRebuffer]，不让紧随其后的缓冲被当成线路卡顿。
+         *
+         * @param positionMs 当前播放位置（毫秒）
+         */
+        private fun evaluateSkipRanges(positionMs: Long) {
+            val state = _uiState.value
+            val decision =
+                SkipRangesPolicy.evaluate(
+                    positionMs = positionMs,
+                    ranges = state.skipRanges,
+                    skipIntroEnabled = Prefs.skipIntro,
+                    skipOutroEnabled = Prefs.skipOutro,
+                    introDone = introSkipDone,
+                    outroDone = outroSkipDone,
+                ) ?: return
+            when (decision.segment) {
+                SkipSegment.Intro -> {
+                    introSkipDone = true
+                    showShortcutTip("已跳过片头")
+                }
+
+                SkipSegment.Outro -> {
+                    outroSkipDone = true
+                    showShortcutTip("已跳过片尾")
+                }
+            }
+            logger.info {
+                "Auto skip ${decision.segment}: position=${positionMs}ms, target=${decision.targetMs}ms"
+            }
+            expectSeekRebuffer()
+            videoPlayer?.seekTo(decision.targetMs)
+            _seekerState.update { it.copy(currentTime = decision.targetMs) }
+        }
+
+        /**
+         * 用户自己拖到了片头 / 片尾里：本集的这一段不再自动跳。
+         *
+         * 只看拖动落点在哪一段：拖到正文中不代表对片尾有意见，之后播到片尾照样跳。
+         * 标记归属当前这一集（[skipFlagsFor]）：同一集随后重取范围时不能把它们当成换集清掉。
+         *
+         * @param targetMs 用户 seek 的目标位置（毫秒）
+         */
+        private fun suppressSkipAt(targetMs: Long) {
+            val state = _uiState.value
+            val ranges = state.skipRanges
+            if (ranges.intro?.contains(targetMs) == true) introSkipDone = true
+            if (ranges.outro?.contains(targetMs) == true) outroSkipDone = true
+            val epid = state.epid ?: return
+            skipFlagsFor = epid to state.seasonId
+        }
+
+        /**
+         * 投屏指令与回报（手机端 → [CastCommandBus] → 这里 → 手机端）。
+         *
+         * 指令在主线程上执行：暂停 / 继续 / 跳转都要碰播放器，和遥控器的按键走同一套函数。
+         * 回报只在状态变化时发；进度跟着进度轮询走（见 [updateSeekerState]）。
+         * 点播 / 直播的播放指令不在这里处理：它们由导航层打开播放器（见 [dev.frost819.newbv.app.ui.navigation.AppNavHost]）。
+         */
+        private fun startCastBridge() {
+            if (castBridgeStarted) return
+            castBridgeStarted = true
+            viewModelScope.launch {
+                castCommandBus.commands.collect { command -> handleCastCommand(command) }
+            }
+            viewModelScope.launch {
+                _uiState.map { it.playerState }.distinctUntilChanged().collect { state ->
+                    castCommandBus.report(CastReport.PlayState(state.toCastPlayState()))
+                }
+            }
+        }
+
+        private fun handleCastCommand(command: CastCommand) {
+            logger.info { "Cast command: $command" }
+            when (command) {
+                CastCommand.Pause -> pausePlayback()
+                CastCommand.Resume -> resumePlayback()
+                is CastCommand.Seek -> seekToTime(command.positionSec * 1000L)
+                CastCommand.Stop -> viewModelScope.launch { _uiEffect.emit(PlayerUiEffect.FinishActivity) }
+                // 播放指令归导航层，弹幕开关归 DanmakuViewModel
+                is CastCommand.PlayVideo,
+                is CastCommand.PlayLive,
+                is CastCommand.SetDanmaku,
+                -> Unit
+            }
+        }
+
+        /** 播放器状态对应的投屏状态码：出错了按「已停止」报，手机端不会一直转圈等播放。 */
+        private fun PlayerState.toCastPlayState(): CastPlayState =
+            when (this) {
+                PlayerState.Ready -> CastPlayState.Loading
+                PlayerState.Playing -> CastPlayState.Playing
+                PlayerState.Paused -> CastPlayState.Paused
+                PlayerState.Ended -> CastPlayState.Ended
+                is PlayerState.Error -> CastPlayState.Stopped
+            }
 
         /**
          * 启动同时观看人数观察者（[init] 时启动，随播放器会话存续）。
@@ -966,17 +1169,19 @@ class PlayerViewModel
             }
         }
 
-        /** 跳转到指定位置（毫秒）。 */
+        /** 跳转到指定位置（毫秒）。用户主动 seek：落在片头 / 片尾里就不再自动跳那一段。 */
         fun seekToTime(time: Long) {
+            suppressSkipAt(time)
             expectSeekRebuffer()
             videoPlayer?.seekTo(time)
             _seekerState.update { it.copy(currentTime = time) }
         }
 
-        /** 回到开头。 */
+        /** 回到开头。从片头开始看是明确的意图，本集不再跳片头。 */
         fun backToStart() {
             backToStartCountdownJob?.cancel()
             _uiState.update { it.copy(showBackToStart = false) }
+            suppressSkipAt(0L)
             expectSeekRebuffer()
             videoPlayer?.seekTo(0)
         }
@@ -1023,14 +1228,89 @@ class PlayerViewModel
         /**
          * 播放结束后的统一入口。
          *
+         * 「播完本集就停」的定时关闭优先于一切：循环与连播都不再继续。
          * 循环模式回到开头，否则根据 [Prefs.actionAfterPlay] 决定后续动作。
          */
         fun onPlaybackEnded() {
+            if (stopAfterCurrentEpisode) {
+                stopAfterCurrentEpisode = false
+                _sleepTimer.update { SleepTimerState.Off }
+                viewModelScope.launch { _uiEffect.emit(PlayerUiEffect.ShowToast(SLEEP_TIMER_EPISODE_END_TOAST)) }
+                logger.info { "Sleep timer: stop after current episode" }
+                return
+            }
             if (_uiState.value.isLooping) {
                 backToStart()
             } else {
                 checkAndPlayNext()
             }
+        }
+
+        /**
+         * 设置定时关闭。
+         *
+         * - 倒计时档位：从现在起计时，期间每秒发布剩余时间（界面显示），到点后暂停播放并提示；
+         *   已经由用户暂停着时只提示。计时按墙钟走，暂停、切集都不中断——睡前场景里暂停一会儿
+         *   不该让定时失效。定时随播放器会话存续，离开播放器即作废
+         * - [SleepTimerOption.END_OF_EPISODE]：本集播完不再连播、不循环（见 [onPlaybackEnded]）
+         * - [SleepTimerOption.OFF]：取消
+         *
+         * 选中的档位同时写回 [Prefs.sleepTimerMinutes]，作为下次打开播放器的默认值。
+         *
+         * @param option 定时关闭档位
+         */
+        fun setSleepTimer(option: SleepTimerOption) {
+            Prefs.sleepTimerMinutes = option.minutes
+            sleepTimerJob?.cancel()
+            sleepTimerJob = null
+            stopAfterCurrentEpisode = false
+            when {
+                option == SleepTimerOption.END_OF_EPISODE -> {
+                    stopAfterCurrentEpisode = true
+                    _sleepTimer.update { SleepTimerState.EndOfEpisode }
+                    logger.info { "Sleep timer: stop after current episode" }
+                }
+
+                option.isCountdown -> {
+                    val durationMs = option.minutes * 60_000L
+                    val deadline = now() + durationMs
+                    _sleepTimer.update { SleepTimerState.Countdown(option, durationMs) }
+                    logger.info { "Sleep timer: countdown ${option.minutes} min" }
+                    sleepTimerJob =
+                        viewModelScope.launch {
+                            while (true) {
+                                val remaining = deadline - now()
+                                if (remaining <= 0L) break
+                                _sleepTimer.update { SleepTimerState.Countdown(option, remaining) }
+                                // 睡到下一秒或到点，以先到者为准：发布频率 1Hz，到点不迟于 1 秒
+                                delay(minOf(remaining, SLEEP_TIMER_TICK_MS))
+                            }
+                            onSleepTimerExpired()
+                        }
+                }
+
+                else -> {
+                    _sleepTimer.update { SleepTimerState.Off }
+                    logger.info { "Sleep timer: off" }
+                }
+            }
+        }
+
+        /** 倒计时到点：关掉定时，在播就暂停，并提示一句。 */
+        private fun onSleepTimerExpired() {
+            sleepTimerJob = null
+            _sleepTimer.update { SleepTimerState.Off }
+            if (playbackWanted) {
+                pausePlayback()
+                viewModelScope.launch { _uiEffect.emit(PlayerUiEffect.ShowToast(SLEEP_TIMER_EXPIRED_TOAST)) }
+            } else {
+                viewModelScope.launch {
+                    _uiEffect.emit(
+                        PlayerUiEffect.ShowToast(SLEEP_TIMER_EXPIRED_WHILE_PAUSED_TOAST),
+                    )
+                }
+            }
+            logger.info { "Sleep timer expired, wasPlaying=$playbackWanted" }
         }
 
         /**
@@ -1085,8 +1365,14 @@ class PlayerViewModel
             playbackWanted = false
             enterStartupPhase()
             videoPlayer?.pause()
-            // 新视频未必还是番剧分集，上一个视频没取完的整季分集不再需要
+            // 新视频未必还是番剧分集，上一个视频没取完的整季分集与片头片尾范围不再需要
             pgcEpisodesJob?.cancel()
+            skipRangesJob?.cancel()
+            skipRangesJob = null
+            skipFlagsFor = null
+            skipRangesKey = null
+            introSkipDone = false
+            outroSkipDone = false
 
             val state = _uiState.value
             val shouldUpdateDetail = state.aid != newVideo.aid
@@ -1130,6 +1416,9 @@ class PlayerViewModel
                     showSkipToNextEp = false,
                     showBackToStart = false,
                     shortcutTipText = null,
+                    // 章节与片头片尾范围属于上一集，等新视频的详情回来再填
+                    viewPoints = emptyList(),
+                    skipRanges = SkipRanges.EMPTY,
                     mediaProfileState =
                         MediaProfileState(
                             qualityId = Prefs.defaultQuality.code,
@@ -1251,6 +1540,18 @@ class PlayerViewModel
             if (!forceUpdate && currentSpeed == targetSpeed) return
             _uiState.update { it.copy(playSpeed = targetSpeed) }
             videoPlayer?.speed = targetSpeed
+        }
+
+        /**
+         * 用户在菜单里选定倍速：立即应用，并记住它作为下次打开播放器的默认倍速。
+         *
+         * 只认预设档位：长按倍速这类临时值（如 3x）不改默认值。手势与快捷键走 [updatePlaySpeed]，不记。
+         *
+         * @param speed 选定的倍速
+         */
+        fun selectPlaySpeed(speed: Float) {
+            updatePlaySpeed(speed)
+            PlaySpeed.entries.find { it.speed == speed }?.let { Prefs.defaultPlaySpeed = it }
         }
 
         /** 更新宽高比。 */
@@ -2105,12 +2406,22 @@ class PlayerViewModel
 
         private fun updateSeekerState() {
             val player = videoPlayer ?: return
+            val position = player.currentPosition.coerceAtLeast(0L)
+            val duration = player.duration.coerceAtLeast(0L)
             _seekerState.update {
                 it.copy(
-                    totalDuration = player.duration.coerceAtLeast(0L),
-                    currentTime = player.currentPosition.coerceAtLeast(0L),
+                    totalDuration = duration,
+                    currentTime = position,
                     bufferedPercentage = player.bufferedPercentage,
                 )
+            }
+            // 跳过片头片尾跟着进度走：断点续播、换线重播等任何改变位置的路径都会经过这里
+            evaluateSkipRanges(position)
+            // 投屏进度条按整秒跟着走（轮询是 100ms 一次，秒数没变就不发）；没有手机连着时不白拼 JSON
+            val positionSec = position / 1000L
+            if (castCommandBus.hasReportSubscribers && positionSec != lastCastPositionSec) {
+                lastCastPositionSec = positionSec
+                castCommandBus.report(CastReport.Progress(durationSec = duration / 1000L, positionSec = positionSec))
             }
         }
 

@@ -35,6 +35,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.TextUnitType
 import androidx.compose.ui.unit.dp
+import dev.frost819.newbv.app.entity.player.DanmakuHeatmap
 import dev.frost819.newbv.app.entity.player.VideoAspectRatio
 import dev.frost819.newbv.app.entity.player.VideoListItem
 import dev.frost819.newbv.app.entity.player.shortcut.PlayerCustomShortcutAction
@@ -49,13 +50,17 @@ import dev.frost819.newbv.app.ui.component.player.menu.MenuController
 import dev.frost819.newbv.app.ui.state.player.PlayerState
 import dev.frost819.newbv.app.ui.state.player.PlayerUiState
 import dev.frost819.newbv.app.ui.state.player.SeekerState
+import dev.frost819.newbv.app.ui.state.player.SleepTimerState
 import dev.frost819.newbv.app.ui.state.player.errorMessage
 import dev.frost819.newbv.app.util.VideoShotImageCache
+import dev.frost819.newbv.app.viewmodel.player.AiSummaryUiState
+import dev.frost819.newbv.app.viewmodel.player.VideoPlayerMenuNavItem
 import dev.frost819.newbv.biliapi.entity.video.Subtitle
 import dev.frost819.newbv.bilisubtitle.entity.SubtitleItem
 import dev.frost819.newbv.core.theme.BVTheme
 import dev.frost819.newbv.core.theme.ThemeMode
 import dev.frost819.newbv.data.datastore.Prefs
+import dev.frost819.newbv.data.datastore.SleepTimerOption
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -79,6 +84,10 @@ import kotlinx.coroutines.launch
  * @param onExit 遥控器返回键回调（由调用方决定是否做二次确认）
  * @param onBackButton 底部返回按钮点击回调：直接退出播放器，供没有系统返回键可用的设备使用
  * @param onRetry 播放出错后的重试回调：错误层的「重试」按钮，以及出错时按下的确认键 / 播放键
+ * @param danmakuHeatmap 弹幕热力（高能进度条），以 [State] 透传给进度条叶子节点；null 表示没有数据
+ * @param sleepTimer 定时关闭的当前状态：顶部信息栏显示剩余时间，设置菜单里的定时面板标出选中项
+ * @param onSleepTimerChange 设置菜单里选择了定时关闭档位
+ * @param onPlaySpeedSelected 设置菜单里选定了倍速（与手势/快捷键的临时切换不同，调用方可据此记住档位）
  */
 @Composable
 @Suppress("LongParameterList", "CyclomaticComplexMethod")
@@ -89,6 +98,13 @@ fun VideoPlayerController(
     videoShotCache: VideoShotImageCache,
     uiState: PlayerUiState,
     seekerState: State<SeekerState>,
+    danmakuHeatmap: State<DanmakuHeatmap?>? = null,
+    sleepTimer: SleepTimerState = SleepTimerState.Off,
+    onSleepTimerChange: (SleepTimerOption) -> Unit = {},
+    aiSummary: AiSummaryUiState = AiSummaryUiState(),
+    onAiSummaryRetry: () -> Unit = {},
+    onAiSummarySeek: ((Long) -> Unit)? = null,
+    onNavItemFocused: (VideoPlayerMenuNavItem) -> Unit = {},
     onPlay: () -> Unit,
     onPause: () -> Unit,
     onExit: () -> Unit,
@@ -109,6 +125,7 @@ fun VideoPlayerController(
     onMediaProfileSettingChange: (MediaProfileSettingAction) -> Unit,
     onAspectRatioChange: (VideoAspectRatio) -> Unit,
     onPlaySpeedChange: (Float) -> Unit,
+    onPlaySpeedSelected: (Float) -> Unit = onPlaySpeedChange,
     onDanmakuSettingChange: (DanmakuSettingAction) -> Unit,
     onSubtitleChange: (Subtitle) -> Unit,
     onSubtitleSettingChange: (SubtitleSettingAction) -> Unit,
@@ -510,14 +527,16 @@ fun VideoPlayerController(
                             onSpeedPressStart = {
                                 // 仅正常播放且无覆盖层时启用长按倍速，避免与菜单操作混淆
                                 if (!showClickableControllers && uiState.playerState == PlayerState.Playing) {
+                                    // 在当前倍速上翻倍，而不是固定切到 2x：平时看 1.5x 的人长按该到 3x
+                                    val targetSpeed = longPressSpeed(uiState.playSpeed)
                                     speedBeforeLongPress = uiState.playSpeed
                                     isSpeedPressActive = true
-                                    onPlaySpeedChange(PLAYER_LONG_PRESS_SPEED)
+                                    onPlaySpeedChange(targetSpeed)
                                     gestureTipState.value =
                                         GestureTipState(
                                             isActive = true,
                                             type = GestureTipType.Speed,
-                                            value = PLAYER_LONG_PRESS_SPEED,
+                                            value = targetSpeed,
                                         )
                                 }
                             },
@@ -559,6 +578,7 @@ fun VideoPlayerController(
             if (showPersistentSeek && !showInfoSeekController) {
                 PersistentProgressBar(
                     seekerState = seekerState,
+                    heatmap = danmakuHeatmap,
                     modifier = Modifier.align(Alignment.BottomCenter),
                 )
             }
@@ -627,6 +647,10 @@ fun VideoPlayerController(
                 isPgc = isPgc,
                 danmakuEnabled = uiState.danmakuState.enabledTypes.isNotEmpty(),
                 isLooping = isLooping,
+                viewPoints = uiState.viewPoints,
+                skipRanges = uiState.skipRanges,
+                heatmap = danmakuHeatmap,
+                sleepTimer = sleepTimer,
                 onDirectionLeft = ::onDirectionLeft,
                 onDirectionRight = ::onDirectionRight,
                 onSeekGoTime = ::onSeekGoTime,
@@ -656,10 +680,20 @@ fun VideoPlayerController(
             MenuController(
                 show = showMenuController,
                 uiState = uiState,
+                sleepTimer = sleepTimer,
+                onSleepTimerChange = onSleepTimerChange,
+                aiSummary = aiSummary,
+                onAiSummaryRetry = onAiSummaryRetry,
+                // 提纲跳转：直接 seek 并收起所有控制层，不用进度条那套 1 秒倒计时
+                onAiSummarySeek = { seconds ->
+                    onAiSummarySeek?.invoke(seconds) ?: onGoTime(seconds * 1000L)
+                    closeAllControllers()
+                },
+                onNavItemFocused = onNavItemFocused,
                 onResolutionChange = { onMediaProfileSettingChange(MediaProfileSettingAction.SetQuality(it)) },
                 onCodecChange = { onMediaProfileSettingChange(MediaProfileSettingAction.SetVideoCodec(it)) },
                 onAspectRatioChange = onAspectRatioChange,
-                onPlaySpeedChange = onPlaySpeedChange,
+                onPlaySpeedChange = onPlaySpeedSelected,
                 onAudioChange = { onMediaProfileSettingChange(MediaProfileSettingAction.SetAudio(it)) },
                 onDanmakuSwitchChange = { types ->
                     // data DanmakuType → danmaku entity DanmakuType
@@ -730,12 +764,14 @@ private fun DebugInfoOverlay(
  * 独立于 [VideoPlayerController] 的重组范围，原因同 [DebugInfoOverlay]。
  *
  * @param seekerState 进度条状态
+ * @param heatmap 弹幕热力，画在轨道上方；null 表示没有数据
  * @param modifier 修饰符（对齐方式由调用方的 BoxScope 指定）
  */
 @Composable
 private fun PersistentProgressBar(
     seekerState: State<SeekerState>,
     modifier: Modifier = Modifier,
+    heatmap: State<DanmakuHeatmap?>? = null,
 ) {
     val state = seekerState.value
     VideoProgressSeek(
@@ -744,6 +780,7 @@ private fun PersistentProgressBar(
         position = state.currentTime,
         bufferedPercentage = state.bufferedPercentage,
         isPersistentSeek = true,
+        heatmap = heatmap?.value,
     )
 }
 
@@ -775,7 +812,12 @@ private fun PlayerSubtitle(
     )
 }
 
+/** 长按倍速的上限：再快就看不清了，2x 默认倍速长按也只到 4x。 */
+private const val MAX_LONG_PRESS_SPEED = 4f
+
 /**
- * 长按倍速手势使用的倍速值。
+ * 长按倍速手势的目标倍速：当前倍速翻倍，限制在 [1f, MAX_LONG_PRESS_SPEED]。
+ *
+ * @param currentSpeed 长按前的倍速
  */
-private const val PLAYER_LONG_PRESS_SPEED = 2f
+internal fun longPressSpeed(currentSpeed: Float): Float = (currentSpeed * 2f).coerceIn(1f, MAX_LONG_PRESS_SPEED)

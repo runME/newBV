@@ -1,6 +1,8 @@
 package dev.frost819.newbv.app.viewmodel.player
 
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.AutoAwesome
+import androidx.compose.material.icons.outlined.Bedtime
 import androidx.compose.material.icons.outlined.Block
 import androidx.compose.material.icons.outlined.ClearAll
 import androidx.compose.material.icons.outlined.ClosedCaption
@@ -86,6 +88,8 @@ enum class VideoPlayerMenuNavItem(
     Danmaku("弹幕设置", Icons.Outlined.ClearAll),
     DanmakuFilter("弹幕屏蔽", Icons.Outlined.Block),
     ClosedCaption("字幕设置", Icons.Outlined.ClosedCaption),
+    SleepTimer("定时关闭", Icons.Outlined.Bedtime),
+    AiSummary("AI 总结", Icons.Outlined.AutoAwesome),
 }
 
 /** 画质设置子项。 */

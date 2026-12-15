@@ -60,10 +60,15 @@ import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Surface
 import androidx.tv.material3.Text
 import dev.frost819.newbv.R
+import dev.frost819.newbv.app.entity.player.DanmakuHeatmap
+import dev.frost819.newbv.app.ui.component.player.menu.formatRemaining
 import dev.frost819.newbv.app.ui.state.player.SeekerState
+import dev.frost819.newbv.app.ui.state.player.SleepTimerState
 import dev.frost819.newbv.app.util.VideoShotImageCache
 import dev.frost819.newbv.app.util.formatHourMinSec
 import dev.frost819.newbv.biliapi.entity.video.VideoShot
+import dev.frost819.newbv.biliapi.entity.video.VideoViewPoint
+import dev.frost819.newbv.biliapi.entity.video.season.SkipRanges
 import dev.frost819.newbv.core.focus.touchClickable
 import dev.frost819.newbv.core.theme.BVTheme
 import kotlinx.coroutines.delay
@@ -88,6 +93,10 @@ import kotlinx.coroutines.delay
  * @param isPgc 是否来自番剧（为 true 时隐藏详情/UP/相关视频按钮）
  * @param danmakuEnabled 弹幕是否开启
  * @param isLooping 是否循环播放
+ * @param viewPoints 视频分段看点（章节），进度条上画刻度、时间旁显示当前章节名
+ * @param skipRanges 番剧本集的片头 / 片尾范围，进度条上压暗标出
+ * @param heatmap 弹幕热力，进度条上方画热力带；为 null 时以 [State] 透传也只读一次
+ * @param sleepTimer 定时关闭的当前状态，倒计时中在时钟旁显示剩余时间
  * @param onDirectionLeft seek 左移回调
  * @param onDirectionRight seek 右移回调
  * @param onSeekGoTime 确认 seek 回调
@@ -119,6 +128,10 @@ fun ControllerVideoInfo(
     isPgc: Boolean,
     danmakuEnabled: Boolean,
     isLooping: Boolean,
+    viewPoints: List<VideoViewPoint> = emptyList(),
+    skipRanges: SkipRanges = SkipRanges.EMPTY,
+    heatmap: State<DanmakuHeatmap?>? = null,
+    sleepTimer: SleepTimerState = SleepTimerState.Off,
     onDirectionLeft: () -> Unit,
     onDirectionRight: () -> Unit,
     onSeekGoTime: () -> Unit,
@@ -147,6 +160,7 @@ fun ControllerVideoInfo(
                 title = title,
                 clock = clock,
                 onlineWatching = onlineWatching,
+                sleepTimer = sleepTimer,
             )
         }
         AnimatedVisibility(
@@ -167,6 +181,9 @@ fun ControllerVideoInfo(
                 isPgc = isPgc,
                 danmakuEnabled = danmakuEnabled,
                 isLooping = isLooping,
+                viewPoints = viewPoints,
+                skipRanges = skipRanges,
+                heatmap = heatmap,
                 onDirectionLeft = onDirectionLeft,
                 onDirectionRight = onDirectionRight,
                 onSeekGoTime = onSeekGoTime,
@@ -190,6 +207,7 @@ fun ControllerVideoInfo(
  * 控制器顶部信息（标题 + 同时观看人数 + 时钟）。
  *
  * @param onlineWatching 同时观看人数文案（服务端预格式化，如 "9.4万+"），空串时不显示
+ * @param sleepTimer 定时关闭的当前状态：倒计时中在时钟左边显示剩余时间，播完本集时显示「播完本集停」
  */
 @Composable
 fun ControllerVideoInfoTop(
@@ -197,6 +215,7 @@ fun ControllerVideoInfoTop(
     title: String,
     clock: Pair<Int, Int>,
     onlineWatching: String,
+    sleepTimer: SleepTimerState = SleepTimerState.Off,
 ) {
     Column(
         modifier =
@@ -237,6 +256,7 @@ fun ControllerVideoInfoTop(
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
             )
+            SleepTimerBadge(sleepTimer)
             Clock(hour = clock.first, minute = clock.second)
         }
         if (onlineWatching.isNotEmpty()) {
@@ -278,6 +298,9 @@ fun ControllerVideoInfoTop(
  * @param isPgc 是否来自番剧（为 true 时隐藏详情/UP/相关视频按钮）
  * @param danmakuEnabled 弹幕是否开启
  * @param isLooping 是否循环播放
+ * @param viewPoints 视频分段看点（章节）
+ * @param skipRanges 番剧本集的片头 / 片尾范围
+ * @param heatmap 弹幕热力；只在进度条这个叶子节点读取
  * @param onDirectionLeft seek 左移回调
  * @param onDirectionRight seek 右移回调
  * @param onSeekGoTime 确认 seek 回调
@@ -304,6 +327,9 @@ fun ControllerVideoInfoBottom(
     isPgc: Boolean,
     danmakuEnabled: Boolean,
     isLooping: Boolean,
+    viewPoints: List<VideoViewPoint> = emptyList(),
+    skipRanges: SkipRanges = SkipRanges.EMPTY,
+    heatmap: State<DanmakuHeatmap?>? = null,
     onDirectionLeft: () -> Unit,
     onDirectionRight: () -> Unit,
     onSeekGoTime: () -> Unit,
@@ -352,9 +378,15 @@ fun ControllerVideoInfoBottom(
             )
         }
 
-        // 时间显示
+        // 时间显示 + 当前章节名（拖动时显示预览位置所在的章节）
         Row(modifier = Modifier.fillMaxWidth()) {
             SeekTimeText(seekerState = seekerState, isSeeking = isSeeking, goTime = goTime)
+            ChapterLabel(
+                viewPoints = viewPoints,
+                seekerState = seekerState,
+                isSeeking = isSeeking,
+                goTime = goTime,
+            )
         }
 
         // Seek bar（可聚焦，处理方向键 + 触屏拖拽）
@@ -364,6 +396,9 @@ fun ControllerVideoInfoBottom(
             goTime = goTime,
             seekFocusRequester = seekFocusRequester,
             buttonsFocusRequester = buttonsFocusRequester,
+            viewPoints = viewPoints,
+            skipRanges = skipRanges,
+            heatmap = heatmap,
             onSeekGoTime = onSeekGoTime,
             onPlayPause = onPlayPause,
             onDirectionLeft = onDirectionLeft,
@@ -491,6 +526,52 @@ private fun SeekTimeText(
 }
 
 /**
+ * 当前章节名（紧随时间文本之后）。
+ *
+ * 叶子节点：按秒级位置找所在分段，进度每 100ms 更新一次但章节名最多每秒重算一次。
+ * 视频没有分段看点时什么都不画。
+ *
+ * @param viewPoints 视频分段看点
+ * @param seekerState 进度条状态
+ * @param isSeeking 是否正在 seek（拖动时显示预览位置所在的章节）
+ * @param goTime seek 预览位置（毫秒）
+ */
+@Composable
+private fun ChapterLabel(
+    viewPoints: List<VideoViewPoint>,
+    seekerState: State<SeekerState>,
+    isSeeking: Boolean,
+    goTime: Long,
+) {
+    if (viewPoints.isEmpty()) return
+    val positionMs = if (isSeeking) goTime else seekerState.value.currentTime
+    // 以秒为键：同一秒内的进度更新不会重算、也不会重组
+    val chapter = remember(viewPoints, positionMs / 1000L) { chapterAt(viewPoints, positionMs) }
+    if (chapter.isNullOrEmpty()) return
+    Text(
+        modifier = Modifier.padding(bottom = 2.dp, start = 12.dp),
+        text = chapter,
+        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.85f),
+        style =
+            MaterialTheme.typography.bodyMedium.copy(
+                shadow = Shadow(color = Color.Black, blurRadius = 1f),
+            ),
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+    )
+}
+
+/** 播放位置所在的章节名；没有分段或不在任何分段内时为 null。 */
+internal fun chapterAt(
+    viewPoints: List<VideoViewPoint>,
+    positionMs: Long,
+): String? =
+    viewPoints
+        .lastOrNull { it.fromMs <= positionMs }
+        ?.content
+        ?.takeIf { it.isNotBlank() }
+
+/**
  * 底部进度条：可聚焦，处理方向键 seek 与触屏拖拽。
  *
  * 叶子节点：在这里读取进度状态，重组范围只限进度条自身。
@@ -501,6 +582,9 @@ private fun SeekTimeText(
  * @param goTime seek 预览位置（毫秒）
  * @param seekFocusRequester 进度条自身的焦点请求器
  * @param buttonsFocusRequester 下方操作按钮行的焦点请求器（按方向键下时跳转）
+ * @param viewPoints 视频分段看点（章节），画成刻度
+ * @param skipRanges 番剧本集的片头 / 片尾范围，压暗标出
+ * @param heatmap 弹幕热力，画在轨道上方
  * @param onSeekGoTime 确认 seek 回调
  * @param onPlayPause 播放/暂停回调
  * @param onDirectionLeft seek 左移回调
@@ -515,6 +599,9 @@ private fun ControllerSeekBar(
     goTime: Long,
     seekFocusRequester: FocusRequester,
     buttonsFocusRequester: FocusRequester,
+    viewPoints: List<VideoViewPoint>,
+    skipRanges: SkipRanges,
+    heatmap: State<DanmakuHeatmap?>?,
     onSeekGoTime: () -> Unit,
     onPlayPause: () -> Unit,
     onDirectionLeft: () -> Unit,
@@ -612,8 +699,35 @@ private fun ControllerSeekBar(
             position = if (isSeeking) goTime else seekerState.value.currentTime,
             bufferedPercentage = seekerState.value.bufferedPercentage,
             isPersistentSeek = false,
+            segments = viewPoints,
+            skipRanges = skipRanges,
+            heatmap = heatmap?.value,
         )
     }
+}
+
+/**
+ * 时钟左边的定时关闭标记：倒计时中显示剩余时间，播完本集时显示一句话，关闭时什么都不画。
+ *
+ * @param sleepTimer 定时关闭的当前状态
+ */
+@Composable
+private fun SleepTimerBadge(sleepTimer: SleepTimerState) {
+    val text =
+        when (sleepTimer) {
+            SleepTimerState.Off -> return
+            is SleepTimerState.Countdown -> "定时 ${formatRemaining(sleepTimer.remainingMs)}"
+            SleepTimerState.EndOfEpisode -> "播完本集停"
+        }
+    Text(
+        modifier = Modifier.padding(end = 16.dp),
+        text = text,
+        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.85f),
+        style =
+            MaterialTheme.typography.titleMedium.copy(
+                shadow = Shadow(color = Color.Black, blurRadius = 1f),
+            ),
+    )
 }
 
 /**

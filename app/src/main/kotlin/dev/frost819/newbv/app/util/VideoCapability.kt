@@ -119,7 +119,7 @@ class MediaCodecVideoCapabilityProvider(
                     .apply { profile.frameRate?.let { setFrameRate(it) } }
                     .apply { profile.codecs?.let { setCodecs(it) } }
                     .build()
-            val selector = if (software) softwareSelector else MediaCodecSelector.DEFAULT
+            val selector = if (software) softwareDecoderSelector() else MediaCodecSelector.DEFAULT
             val support = MediaCodecVideoRenderer.supportsFormat(context, selector, format)
             // 记录被乐观放行的「超出上报能力」结果，便于从用户日志定位厂商能力误报（如 #335）
             if (RendererCapabilities.getFormatSupport(support) == C.FORMAT_EXCEEDS_CAPABILITIES) {
@@ -131,23 +131,6 @@ class MediaCodecVideoCapabilityProvider(
             isOptimisticallyDecodable(support)
         }.getOrDefault(true)
 
-    /**
-     * 软件解码选择器，与 [dev.frost819.newbv.player.impl.exo.ExoMediaPlayer] 保持一致：
-     * 仅选 `OMX.google.*` / `c2.android.*`，无软解时回退全部解码器。
-     */
-    private val softwareSelector =
-        MediaCodecSelector { mimeType, requiresSecureDecoder, requiresTunnelingDecoder ->
-            val all =
-                MediaCodecUtil.getDecoderInfos(
-                    mimeType,
-                    requiresSecureDecoder,
-                    requiresTunnelingDecoder,
-                )
-            all
-                .filter { it.name.startsWith("OMX.google.") || it.name.startsWith("c2.android.") }
-                .ifEmpty { all }
-        }
-
     /** [VideoCodec] 对应的视频 MIME 类型，未知为 null。 */
     private val VideoCodec.mimeType: String?
         get() =
@@ -158,3 +141,23 @@ class MediaCodecVideoCapabilityProvider(
                 VideoCodec.DVH1 -> "video/dolby-vision"
             }
 }
+
+/**
+ * 软件解码选择器，与 [dev.frost819.newbv.player.impl.exo.ExoMediaPlayer] 保持一致：
+ * 仅选 `OMX.google.` / `c2.android.` 开头的解码器，无软解时回退全部解码器。
+ *
+ * 选流判定与诊断包的解码能力矩阵共用它，两处对「软解」的定义才一致。
+ */
+@OptIn(UnstableApi::class)
+internal fun softwareDecoderSelector(): MediaCodecSelector =
+    MediaCodecSelector { mimeType, requiresSecureDecoder, requiresTunnelingDecoder ->
+        val all =
+            MediaCodecUtil.getDecoderInfos(
+                mimeType,
+                requiresSecureDecoder,
+                requiresTunnelingDecoder,
+            )
+        all
+            .filter { it.name.startsWith("OMX.google.") || it.name.startsWith("c2.android.") }
+            .ifEmpty { all }
+    }

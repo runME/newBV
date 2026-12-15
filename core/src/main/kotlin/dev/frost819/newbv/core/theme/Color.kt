@@ -51,6 +51,9 @@ object BVColors {
     /** 未缓冲轨道：中性暗灰，暗画面下仍有轮廓、亮画面下不会喧宾夺主。 */
     val PlayerSeekInactive = Color(0xFF4F4F4F)
 
+    /** 弹幕热力条（高能进度条）：暖色高亮，与已播放段的紫区分开；按密度调透明度叠在轨道上方。 */
+    val PlayerSeekHeat = Color(0xFFFFC26B)
+
     /** 深色主题中性色。 */
     val DarkBackground = Color(0xFF171717)
     val DarkSurface = Color(0xFF222222)
