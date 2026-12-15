@@ -10,6 +10,8 @@ import dev.frost819.newbv.BuildConfig
 import dev.frost819.newbv.app.data.AccountRepositoryImpl
 import dev.frost819.newbv.app.data.VideoInfoRepository
 import dev.frost819.newbv.app.data.danmaku.DanmakuFilterRepository
+import dev.frost819.newbv.app.diagnostics.DiagnosticsCollector
+import dev.frost819.newbv.app.network.DiagnosticsBundleStore
 import dev.frost819.newbv.app.network.HttpServer
 import dev.frost819.newbv.biliapi.http.BiliHttpApi
 import dev.frost819.newbv.biliapi.http.util.useSharedBiliClient
@@ -43,6 +45,7 @@ import dev.frost819.newbv.data.repository.SearchHistoryRepositoryImpl
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.okhttp.OkHttp
 import io.ktor.client.plugins.HttpTimeout
+import okhttp3.OkHttpClient
 import java.io.File
 import java.io.FileNotFoundException
 import java.util.concurrent.TimeUnit
@@ -367,6 +370,26 @@ object NetworkModule {
         }
 
     /**
+     * 提供诊断包来源单例（[DiagnosticsCollector]），供局域网日志页与 [HttpServer] 使用。
+     *
+     * 诊断包写到 `cacheDir/diagnostics`，最多保留几份（见 [DiagnosticsCollector.create]）。
+     * 探测视频 CDN 用播放器的 [OkHttpClient]（带 bilivideo 的自定义 CA），探测结果才与播放时一致。
+     */
+    @Provides
+    @Singleton
+    fun provideDiagnosticsBundleStore(
+        @ApplicationContext context: Context,
+        crashHandler: CrashHandler,
+        playerHttpClient: OkHttpClient,
+    ): DiagnosticsBundleStore =
+        DiagnosticsCollector(
+            context = context,
+            crashHandler = crashHandler,
+            outputDir = File(context.cacheDir, "diagnostics"),
+            playerHttpClient = playerHttpClient,
+        )
+
+    /**
      * 提供 [HttpServer] 单例。
      *
      * Ktor 本地日志管理服务器，在随机端口启动，提供 Web UI 和 REST API。
@@ -374,8 +397,9 @@ object NetworkModule {
      * - 用户通过浏览器访问日志管理页面
      * - 下载日志文件（手动/崩溃日志）
      * - 创建手动日志
+     * - 生成 / 下载诊断包
      *
-     * 依赖 [CrashHandler]（日志文件读写）。
+     * 依赖 [CrashHandler]（日志文件读写）与 [DiagnosticsBundleStore]（诊断包）。
      * 由 [dev.frost819.newbv.app.BVApplication] 在应用启动时调用 [HttpServer.start] 启动。
      */
     @Provides
@@ -383,6 +407,7 @@ object NetworkModule {
     fun provideHttpServer(
         @ApplicationContext context: Context,
         crashHandler: CrashHandler,
+        diagnosticsBundleStore: DiagnosticsBundleStore,
     ): HttpServer {
         val assetProvider: (String) -> ByteArray? = { path ->
             runCatching {
@@ -402,6 +427,7 @@ object NetworkModule {
             assetProvider = assetProvider,
             logFileProvider = logFileProvider,
             manualLogCreator = manualLogCreator,
+            diagnosticsBundleStore = diagnosticsBundleStore,
         )
     }
 }

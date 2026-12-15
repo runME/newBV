@@ -41,6 +41,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.tv.material3.ListItem
 import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Text
+import dev.frost819.newbv.app.viewmodel.settings.LogViewerUiState
 import dev.frost819.newbv.app.viewmodel.settings.LogViewerViewModel
 import dev.frost819.newbv.core.focus.touchClickable
 import io.github.g0dkar.qrcode.QRCode
@@ -51,10 +52,11 @@ import java.io.File
 /**
  * 日志查看页。
  *
- * 左右分栏布局：左侧为日志文件列表和手动创建按钮，右侧为二维码。
+ * 左右分栏布局：左侧为日志文件列表、「手动保存日志」与「导出诊断包」两项，右侧为二维码。
  *
  * 二维码内容根据焦点动态切换：
  * - 焦点在「手动保存日志」按钮上：二维码编码服务器首页 URL
+ * - 焦点在「导出诊断包」上：二维码编码最近一次生成的诊断包的下载 URL（按确认键生成）
  * - 焦点在某个日志文件上：二维码编码该文件的下载 URL
  *
  * @param onBack 返回上一页。
@@ -67,8 +69,7 @@ fun LogViewerScreen(
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
 
-    var selectedFile by remember { mutableStateOf<File?>(null) }
-    var isCreateFocused by remember { mutableStateOf(true) }
+    var qrTarget by remember { mutableStateOf<QrTarget>(QrTarget.Home) }
     var qrImage by remember { mutableStateOf<ImageBitmap?>(null) }
 
     val focusRequester = remember { FocusRequester() }
@@ -77,16 +78,18 @@ fun LogViewerScreen(
         runCatching { focusRequester.requestFocus() }
     }
 
-    LaunchedEffect(selectedFile, isCreateFocused, uiState.serverAddress) {
+    LaunchedEffect(qrTarget, uiState.serverAddress, uiState.diagnosticsBundle) {
         if (uiState.serverAddress.isEmpty()) {
             qrImage = null
             return@LaunchedEffect
         }
         val url =
-            if (isCreateFocused) {
-                viewModel.getServerUrl()
-            } else {
-                selectedFile?.let { viewModel.getFileUrl(it) } ?: viewModel.getServerUrl()
+            when (val target = qrTarget) {
+                QrTarget.Home -> viewModel.getServerUrl()
+                QrTarget.Diagnostics ->
+                    uiState.diagnosticsBundle?.let { viewModel.getDiagnosticsUrl(it) }
+                        ?: viewModel.getServerUrl()
+                is QrTarget.LogFile -> viewModel.getFileUrl(target.file)
             }
         qrImage = generateQrCode(url)
     }
@@ -129,10 +132,7 @@ fun LogViewerScreen(
                                 Modifier
                                     .focusRequester(focusRequester)
                                     .onFocusChanged {
-                                        if (it.hasFocus) {
-                                            isCreateFocused = true
-                                            selectedFile = null
-                                        }
+                                        if (it.hasFocus) qrTarget = QrTarget.Home
                                     }.touchClickable(onClick = { viewModel.createManualLog() }),
                             selected = false,
                             onClick = { viewModel.createManualLog() },
@@ -142,14 +142,29 @@ fun LogViewerScreen(
                         )
                     }
 
+                    item {
+                        ListItem(
+                            modifier =
+                                Modifier
+                                    .onFocusChanged {
+                                        if (it.hasFocus) qrTarget = QrTarget.Diagnostics
+                                    }.touchClickable(onClick = { viewModel.exportDiagnostics() }),
+                            selected = false,
+                            onClick = { viewModel.exportDiagnostics() },
+                            headlineContent = {
+                                Text(text = "导出诊断包")
+                            },
+                            supportingContent = {
+                                Text(text = diagnosticsStatusText(uiState))
+                            },
+                        )
+                    }
+
                     items(items = uiState.logFiles, key = { it.name }) { file ->
                         ListItem(
                             modifier =
                                 Modifier.onFocusChanged {
-                                    if (it.hasFocus) {
-                                        isCreateFocused = false
-                                        selectedFile = file
-                                    }
+                                    if (it.hasFocus) qrTarget = QrTarget.LogFile(file)
                                 },
                             selected = false,
                             onClick = {},
@@ -200,7 +215,14 @@ fun LogViewerScreen(
                         // 访问码随服务启动才生成：没就绪时别展示半句「输入访问码 」
                         text =
                             if (uiState.isServerReady) {
-                                "浏览器打开 ${uiState.serverAddress}，输入访问码 ${uiState.accessToken}\n或扫码直接进入日志管理"
+                                when (qrTarget) {
+                                    QrTarget.Diagnostics ->
+                                        uiState.diagnosticsBundle?.let { bundle ->
+                                            "诊断包已生成（${bundle.length() / 1024} KB），扫码下载；按确认键重新生成\n浏览器打开 ${uiState.serverAddress} 也可在网页上导出"
+                                        } ?: "按确认键生成诊断包（设备、编解码、网络、日志），生成后扫码下载"
+                                    else ->
+                                        "浏览器打开 ${uiState.serverAddress}，输入访问码 ${uiState.accessToken}\n或扫码直接进入日志管理"
+                                }
                             } else {
                                 "正在启动日志服务..."
                             },
@@ -226,7 +248,7 @@ fun LogViewerScreen(
                                 horizontalAlignment = Alignment.CenterHorizontally,
                                 verticalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
-                                if (isCreateFocused) Text(text = "正在获取端口……")
+                                if (qrTarget is QrTarget.Home) Text(text = "正在获取端口……")
                                 CircularProgressIndicator()
                             }
                         }
@@ -236,6 +258,29 @@ fun LogViewerScreen(
         }
     }
 }
+
+/** 右侧二维码当前编码的目标，随焦点切换。 */
+private sealed interface QrTarget {
+    /** 「手动保存日志」：服务器首页。 */
+    data object Home : QrTarget
+
+    /** 「导出诊断包」：最近一次生成的诊断包。 */
+    data object Diagnostics : QrTarget
+
+    /** 某个日志文件。 */
+    data class LogFile(
+        val file: File,
+    ) : QrTarget
+}
+
+/** 「导出诊断包」一行的说明文字。 */
+private fun diagnosticsStatusText(state: LogViewerUiState): String =
+    when {
+        state.diagnosticsExporting -> "正在生成（设备、编解码、网络、日志）…"
+        state.diagnosticsError -> "生成失败，按确认键重试"
+        state.diagnosticsBundle != null -> "已生成，按确认键重新生成；焦点在此项时右侧二维码可下载"
+        else -> "设备信息、编解码、网络诊断与日志打成 zip，不含登录凭证"
+    }
 
 /**
  * 生成二维码图片。

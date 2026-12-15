@@ -7,6 +7,7 @@ import android.os.Build
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import dagger.hilt.android.lifecycle.HiltViewModel
+import dev.frost819.newbv.app.network.DiagnosticsBundleStore
 import dev.frost819.newbv.app.network.HttpServer
 import dev.frost819.newbv.core.log.CrashHandler
 import dev.frost819.newbv.core.log.Loggers
@@ -15,6 +16,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import java.io.File
 import java.net.Inet4Address
@@ -24,12 +26,16 @@ import javax.inject.Inject
 /**
  * 日志查看页 ViewModel。
  *
- * 管理 [HttpServer] 生命周期和日志文件列表。
+ * 管理 [HttpServer] 生命周期、日志文件列表与诊断包导出。
  * 进入页面时启动 HTTP 服务器，离开时停止。
+ *
+ * 诊断包：电视端按「导出诊断包」生成 zip（[exportDiagnostics]），右侧二维码切到该包的
+ * 下载地址，手机扫码取走；也可以在网页端一键生成并下载。
  *
  * @param application 用于获取 filesDir 和 assets。
  * @param httpServer 本地 HTTP 日志服务器。
  * @param crashHandler 崩溃处理器（提供崩溃/手动日志列表）。
+ * @param diagnosticsBundleStore 诊断包来源（生成、列出）。
  */
 @HiltViewModel
 class LogViewerViewModel
@@ -38,6 +44,7 @@ class LogViewerViewModel
         application: Application,
         private val httpServer: HttpServer,
         private val crashHandler: CrashHandler,
+        private val diagnosticsBundleStore: DiagnosticsBundleStore,
     ) : AndroidViewModel(application) {
         private val logger = Loggers.get("LogViewerViewModel")
 
@@ -99,6 +106,40 @@ class LogViewerViewModel
                 crashHandler.createManualLog()
                 refreshLogs()
             }
+        }
+
+        /**
+         * 生成诊断包（设备 / 编解码 / 网络 / 日志的 zip）。
+         *
+         * 要跑 logcat、getprop 与网络探测，耗时数秒：期间 [LogViewerUiState.diagnosticsExporting] 为 true，
+         * 遥控器连按不会重复生成。生成中保留上一次的包，失败时置 [LogViewerUiState.diagnosticsError]。
+         */
+        fun exportDiagnostics() {
+            if (_uiState.value.diagnosticsExporting) return
+            // 必须在启动协程前同步置位：连按确认键时第二次调用可能先于协程调度
+            _uiState.update { it.copy(diagnosticsExporting = true, diagnosticsError = false) }
+            viewModelScope.launch(Dispatchers.IO) {
+                val bundle = diagnosticsBundleStore.create()
+                _uiState.update {
+                    it.copy(
+                        diagnosticsExporting = false,
+                        diagnosticsBundle = bundle ?: it.diagnosticsBundle,
+                        diagnosticsError = bundle == null,
+                    )
+                }
+            }
+        }
+
+        /**
+         * 获取诊断包的下载 URL（带访问码）。
+         *
+         * @param file [LogViewerUiState.diagnosticsBundle]
+         * @return 形如 `http://192.168.1.100:12345/api/diagnostics/newbv_diagnostics_xxx.zip?token=<访问码>` 的 URL
+         */
+        fun getDiagnosticsUrl(file: File): String {
+            val addr = _uiState.value.serverAddress
+            val path = "/api/diagnostics/${file.name}"
+            return httpServer.getAuthorizedUrl(addr, path) ?: "http://$addr$path"
         }
 
         /**
@@ -193,10 +234,16 @@ class LogViewerViewModel
  * @property serverAddress HTTP 服务器地址（`host:port`）。
  * @property accessToken 本次启动的访问码：局域网里的每个请求都要带它，见 [HttpServer]。
  * @property isServerReady 服务器是否已启动并获取到端口。
+ * @property diagnosticsExporting 是否正在生成诊断包。
+ * @property diagnosticsBundle 最近一次生成的诊断包；重新生成失败时保留上一次的。
+ * @property diagnosticsError 最近一次生成诊断包是否失败。
  */
 data class LogViewerUiState(
     val logFiles: List<File> = emptyList(),
     val serverAddress: String = "",
     val accessToken: String = "",
     val isServerReady: Boolean = false,
+    val diagnosticsExporting: Boolean = false,
+    val diagnosticsBundle: File? = null,
+    val diagnosticsError: Boolean = false,
 )

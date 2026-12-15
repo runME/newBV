@@ -102,6 +102,10 @@
             const btnOpen = document.getElementById("btnOpenCreateDialog");
             const btnCancel = document.getElementById("btnCreateCancel");
             const btnConfirm = document.getElementById("btnCreateConfirm");
+            const diagDialog = document.getElementById("diagnosticsDialog");
+            const btnOpenDiag = document.getElementById("btnOpenDiagnosticsDialog");
+            const btnDiagCancel = document.getElementById("btnDiagnosticsCancel");
+            const btnDiagConfirm = document.getElementById("btnDiagnosticsConfirm");
 
             if (btnOpen && dialog) btnOpen.addEventListener("click", () => (dialog.open = true));
             if (btnCancel && dialog)
@@ -114,6 +118,21 @@
                         typeof window.LogService.createManualAndDownload === "function"
                     ) {
                         await window.LogService.createManualAndDownload();
+                    }
+                });
+
+            if (btnOpenDiag && diagDialog)
+                btnOpenDiag.addEventListener("click", () => (diagDialog.open = true));
+            if (btnDiagCancel && diagDialog)
+                btnDiagCancel.addEventListener("click", () => (diagDialog.open = false));
+            if (btnDiagConfirm && diagDialog)
+                btnDiagConfirm.addEventListener("click", async () => {
+                    diagDialog.open = false;
+                    if (
+                        window.LogService &&
+                        typeof window.LogService.exportDiagnostics === "function"
+                    ) {
+                        await window.LogService.exportDiagnostics();
                     }
                 });
 
@@ -133,6 +152,7 @@
         <mdui-button-icon></mdui-button-icon>
         <mdui-top-app-bar-title>日志管理</mdui-top-app-bar-title>
         <div style="flex-grow: 1"></div>
+        <mdui-button-icon id="btnOpenDiagnosticsDialog" icon="bug_report" style="color: rgba(var(--mdui-color-primary))"></mdui-button-icon>
         <mdui-button-icon id="btnOpenCreateDialog" icon="sim_card_download" style="color: rgba(var(--mdui-color-primary))"></mdui-button-icon>
     </mdui-top-app-bar>
 
@@ -159,6 +179,15 @@
 
         <mdui-button slot="action" variant="text" id="btnCreateCancel">取消</mdui-button>
         <mdui-button slot="action" variant="filled" id="btnCreateConfirm">确认</mdui-button>
+    </mdui-dialog>
+
+    <mdui-dialog id="diagnosticsDialog" headline="导出诊断包">
+        <div>把设备信息、编解码能力、网络诊断、当前日志与最近的手动 / 崩溃日志打成一个 zip 并下载，
+            用于排查特定机型的问题（如 4K 播放失败）。生成需要几秒钟；登录凭证不包含在内，
+            但日志里可能有账号标识与观看记录，请只发给信任的人。</div>
+
+        <mdui-button slot="action" variant="text" id="btnDiagnosticsCancel">取消</mdui-button>
+        <mdui-button slot="action" variant="filled" id="btnDiagnosticsConfirm">生成并下载</mdui-button>
     </mdui-dialog>
 
     <mdui-navigation-bar value="item-1" style="background-color: rgba(var(--mdui-color-surface-container-low))">

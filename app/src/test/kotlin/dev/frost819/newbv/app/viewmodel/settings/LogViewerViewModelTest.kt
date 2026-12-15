@@ -2,6 +2,7 @@ package dev.frost819.newbv.app.viewmodel.settings
 
 import android.app.Application
 import com.google.common.truth.Truth.assertThat
+import dev.frost819.newbv.app.network.DiagnosticsBundleStore
 import dev.frost819.newbv.app.network.HttpServer
 import dev.frost819.newbv.core.log.CrashHandler
 import io.mockk.every
@@ -33,6 +34,7 @@ class LogViewerViewModelTest {
     private val testDispatcher = StandardTestDispatcher()
     private lateinit var httpServer: HttpServer
     private lateinit var crashHandler: CrashHandler
+    private lateinit var diagnosticsBundleStore: DiagnosticsBundleStore
     private lateinit var viewModel: LogViewerViewModel
     private lateinit var tempDir: File
 
@@ -51,8 +53,9 @@ class LogViewerViewModelTest {
         crashHandler = mockk(relaxed = true)
         every { crashHandler.listManualLogs() } returns emptyList()
         every { crashHandler.listCrashLogs() } returns emptyList()
+        diagnosticsBundleStore = mockk(relaxed = true)
         val app = mockk<Application>(relaxed = true)
-        viewModel = LogViewerViewModel(app, httpServer, crashHandler)
+        viewModel = LogViewerViewModel(app, httpServer, crashHandler, diagnosticsBundleStore)
 
         Thread.sleep(300)
     }
@@ -201,5 +204,65 @@ class LogViewerViewModelTest {
     fun `onCleared stops httpServer`() {
         httpServer.stop()
         verify { httpServer.stop() }
+    }
+
+    // ── exportDiagnostics ─────────────────────────────────────────────
+
+    @Test
+    fun `exportDiagnostics stores the bundle and clears the exporting flag`() {
+        val bundle = File(tempDir, "newbv_diagnostics_20260101-010203.zip").apply { writeText("PK") }
+        every { diagnosticsBundleStore.create() } returns bundle
+
+        viewModel.exportDiagnostics()
+        Thread.sleep(300)
+
+        val state = viewModel.uiState.value
+        assertThat(state.diagnosticsExporting).isFalse()
+        assertThat(state.diagnosticsBundle).isEqualTo(bundle)
+        assertThat(state.diagnosticsError).isFalse()
+    }
+
+    @Test
+    fun `exportDiagnostics flags an error and keeps the previous bundle when creation fails`() {
+        val previous = File(tempDir, "newbv_diagnostics_20260101-000000.zip").apply { writeText("PK") }
+        every { diagnosticsBundleStore.create() } returns previous
+        viewModel.exportDiagnostics()
+        Thread.sleep(300)
+        every { diagnosticsBundleStore.create() } returns null
+
+        viewModel.exportDiagnostics()
+        Thread.sleep(300)
+
+        val state = viewModel.uiState.value
+        assertThat(state.diagnosticsExporting).isFalse()
+        assertThat(state.diagnosticsError).isTrue()
+        assertThat(state.diagnosticsBundle).isEqualTo(previous)
+    }
+
+    @Test
+    fun `exportDiagnostics ignores repeated calls while one export is in flight`() {
+        every { diagnosticsBundleStore.create() } answers {
+            Thread.sleep(400)
+            File(tempDir, "newbv_diagnostics_20260101-010203.zip").apply { writeText("PK") }
+        }
+
+        viewModel.exportDiagnostics()
+        assertThat(viewModel.uiState.value.diagnosticsExporting).isTrue()
+        viewModel.exportDiagnostics()
+        viewModel.exportDiagnostics()
+        Thread.sleep(900)
+
+        verify(exactly = 1) { diagnosticsBundleStore.create() }
+        assertThat(viewModel.uiState.value.diagnosticsExporting).isFalse()
+    }
+
+    @Test
+    fun `getDiagnosticsUrl points at the bundle download route with the access token`() {
+        val bundle = File("newbv_diagnostics_20260101-010203.zip")
+
+        val url = viewModel.getDiagnosticsUrl(bundle)
+
+        assertThat(url).startsWith("http://")
+        assertThat(url).endsWith("/api/diagnostics/newbv_diagnostics_20260101-010203.zip?token=$ACCESS_TOKEN")
     }
 }

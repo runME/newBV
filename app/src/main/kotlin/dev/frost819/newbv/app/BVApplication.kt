@@ -14,6 +14,7 @@ import dagger.hilt.android.HiltAndroidApp
 import dev.frost819.newbv.BuildConfig
 import dev.frost819.newbv.app.data.danmaku.DanmakuFilterRepository
 import dev.frost819.newbv.app.network.HttpServer
+import dev.frost819.newbv.app.network.cast.CastReceiver
 import dev.frost819.newbv.app.util.CacheManager
 import dev.frost819.newbv.biliapi.http.BiliHttpApi
 import dev.frost819.newbv.biliapi.http.util.BiliNetworkConfig
@@ -44,6 +45,7 @@ import javax.inject.Provider
  * 2. [Prefs] 偏好设置初始化（阻塞读取 DataStore 首帧）
  * 3. [CrashHandler] 全局崩溃处理（通过 Hilt 注入，构造时自动 install）
  * 4. [HttpServer] 本地日志管理服务器（通过 Hilt 注入，按需启动）
+ * 5. [CastReceiver] 投屏接收端（通过 Hilt 注入，按「其他设置」里的开关在 IO 线程启动）
  */
 @HiltAndroidApp
 class BVApplication : Application() {
@@ -70,6 +72,9 @@ class BVApplication : Application() {
     @Inject
     lateinit var danmakuFilterRepository: DanmakuFilterRepository
 
+    @Inject
+    lateinit var castReceiver: CastReceiver
+
     /**
      * 播放器与 CDN 测速共用的 OkHttpClient。
      *
@@ -81,6 +86,9 @@ class BVApplication : Application() {
 
     override fun onCreate() {
         super.onCreate()
+
+        // 越早越好：主线程磁盘 / 网络、泄漏这类问题要在任何初始化之前就开始盯（只在 debug 包）
+        if (BuildConfig.DEBUG) installStrictMode()
 
         // 最先接好日志出口，后面所有初始化里的 bili-api 日志都能进 Logcat
         installBiliApiLogSink()
@@ -187,6 +195,13 @@ class BVApplication : Application() {
         // 预热后单例已就绪，首次进播放器时不再阻塞主线程。
         CoroutineScope(Dispatchers.IO + SupervisorJob()).launch {
             playerHttpClientProvider.get()
+        }
+
+        // 投屏接收端：绑定端口、加入组播组都是阻塞操作，放到 IO 线程；开关在「其他设置」
+        if (Prefs.castReceiverEnabled) {
+            CoroutineScope(Dispatchers.IO + SupervisorJob()).launch {
+                castReceiver.start()
+            }
         }
     }
 

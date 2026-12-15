@@ -61,6 +61,7 @@ class HttpServerTest {
             file
         },
         accessTokenProvider: () -> String = ::newAccessToken,
+        diagnosticsBundleStore: DiagnosticsBundleStore? = null,
     ): HttpServer {
         // 带默认值的构造参数让既有用例只需传自己关心的那一项
         return HttpServer(
@@ -68,6 +69,7 @@ class HttpServerTest {
             logFileProvider = { logFiles.toList() },
             manualLogCreator = manualLogCreator,
             accessTokenProvider = accessTokenProvider,
+            diagnosticsBundleStore = diagnosticsBundleStore,
         )
     }
 
@@ -367,6 +369,116 @@ class HttpServerTest {
             )
 
         assertThat(reply.status).isEqualTo(200)
+    }
+
+    // ── API: /api/diagnostics ─────────────────────────────────────────
+
+    /** 诊断包夹具：create() 落一个假 zip，list() 列出目录里所有包。 */
+    private class FakeBundleStore(
+        private val dir: File,
+        private val failCreate: Boolean = false,
+    ) : DiagnosticsBundleStore {
+        var createCalls = 0
+
+        override fun create(): File? {
+            createCalls++
+            if (failCreate) return null
+            val name = DiagnosticsBundleStore.fileNameFor(java.util.Date())
+            return File(dir, name).apply { writeText("PK fake zip $createCalls") }
+        }
+
+        override fun list(): List<File> =
+            dir.listFiles { file -> DiagnosticsBundleStore.isBundleFileName(file.name) }?.toList().orEmpty()
+    }
+
+    @Test
+    fun `POST diagnostics export creates the bundle and returns it as an attachment`() {
+        val store = FakeBundleStore(tempDir)
+        replaceServer(newServer(diagnosticsBundleStore = store))
+
+        val reply = exchange("POST", "/api/diagnostics/export", token = server.getAccessToken())
+
+        assertThat(reply.status).isEqualTo(200)
+        assertThat(reply.body).contains("PK fake zip 1")
+        assertThat(reply.header("Content-Disposition")).contains("attachment")
+        assertThat(reply.header("Content-Disposition")).contains(".zip")
+        assertThat(store.createCalls).isEqualTo(1)
+    }
+
+    @Test
+    fun `POST diagnostics export returns 500 when creation fails`() {
+        replaceServer(newServer(diagnosticsBundleStore = FakeBundleStore(tempDir, failCreate = true)))
+
+        val reply = exchange("POST", "/api/diagnostics/export", token = server.getAccessToken())
+
+        assertThat(reply.status).isEqualTo(500)
+        assertThat(reply.body).contains("diagnostics")
+    }
+
+    @Test
+    fun `POST diagnostics export returns 501 when no store is configured`() {
+        val reply = exchange("POST", "/api/diagnostics/export", token = server.getAccessToken())
+
+        assertThat(reply.status).isEqualTo(501)
+    }
+
+    @Test
+    fun `GET diagnostics export is rejected with 405 and creates nothing`() {
+        val store = FakeBundleStore(tempDir)
+        replaceServer(newServer(diagnosticsBundleStore = store))
+
+        val (status, _) = httpGet("/api/diagnostics/export")
+
+        assertThat(status).isEqualTo(405)
+        assertThat(store.createCalls).isEqualTo(0)
+    }
+
+    @Test
+    fun `POST diagnostics export without the access token is rejected and creates nothing`() {
+        val store = FakeBundleStore(tempDir)
+        replaceServer(newServer(diagnosticsBundleStore = store))
+
+        assertThat(exchange("POST", "/api/diagnostics/export", token = null).status).isEqualTo(401)
+        assertThat(store.createCalls).isEqualTo(0)
+    }
+
+    @Test
+    fun `GET diagnostics filename downloads an existing bundle`() {
+        val store = FakeBundleStore(tempDir)
+        val bundle = store.create() ?: throw IllegalStateException("bundle not created")
+        replaceServer(newServer(diagnosticsBundleStore = store))
+
+        val (status, body) = httpGet("/api/diagnostics/${bundle.name}")
+
+        assertThat(status).isEqualTo(200)
+        assertThat(body).isEqualTo("PK fake zip 1")
+    }
+
+    @Test
+    fun `GET diagnostics filename returns 404 for a bundle that does not exist`() {
+        replaceServer(newServer(diagnosticsBundleStore = FakeBundleStore(tempDir)))
+
+        val (status, _) = httpGet("/api/diagnostics/newbv_diagnostics_20260101-010203.zip")
+
+        assertThat(status).isEqualTo(404)
+    }
+
+    @Test
+    fun `GET diagnostics filename returns 403 for names outside the bundle pattern`() {
+        replaceServer(newServer(diagnosticsBundleStore = FakeBundleStore(tempDir)))
+
+        assertThat(httpGet("/api/diagnostics/logs_manual_2026-01-01_10:00:00.log").first).isEqualTo(403)
+        assertThat(httpGet("/api/diagnostics/..%2Flogs_manual_2026-01-01_10:00:00.log").first).isIn(listOf(403, 404))
+        assertThat(httpGet("/api/diagnostics/newbv_diagnostics_20260101-010203.zip.part").first).isEqualTo(403)
+    }
+
+    @Test
+    fun `GET diagnostics filename without the access token is rejected`() {
+        val store = FakeBundleStore(tempDir)
+        val bundle = store.create() ?: throw IllegalStateException("bundle not created")
+        replaceServer(newServer(diagnosticsBundleStore = store))
+
+        assertThat(exchange("GET", "/api/diagnostics/${bundle.name}", token = null).status).isEqualTo(401)
     }
 
     // ── 辅助方法 ──────────────────────────────────────────────────────

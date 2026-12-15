@@ -27,7 +27,9 @@ import io.ktor.server.routing.Route
 import io.ktor.server.routing.get
 import io.ktor.server.routing.post
 import io.ktor.server.routing.routing
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import java.io.File
@@ -64,6 +66,8 @@ internal fun newAccessToken(): String {
  * - `GET /api/logs/list` — 手动日志和崩溃日志文件列表 JSON
  * - `GET /api/logs/{filename}` — 下载指定日志文件
  * - `POST /api/logs/create-manual-and-download` — 创建手动日志并下载
+ * - `POST /api/diagnostics/export` — 生成诊断包并下载（须配置 [diagnosticsBundleStore]）
+ * - `GET /api/diagnostics/{filename}` — 下载已生成的诊断包（电视端生成、手机扫码下载）
  *
  * ## 访问控制
  *
@@ -80,12 +84,14 @@ internal fun newAccessToken(): String {
  * @param logFileProvider 日志文件列表函数，返回所有可管理的日志文件。
  * @param manualLogCreator 手动日志创建函数，返回生成的文件，失败返回 null。
  * @param accessTokenProvider 访问码生成函数，每次 [start] 调用一次；测试时可替换成固定值。
+ * @param diagnosticsBundleStore 诊断包来源；为 null 时诊断包路由回 501（测试 / 不带诊断功能时）。
  */
 class HttpServer(
     private val assetProvider: (String) -> ByteArray?,
     private val logFileProvider: () -> List<File>,
     private val manualLogCreator: () -> File?,
     private val accessTokenProvider: () -> String = ::newAccessToken,
+    private val diagnosticsBundleStore: DiagnosticsBundleStore? = null,
 ) {
     private val logger = Loggers.get("HttpServer")
 
@@ -258,6 +264,7 @@ class HttpServer(
             homeRoute()
             staticAssetsRoute()
             logsApiRoute()
+            diagnosticsApiRoute()
         }
     }
 
@@ -326,15 +333,7 @@ class HttpServer(
                 logFileProvider().find { it.name == filename }
                     ?: return@get call.respondText("file not found", status = HttpStatusCode.NotFound)
 
-            call.response.header(
-                HttpHeaders.ContentDisposition,
-                ContentDisposition.Attachment
-                    .withParameter(
-                        ContentDisposition.Parameters.FileName,
-                        file.name,
-                    ).toString(),
-            )
-            call.respondFile(file)
+            call.respondAttachment(file)
         }
 
         // 创建手动日志并下载。有副作用，只接受 POST（见类说明的「访问控制」）
@@ -347,15 +346,7 @@ class HttpServer(
                 )
             }
 
-            call.response.header(
-                HttpHeaders.ContentDisposition,
-                ContentDisposition.Attachment
-                    .withParameter(
-                        ContentDisposition.Parameters.FileName,
-                        file.name,
-                    ).toString(),
-            )
-            call.respondFile(file)
+            call.respondAttachment(file)
         }
 
         // 旧版网页用的 GET 入口：明确回 405，别让它落进下面的 {filename} 路由、被当成文件名拦成 403
@@ -363,6 +354,67 @@ class HttpServer(
             call.response.header(HttpHeaders.Allow, HttpMethod.Post.value)
             call.respondText("method not allowed, use POST", status = HttpStatusCode.MethodNotAllowed)
         }
+    }
+
+    /** 诊断包 API：网页端一键生成并下载；电视端生成后由手机按文件名下载。 */
+    private fun Route.diagnosticsApiRoute() {
+        // 生成诊断包并下载。要跑 logcat / getprop / 网络探测，有副作用且耗时，只接受 POST
+        post("/api/diagnostics/export") {
+            val store =
+                diagnosticsBundleStore
+                    ?: return@post call.respondText(
+                        "diagnostics not available",
+                        status = HttpStatusCode.NotImplemented,
+                    )
+            val file = withContext(Dispatchers.IO) { store.create() }
+            if (file == null || !file.exists()) {
+                return@post call.respondText(
+                    "create diagnostics bundle failed",
+                    status = HttpStatusCode.InternalServerError,
+                )
+            }
+
+            logger.info { "Diagnostics bundle ${file.name} downloaded via web" }
+            call.respondAttachment(file)
+        }
+
+        get("/api/diagnostics/export") {
+            call.response.header(HttpHeaders.Allow, HttpMethod.Post.value)
+            call.respondText("method not allowed, use POST", status = HttpStatusCode.MethodNotAllowed)
+        }
+
+        // 下载已生成的诊断包：文件名白名单，只放行本应用生成的包
+        get("/api/diagnostics/{filename}") {
+            val filename =
+                call.parameters["filename"]
+                    ?: return@get call.respondText("filename is null", status = HttpStatusCode.NotFound)
+
+            if (!DiagnosticsBundleStore.isBundleFileName(filename)) {
+                return@get call.respondText("forbidden", status = HttpStatusCode.Forbidden)
+            }
+
+            val store = diagnosticsBundleStore
+            val file =
+                store
+                    ?.list()
+                    ?.find { it.name == filename && it.isFile }
+                    ?: return@get call.respondText("file not found", status = HttpStatusCode.NotFound)
+
+            call.respondAttachment(file)
+        }
+    }
+
+    /** 以附件形式返回文件，浏览器直接下载并保留原文件名。 */
+    private suspend fun ApplicationCall.respondAttachment(file: File) {
+        response.header(
+            HttpHeaders.ContentDisposition,
+            ContentDisposition.Attachment
+                .withParameter(
+                    ContentDisposition.Parameters.FileName,
+                    file.name,
+                ).toString(),
+        )
+        respondFile(file)
     }
 
     // ── 辅助方法 ──────────────────────────────────────────────────────

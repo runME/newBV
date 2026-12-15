@@ -177,11 +177,13 @@ class CrashHandler(
     /**
      * 收集 logcat 输出为文本。
      *
-     * 读取最近 10000 行 logcat（threadtime 格式）。
+     * 读取最近 10000 行 logcat（threadtime 格式）；与手动 / 崩溃日志用同一条命令和同一套回退
+     * （个别系统不认 `--pid`，输出为空时不过滤进程重跑）。诊断包也用它取当前 logcat。
+     * 阻塞调用，须在后台线程执行。
      *
-     * @return logcat 文本，失败返回空字符串。
+     * @return logcat 文本，失败返回空字符串
      */
-    private fun collectLogcatText(): String =
+    fun collectLogcatText(): String =
         runCatching {
             readProcessOutput(logcatCommand).ifBlank { readProcessOutput(unfilteredLogcatCommand) }
         }.onFailure {

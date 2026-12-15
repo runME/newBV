@@ -4,6 +4,8 @@
 // - GET /api/logs/list -> JSON Array [{ name, size, lastModified, type }]
 // - GET /api/logs/{filename} -> 下载（保持原文件名）
 // - POST /api/logs/create-manual-and-download -> 生成并下载
+// - POST /api/diagnostics/export -> 生成诊断包（设备/编解码/网络/日志的 zip）并下载
+// - GET /api/diagnostics/{filename} -> 下载已生成的诊断包（电视端生成后扫码用）
 
 (function () {
   "use strict";
@@ -136,17 +138,27 @@
 
   // 生成并下载手动日志。这是有副作用的操作，服务端只接受 POST：
   // 浏览器的预加载、爬虫的探测请求发不出 POST，不会在用户不知情时生成一堆日志
-  async function createManualAndDownload() {
+  function postAndDownload(action) {
     var form = document.createElement("form");
     form.method = "post";
-    form.action = "/api/logs/create-manual-and-download";
+    form.action = action;
     form.target = "_blank";
     document.body.appendChild(form);
     form.submit();
     document.body.removeChild(form);
+  }
+
+  async function createManualAndDownload() {
+    postAndDownload("/api/logs/create-manual-and-download");
     setTimeout(function () {
       refresh().catch(function () { });
     }, 1500);
+  }
+
+  // 生成并下载诊断包：要在电视上跑 logcat / getprop / 网络探测，耗时数秒，
+  // 新标签页会一直等着响应；失败时服务端回 500 文本，用户在新标签页能看到
+  function exportDiagnostics() {
+    postAndDownload("/api/diagnostics/export");
   }
 
   function init(opts) {
@@ -158,6 +170,7 @@
   window.LogService = {
     init: init,
     refresh: refresh,
-    createManualAndDownload: createManualAndDownload
+    createManualAndDownload: createManualAndDownload,
+    exportDiagnostics: exportDiagnostics
   };
 })();
