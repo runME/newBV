@@ -24,6 +24,7 @@ import dev.frost819.newbv.app.ui.component.player.ifElse
 import dev.frost819.newbv.app.ui.component.player.menu.component.MenuListItem
 import dev.frost819.newbv.app.ui.component.settings.displayName
 import dev.frost819.newbv.app.viewmodel.player.MenuFocusState
+import dev.frost819.newbv.core.focus.isConfirm
 import dev.frost819.newbv.data.datastore.SleepTimerOption
 
 /**
@@ -60,7 +61,7 @@ fun SleepTimerMenuList(
                     .padding(horizontal = 8.dp)
                     .onPreviewKeyEvent {
                         if (it.type == KeyEventType.KeyUp) {
-                            if (listOf(Key.Enter, Key.DirectionCenter).contains(it.key)) {
+                            if (it.isConfirm()) {
                                 return@onPreviewKeyEvent false
                             }
                             return@onPreviewKeyEvent true

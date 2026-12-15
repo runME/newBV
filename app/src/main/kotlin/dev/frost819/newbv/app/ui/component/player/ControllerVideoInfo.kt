@@ -69,6 +69,7 @@ import dev.frost819.newbv.app.util.formatHourMinSec
 import dev.frost819.newbv.biliapi.entity.video.VideoShot
 import dev.frost819.newbv.biliapi.entity.video.VideoViewPoint
 import dev.frost819.newbv.biliapi.entity.video.season.SkipRanges
+import dev.frost819.newbv.core.focus.isConfirmOrSpace
 import dev.frost819.newbv.core.focus.touchClickable
 import dev.frost819.newbv.core.theme.BVTheme
 import kotlinx.coroutines.delay
@@ -664,26 +665,26 @@ private fun ControllerSeekBar(
                         }
                     }
                 }.onKeyEvent {
-                    when (it.key) {
-                        Key.DirectionCenter, Key.Enter, Key.Spacebar -> {
+                    when {
+                        it.isConfirmOrSpace() -> {
                             if (it.type == KeyEventType.KeyUp) return@onKeyEvent true
                             if (isSeeking) onSeekGoTime() else onPlayPause()
                             true
                         }
 
-                        Key.DirectionLeft, Key.MediaRewind -> {
+                        it.key == Key.DirectionLeft || it.key == Key.MediaRewind -> {
                             if (it.type == KeyEventType.KeyUp) return@onKeyEvent true
                             onDirectionLeft()
                             true
                         }
 
-                        Key.DirectionRight, Key.MediaFastForward -> {
+                        it.key == Key.DirectionRight || it.key == Key.MediaFastForward -> {
                             if (it.type == KeyEventType.KeyUp) return@onKeyEvent true
                             onDirectionRight()
                             true
                         }
 
-                        Key.DirectionDown -> {
+                        it.key == Key.DirectionDown -> {
                             if (it.type == KeyEventType.KeyUp) return@onKeyEvent true
                             buttonsFocusRequester.requestFocus()
                             true

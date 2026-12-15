@@ -18,6 +18,7 @@ import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.unit.dp
 import dev.frost819.newbv.app.ui.component.player.ifElse
+import dev.frost819.newbv.core.focus.isConfirm
 
 /**
  * 多选菜单列表。
@@ -45,7 +46,7 @@ fun CheckBoxMenuList(
             modifier
                 .onPreviewKeyEvent {
                     if (it.type == KeyEventType.KeyUp) {
-                        if (listOf(Key.Enter, Key.DirectionCenter).contains(it.key)) {
+                        if (it.isConfirm()) {
                             return@onPreviewKeyEvent false
                         }
                         return@onPreviewKeyEvent true

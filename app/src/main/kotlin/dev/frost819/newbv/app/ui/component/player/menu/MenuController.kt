@@ -40,6 +40,7 @@ import dev.frost819.newbv.biliapi.entity.video.Subtitle
 import dev.frost819.newbv.biliapi.entity.video.SubtitleAiStatus
 import dev.frost819.newbv.biliapi.entity.video.SubtitleAiType
 import dev.frost819.newbv.biliapi.entity.video.SubtitleType
+import dev.frost819.newbv.core.focus.isConfirm
 import dev.frost819.newbv.data.datastore.Audio
 import dev.frost819.newbv.data.datastore.DanmakuType
 import dev.frost819.newbv.data.datastore.SleepTimerOption
@@ -244,7 +245,7 @@ private fun MenuControllerContent(
                     modifier =
                         Modifier.onPreviewKeyEvent {
                             if (it.type == KeyEventType.KeyUp) {
-                                if (listOf(Key.Enter, Key.DirectionCenter).contains(it.key)) {
+                                if (it.isConfirm()) {
                                     return@onPreviewKeyEvent false
                                 }
                                 return@onPreviewKeyEvent true

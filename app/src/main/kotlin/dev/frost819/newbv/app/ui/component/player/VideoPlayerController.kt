@@ -57,6 +57,7 @@ import dev.frost819.newbv.app.viewmodel.player.AiSummaryUiState
 import dev.frost819.newbv.app.viewmodel.player.VideoPlayerMenuNavItem
 import dev.frost819.newbv.biliapi.entity.video.Subtitle
 import dev.frost819.newbv.bilisubtitle.entity.SubtitleItem
+import dev.frost819.newbv.core.focus.PLAY_CONTROL_CONFIRM_KEYS
 import dev.frost819.newbv.core.theme.BVTheme
 import dev.frost819.newbv.core.theme.ThemeMode
 import dev.frost819.newbv.data.datastore.Prefs
@@ -361,7 +362,7 @@ fun VideoPlayerController(
     }
 
     fun handleKeyEvent(event: KeyEvent): Boolean {
-        val confirmKeys = listOf(Key.DirectionCenter, Key.Enter, Key.Spacebar)
+        val confirmKeys = PLAY_CONTROL_CONFIRM_KEYS
 
         // 非 confirm 键的 KeyUp 事件消费掉
         if (event.type == KeyEventType.KeyUp && event.key !in confirmKeys) {

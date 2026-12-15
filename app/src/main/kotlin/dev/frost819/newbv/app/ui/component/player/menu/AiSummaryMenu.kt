@@ -35,6 +35,7 @@ import dev.frost819.newbv.app.ui.component.ScrollableText
 import dev.frost819.newbv.app.ui.component.player.menu.component.MenuListItem
 import dev.frost819.newbv.app.viewmodel.player.AiSummaryUiState
 import dev.frost819.newbv.biliapi.entity.video.VideoAiSummary
+import dev.frost819.newbv.core.focus.isConfirm
 import dev.frost819.newbv.core.focus.touchClickable
 
 /** 提纲里一段话在菜单里显示的时间前缀（`mm:ss`；超过一小时带小时位）。 */
@@ -75,7 +76,7 @@ fun AiSummaryMenuList(
                 .width(PANEL_WIDTH)
                 .onPreviewKeyEvent {
                     if (it.type == KeyEventType.KeyUp) {
-                        if (listOf(Key.Enter, Key.DirectionCenter).contains(it.key)) {
+                        if (it.isConfirm()) {
                             return@onPreviewKeyEvent false
                         }
                         return@onPreviewKeyEvent true

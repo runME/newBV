@@ -34,6 +34,7 @@ import dev.frost819.newbv.app.ui.action.player.DanmakuSettingAction
 import dev.frost819.newbv.app.ui.component.player.menu.LiveMenuController
 import dev.frost819.newbv.biliapi.repositories.LivePlayLine
 import dev.frost819.newbv.biliapi.repositories.LiveQuality
+import dev.frost819.newbv.core.focus.PLAY_CONTROL_CONFIRM_KEYS
 import dev.frost819.newbv.core.theme.BVTheme
 import dev.frost819.newbv.core.theme.ThemeMode
 import dev.frost819.newbv.danmaku.config.DanmakuState
@@ -140,7 +141,7 @@ fun LivePlayerController(
     }
 
     fun handleKeyEvent(event: KeyEvent): Boolean {
-        val confirmKeys = listOf(Key.DirectionCenter, Key.Enter, Key.Spacebar)
+        val confirmKeys = PLAY_CONTROL_CONFIRM_KEYS
 
         if (event.type == KeyEventType.KeyUp && event.key !in confirmKeys) {
             return true

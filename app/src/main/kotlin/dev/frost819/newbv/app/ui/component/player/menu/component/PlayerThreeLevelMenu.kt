@@ -28,6 +28,7 @@ import androidx.compose.ui.unit.dp
 import dev.frost819.newbv.app.ui.component.player.ifElse
 import dev.frost819.newbv.app.viewmodel.player.LocalMenuFocusStateData
 import dev.frost819.newbv.app.viewmodel.player.MenuFocusState
+import dev.frost819.newbv.core.focus.isConfirm
 
 /**
  * 视频播放器三级设置菜单布局。
@@ -87,7 +88,7 @@ fun <T> PlayerThreeLevelMenu(
                     .padding(horizontal = 8.dp)
                     .onPreviewKeyEvent {
                         if (it.type == KeyEventType.KeyUp) {
-                            if (listOf(Key.Enter, Key.DirectionCenter).contains(it.key)) {
+                            if (it.isConfirm()) {
                                 return@onPreviewKeyEvent false
                             }
                             return@onPreviewKeyEvent true

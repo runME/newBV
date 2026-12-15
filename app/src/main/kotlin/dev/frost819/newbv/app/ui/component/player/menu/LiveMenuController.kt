@@ -41,6 +41,7 @@ import dev.frost819.newbv.app.viewmodel.player.VideoPlayerDanmakuFilterMenuItem
 import dev.frost819.newbv.app.viewmodel.player.VideoPlayerDanmakuMenuItem
 import dev.frost819.newbv.biliapi.repositories.LivePlayLine
 import dev.frost819.newbv.biliapi.repositories.LiveQuality
+import dev.frost819.newbv.core.focus.isConfirm
 import dev.frost819.newbv.danmaku.config.DanmakuState
 import dev.frost819.newbv.data.datastore.DanmakuType
 
@@ -169,7 +170,7 @@ private fun LiveMenuControllerContent(
                     modifier =
                         Modifier.onPreviewKeyEvent {
                             if (it.type == KeyEventType.KeyUp) {
-                                if (listOf(Key.Enter, Key.DirectionCenter).contains(it.key)) {
+                                if (it.isConfirm()) {
                                     return@onPreviewKeyEvent false
                                 }
                                 return@onPreviewKeyEvent true
