@@ -35,13 +35,12 @@ data class Timestamp(
     fun getBccTime(): Float = hours * 60 * 60 + minutes * 60 + seconds + milliSeconds / 1000f
 
     fun getSrtTime(): String {
-        val h = String.format("%02d", hours)
-        val m = String.format("%02d", minutes)
-        val s = String.format("%02d", seconds)
-        var ms = "$milliSeconds"
-        while (ms.length < 3) {
-            ms += "0"
-        }
+        // 不用 String.format：%02d 会跟着系统语言走（阿拉伯语区域会输出阿拉伯数字），
+        // 毫秒也要在前面补零：以前写在末尾，33ms 变成 330ms（属性测试往返时抓到的）
+        val h = hours.toString().padStart(2, '0')
+        val m = minutes.toString().padStart(2, '0')
+        val s = seconds.toString().padStart(2, '0')
+        val ms = milliSeconds.toString().padStart(3, '0')
         return "$h:$m:$s,$ms"
     }
 }

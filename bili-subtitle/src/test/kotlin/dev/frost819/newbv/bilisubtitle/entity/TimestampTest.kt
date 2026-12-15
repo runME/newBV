@@ -164,14 +164,15 @@ class TimestampTest {
 
     @Test
     fun `getSrtTime pads single digit millis to three places`() {
+        // 以前这里断言 ,500：补零补在了末尾，5ms 被写成 500ms。SRT 往返的属性测试抓到后改成前面补零
         val ts = Timestamp(0, 0, 0, 5)
-        assertThat(ts.getSrtTime()).isEqualTo("00:00:00,500")
+        assertThat(ts.getSrtTime()).isEqualTo("00:00:00,005")
     }
 
     @Test
     fun `getSrtTime pads two digit millis to three places`() {
         val ts = Timestamp(0, 0, 0, 50)
-        assertThat(ts.getSrtTime()).isEqualTo("00:00:00,500")
+        assertThat(ts.getSrtTime()).isEqualTo("00:00:00,050")
     }
 
     @Test

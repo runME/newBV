@@ -148,11 +148,9 @@ class SubtitleParserTest {
     }
 
     @Test
-    fun `parse srt with empty string throws IndexOutOfBounds`() {
-        // Empty string → lines = [""], parser tries to read time line at index 1 → exception
-        org.junit.jupiter.api.assertThrows<IndexOutOfBoundsException> {
-            SubtitleParser.fromSrtString("")
-        }
+    fun `parse srt with empty string returns empty list`() {
+        // 以前这里断言抛 IndexOutOfBounds；坏文件不该把播放器带崩，解析器改为跳过没有时间轴的内容
+        assertThat(SubtitleParser.fromSrtString("")).isEmpty()
     }
 
     @Test
