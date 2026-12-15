@@ -4,6 +4,7 @@ import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import dagger.hilt.android.lifecycle.HiltViewModel
+import dev.frost819.newbv.app.data.BlockRepository
 import dev.frost819.newbv.app.ui.state.search.SearchResultItem
 import dev.frost819.newbv.app.ui.state.search.SearchResultUiState
 import dev.frost819.newbv.app.ui.state.search.TypedSearchResult
@@ -34,6 +35,7 @@ import dev.frost819.newbv.data.datastore.ApiType as DataApiType
  *
  * @param searchRepository 搜索数据仓库
  * @param savedStateHandle 导航参数（keyword）
+ * @param blockRepository 用户黑名单：视频结果里不再出现拉黑 UP 的稿件
  */
 @HiltViewModel
 class SearchResultViewModel
@@ -41,6 +43,7 @@ class SearchResultViewModel
     constructor(
         private val searchRepository: SearchRepository,
         savedStateHandle: SavedStateHandle,
+        private val blockRepository: BlockRepository,
     ) : ViewModel() {
         private val logger = Loggers.get("SearchResultViewModel")
 
@@ -137,7 +140,11 @@ class SearchResultViewModel
                     if (generation != searchGeneration) return@onSuccess
                     val newItems =
                         when (type) {
-                            SearchType.Video -> searchResult.videos.map { SearchResultItem.VideoItem(it) }
+                            // 黑名单在放进状态前过滤；取消屏蔽后要重新搜索才会出现
+                            SearchType.Video ->
+                                blockRepository
+                                    .filterUnblocked(searchResult.videos) { it.mid }
+                                    .map { SearchResultItem.VideoItem(it) }
                             SearchType.MediaBangumi, SearchType.MediaFt ->
                                 searchResult.pgcs.map {
                                     SearchResultItem.PgcItem(

@@ -3,6 +3,7 @@ package dev.frost819.newbv.app.viewmodel.player
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import dagger.hilt.android.lifecycle.HiltViewModel
+import dev.frost819.newbv.app.data.BlockRepository
 import dev.frost819.newbv.app.data.VideoInfoRepository
 import dev.frost819.newbv.app.entity.player.VideoListItem
 import dev.frost819.newbv.biliapi.entity.video.RelatedVideo
@@ -20,6 +21,8 @@ import javax.inject.Inject
  * 管理分集列表和相关视频，提供上下集查找功能。
  * 观察 [VideoInfoRepository] 的共享状态，自动同步更新。
  *
+ * @param videoInfoRepository 应用级视频信息
+ * @param blockRepository 用户黑名单：相关视频里不再出现拉黑 UP 的稿件
  * @see VideoListState
  */
 @HiltViewModel
@@ -27,6 +30,7 @@ class VideoListViewModel
     @Inject
     constructor(
         private val videoInfoRepository: VideoInfoRepository,
+        private val blockRepository: BlockRepository,
     ) : ViewModel() {
         private val _videoListState = MutableStateFlow(VideoListState())
         val videoListState = _videoListState.asStateFlow()
@@ -61,7 +65,12 @@ class VideoListViewModel
                     if (aid != 0L && detail?.aid == aid) detail.relatedVideos else emptyList()
                 }.distinctUntilChanged()
                     .collect { list ->
-                        _videoListState.update { it.copy(relatedVideos = list) }
+                        // 黑名单在放进状态前过滤；取消屏蔽后要切一次视频才会重新出现
+                        _videoListState.update {
+                            it.copy(
+                                relatedVideos = blockRepository.filterUnblocked(list) { video -> video.author?.mid },
+                            )
+                        }
                     }
             }
         }

@@ -5,6 +5,7 @@ import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.datastore.preferences.core.Preferences
 import androidx.lifecycle.SavedStateHandle
 import com.google.common.truth.Truth.assertThat
+import dev.frost819.newbv.app.data.BlockRepository
 import dev.frost819.newbv.app.ui.state.search.SearchResultItem
 import dev.frost819.newbv.biliapi.repositories.SearchFilterDuration
 import dev.frost819.newbv.biliapi.repositories.SearchFilterOrderType
@@ -47,6 +48,7 @@ class SearchResultViewModelTest {
     private val testDispatcher = StandardTestDispatcher()
 
     private lateinit var searchRepo: SearchRepository
+    private lateinit var blockRepository: BlockRepository
     private lateinit var viewModel: SearchResultViewModel
 
     companion object {
@@ -162,6 +164,7 @@ class SearchResultViewModelTest {
         runBlocking { Prefs.clear() }
 
         searchRepo = mockk()
+        blockRepository = BlockRepository()
 
         coEvery {
             searchRepo.searchType(
@@ -223,7 +226,7 @@ class SearchResultViewModelTest {
             )
         } returns fakeLiveRoomSearchResult(listOf(fakeLiveRoomResult(1718159119L)))
 
-        viewModel = SearchResultViewModel(searchRepo, SavedStateHandle())
+        viewModel = SearchResultViewModel(searchRepo, SavedStateHandle(), blockRepository)
     }
 
     @AfterEach
@@ -338,6 +341,7 @@ class SearchResultViewModelTest {
                 SearchResultViewModel(
                     searchRepo,
                     SavedStateHandle(mapOf("keyword" to "测试")),
+                    blockRepository,
                 )
             advanceUntilIdle()
 
@@ -362,7 +366,7 @@ class SearchResultViewModelTest {
     @Test
     fun `init does not search when SavedStateHandle keyword is blank`() =
         runTest(testDispatcher) {
-            val vm = SearchResultViewModel(searchRepo, SavedStateHandle())
+            val vm = SearchResultViewModel(searchRepo, SavedStateHandle(), blockRepository)
             advanceUntilIdle()
 
             assertThat(vm.uiState.value.keyword).isEmpty()
@@ -722,5 +726,31 @@ class SearchResultViewModelTest {
             coVerify(atLeast = initialCallCount) {
                 searchRepo.searchType(any(), any(), any(), any(), any(), any(), any())
             }
+        }
+
+    @Test
+    fun `videos from blocked uploaders are left out of the results`() =
+        runTest(testDispatcher) {
+            blockRepository.block(mid = 100L, name = "被屏蔽的 UP")
+            coEvery {
+                searchRepo.searchType(
+                    keyword = any(),
+                    type = SearchType.Video,
+                    tid = any(),
+                    order = any(),
+                    duration = any(),
+                    page = any(),
+                    preferApiType = any(),
+                )
+            } returns fakeVideoSearchResult(listOf(fakeVideoResult(1), fakeVideoResult(2).copy(mid = 200L)))
+
+            viewModel = SearchResultViewModel(searchRepo, SavedStateHandle(mapOf("keyword" to "测试")), blockRepository)
+            advanceUntilIdle()
+
+            val videos =
+                viewModel.uiState.value.results[SearchType.Video]!!
+                    .items
+                    .filterIsInstance<SearchResultItem.VideoItem>()
+            assertThat(videos.map { it.video.aid }).containsExactly(2L)
         }
 }

@@ -6,6 +6,7 @@ import androidx.datastore.preferences.core.Preferences
 import com.google.common.truth.Truth.assertThat
 import dev.frost819.newbv.app.data.AccountRepositoryImpl
 import dev.frost819.newbv.app.data.AccountUiState
+import dev.frost819.newbv.app.data.BlockRepository
 import dev.frost819.newbv.biliapi.entity.home.RecommendData
 import dev.frost819.newbv.biliapi.entity.home.RecommendPage
 import dev.frost819.newbv.biliapi.entity.rank.PopularVideoData
@@ -55,6 +56,7 @@ class HomeViewModelTest {
     private lateinit var recommendRepo: RecommendVideoRepository
     private lateinit var userRepo: UserRepository
     private lateinit var accountRepo: AccountRepositoryImpl
+    private lateinit var blockRepository: BlockRepository
     private lateinit var viewModel: HomeViewModel
 
     companion object {
@@ -115,6 +117,7 @@ class HomeViewModelTest {
         recommendRepo = mockk()
         userRepo = mockk()
         accountRepo = mockk()
+        blockRepository = BlockRepository()
         every { accountRepo.uiState } returns MutableStateFlow(AccountUiState())
 
         coEvery { recommendRepo.getRecommendVideos(any(), any()) } returns
@@ -137,7 +140,7 @@ class HomeViewModelTest {
             )
     }
 
-    private fun createViewModel() = HomeViewModel(recommendRepo, userRepo, accountRepo)
+    private fun createViewModel() = HomeViewModel(recommendRepo, userRepo, accountRepo, blockRepository)
 
     @AfterEach
     fun tearDown() {
@@ -766,5 +769,23 @@ class HomeViewModelTest {
 
             assertThat(viewModel.uiState.value.popularError).isFalse()
             assertThat(viewModel.uiState.value.popularItems).isNotEmpty()
+        }
+
+    @Test
+    fun `videos from blocked uploaders are left out of recommend and popular`() =
+        runTest(testDispatcher) {
+            blockRepository.block(mid = 100L, name = "被屏蔽的 UP")
+            coEvery { recommendRepo.getRecommendVideos(any(), any()) } returns
+                RecommendData(items = listOf(fakeUgcItem(1)), nextPage = RecommendPage())
+            coEvery { recommendRepo.getPopularVideos(any(), any()) } returns
+                PopularVideoData(list = listOf(fakeUgcItem(1)), nextPage = PopularVideoPage(), noMore = false)
+            viewModel = createViewModel()
+            advanceUntilIdle()
+
+            assertThat(viewModel.uiState.value.recommendItems).isEmpty()
+            assertThat(viewModel.uiState.value.popularItems).isEmpty()
+            // 过滤不是错误：底部不该出现「重试」
+            assertThat(viewModel.uiState.value.recommendError).isFalse()
+            assertThat(viewModel.uiState.value.popularError).isFalse()
         }
 }

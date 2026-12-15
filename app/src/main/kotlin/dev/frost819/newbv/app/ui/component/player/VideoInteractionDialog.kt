@@ -9,9 +9,11 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Block
 import androidx.compose.material.icons.outlined.Paid
 import androidx.compose.material.icons.outlined.StarBorder
 import androidx.compose.material.icons.outlined.ThumbUp
+import androidx.compose.material.icons.rounded.Block
 import androidx.compose.material.icons.rounded.Paid
 import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.ThumbUp
@@ -42,6 +44,8 @@ import dev.frost819.newbv.core.theme.BVTheme
  * @param onCoin 投币
  * @param onFavorite 收藏/取消收藏
  * @param onOneClickTriple 长按点赞触发一键三连
+ * @param authorBlocked 当前视频的 UP 是否已被拉黑（null 表示不知道 UP 是谁，按钮不可用）
+ * @param onToggleBlock 拉黑 / 取消拉黑当前视频的 UP：推荐、热门、搜索与相关视频里不再出现 TA 的稿件
  * @param onDismiss 关闭回调
  * @param onShortcutAction 弹窗内自定义快捷键动作回调，返回 true 表示已处理；
  *   为 null 时不拦截任何按键。Dialog 是独立窗口，按键不会回到播放器根节点，
@@ -54,6 +58,8 @@ fun VideoInteractionDialog(
     onCoin: () -> Unit,
     onFavorite: () -> Unit,
     onOneClickTriple: () -> Unit,
+    authorBlocked: Boolean?,
+    onToggleBlock: () -> Unit,
     onDismiss: () -> Unit,
     onShortcutAction: ((PlayerCustomShortcutAction) -> Boolean)? = null,
 ) {
@@ -129,6 +135,19 @@ fun VideoInteractionDialog(
                                 },
                             onClick = onFavorite,
                         )
+
+                        // 只影响本机的推荐过滤，不动 B 站账号的「拉黑」关系
+                        InteractionAction(
+                            text = if (authorBlocked == true) "已屏蔽" else "屏蔽TA",
+                            icon =
+                                if (authorBlocked == true) {
+                                    Icons.Rounded.Block
+                                } else {
+                                    Icons.Outlined.Block
+                                },
+                            onClick = onToggleBlock,
+                            enabled = authorBlocked != null,
+                        )
                     }
                 }
             }
@@ -142,6 +161,7 @@ private fun InteractionAction(
     icon: ImageVector,
     onClick: () -> Unit,
     onLongClick: (() -> Unit)? = null,
+    enabled: Boolean = true,
 ) {
     Surface(
         modifier =
@@ -150,6 +170,7 @@ private fun InteractionAction(
                 .touchClickable(onClick = onClick, onLongClick = onLongClick),
         onClick = onClick,
         onLongClick = onLongClick,
+        enabled = enabled,
         shape = ClickableSurfaceDefaults.shape(shape = MaterialTheme.shapes.medium),
         colors =
             ClickableSurfaceDefaults.colors(
@@ -185,6 +206,8 @@ private fun VideoInteractionDialogPreview() {
             onLike = {},
             onCoin = {},
             onFavorite = {},
+            authorBlocked = false,
+            onToggleBlock = {},
             onOneClickTriple = {},
             onDismiss = {},
         )
@@ -206,6 +229,8 @@ private fun VideoInteractionDialogAllDonePreview() {
             onLike = {},
             onCoin = {},
             onFavorite = {},
+            authorBlocked = false,
+            onToggleBlock = {},
             onOneClickTriple = {},
             onDismiss = {},
         )

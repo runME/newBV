@@ -4,6 +4,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dev.frost819.newbv.app.data.AccountRepositoryImpl
+import dev.frost819.newbv.app.data.BlockRepository
 import dev.frost819.newbv.app.viewmodel.common.LatestRequest
 import dev.frost819.newbv.biliapi.entity.home.RecommendPage
 import dev.frost819.newbv.biliapi.entity.rank.PopularVideoData
@@ -62,6 +63,7 @@ data class HomeUiState(
  * @property recommendVideoRepository 推荐/热门数据仓库。
  * @property userRepository 动态数据仓库。
  * @property accountRepository 账户仓库（监听登录状态变化）。
+ * @property blockRepository 用户黑名单：推荐与热门里不再出现拉黑 UP 的稿件
  */
 @HiltViewModel
 class HomeViewModel
@@ -70,6 +72,7 @@ class HomeViewModel
         private val recommendVideoRepository: RecommendVideoRepository,
         private val userRepository: UserRepository,
         private val accountRepository: AccountRepositoryImpl,
+        private val blockRepository: BlockRepository,
     ) : ViewModel() {
         private val logger = Loggers.get("HomeViewModel")
 
@@ -172,8 +175,12 @@ class HomeViewModel
                         _uiState.update { it.copy(recommendHasMore = false) }
                         break
                     }
+                    // 黑名单在放进状态前过滤；取消屏蔽后要刷新才会重新出现
                     _uiState.update {
-                        it.copy(recommendItems = it.recommendItems + data.items)
+                        it.copy(
+                            recommendItems =
+                                it.recommendItems + blockRepository.filterUnblocked(data.items) { it.authorMid },
+                        )
                     }
                     loadCount++
                     if (!isFirstLoad || _uiState.value.recommendItems.size >= 24) break
@@ -235,7 +242,11 @@ class HomeViewModel
                     popularNextPage = data.nextPage
                     _uiState.update {
                         it.copy(
-                            popularItems = it.popularItems + data.list,
+                            popularItems =
+                                it.popularItems +
+                                    blockRepository.filterUnblocked(
+                                        data.list,
+                                    ) { it.authorMid },
                             popularHasMore = !data.noMore,
                         )
                     }

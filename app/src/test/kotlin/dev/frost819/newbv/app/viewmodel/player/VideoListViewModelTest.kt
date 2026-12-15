@@ -1,6 +1,8 @@
 package dev.frost819.newbv.app.viewmodel.player
 
+import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import com.google.common.truth.Truth.assertThat
+import dev.frost819.newbv.app.data.BlockRepository
 import dev.frost819.newbv.app.data.VideoInfoRepository
 import dev.frost819.newbv.app.entity.player.VideoListItem
 import dev.frost819.newbv.biliapi.entity.user.Author
@@ -9,16 +11,22 @@ import dev.frost819.newbv.biliapi.entity.video.UserActions
 import dev.frost819.newbv.biliapi.entity.video.VideoDetail
 import dev.frost819.newbv.biliapi.entity.video.VideoPage
 import dev.frost819.newbv.biliapi.repositories.VideoDetailRepository
+import dev.frost819.newbv.data.datastore.Prefs
 import io.mockk.mockk
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import org.junit.jupiter.api.AfterEach
+import org.junit.jupiter.api.BeforeAll
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.TestInstance
+import java.io.File
 import java.util.Date
 
 /**
@@ -27,11 +35,25 @@ import java.util.Date
  * 验证分集列表查找逻辑：下一集、上一集查找，
  * 以及与 [VideoInfoRepository] 的状态同步。
  */
+@TestInstance(TestInstance.Lifecycle.PER_CLASS)
 class VideoListViewModelTest {
     private val testDispatcher = StandardTestDispatcher()
     private lateinit var videoInfoRepository: VideoInfoRepository
     private lateinit var videoDetailRepository: VideoDetailRepository
+    private lateinit var blockRepository: BlockRepository
     private lateinit var viewModel: VideoListViewModel
+
+    companion object {
+        @JvmStatic
+        @BeforeAll
+        fun initPrefs() {
+            Prefs.resetForTesting()
+            val scope = CoroutineScope(Dispatchers.Unconfined + SupervisorJob())
+            val file = File.createTempFile("test_video_list_vm", ".preferences_pb")
+            file.deleteOnExit()
+            Prefs.init(PreferenceDataStoreFactory.create(scope = scope, produceFile = { file }))
+        }
+    }
 
     private val sampleVideoList =
         listOf(
@@ -45,7 +67,8 @@ class VideoListViewModelTest {
         Dispatchers.setMain(testDispatcher)
         videoDetailRepository = mockk()
         videoInfoRepository = VideoInfoRepository(videoDetailRepository)
-        viewModel = VideoListViewModel(videoInfoRepository)
+        blockRepository = BlockRepository()
+        viewModel = VideoListViewModel(videoInfoRepository, blockRepository)
     }
 
     @AfterEach
@@ -375,5 +398,28 @@ class VideoListViewModelTest {
             advanceUntilIdle()
 
             assertThat(viewModel.videoListState.value.videoList).isEmpty()
+        }
+
+    @Test
+    fun `related videos from blocked uploaders are left out`() =
+        runTest(testDispatcher) {
+            blockRepository.block(mid = 1L, name = "UP")
+            videoInfoRepository.updateVideoDetail(
+                fakeVideoDetail(
+                    aid = 1,
+                    relatedVideos =
+                        listOf(
+                            fakeRelatedVideo(11),
+                            fakeRelatedVideo(12).copy(author = Author(mid = 2L, name = "别的 UP", face = "")),
+                        ),
+                ),
+            )
+            viewModel.setCurrentAid(1)
+            advanceUntilIdle()
+
+            assertThat(
+                viewModel.videoListState.value.relatedVideos
+                    .map { it.aid },
+            ).containsExactly(12L)
         }
 }
