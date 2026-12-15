@@ -13,6 +13,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import dagger.hilt.android.AndroidEntryPoint
+import dev.frost819.newbv.app.network.cast.CastCommandBus
 import dev.frost819.newbv.app.ui.navigation.AppNavHost
 import dev.frost819.newbv.app.ui.navigation.HomeRoute
 import dev.frost819.newbv.core.interaction.InteractionTracker
@@ -42,6 +43,10 @@ class MainActivity : ComponentActivity() {
     @Inject
     lateinit var interactionTracker: InteractionTracker
 
+    /** 投屏指令总线：手机端发来的「播放」指令由 [AppNavHost] 落成导航。 */
+    @Inject
+    lateinit var castCommandBus: CastCommandBus
+
     override fun onCreate(savedInstanceState: Bundle?) {
         installSplashScreen()
         super.onCreate(savedInstanceState)
@@ -64,7 +69,7 @@ class MainActivity : ComponentActivity() {
                     LocalInteractionTracker provides interactionTracker,
                 ) {
                     Surface(modifier = Modifier.fillMaxSize()) {
-                        AppNavHost(startDestination = HomeRoute)
+                        AppNavHost(startDestination = HomeRoute, castCommandBus = castCommandBus)
                     }
                 }
             }

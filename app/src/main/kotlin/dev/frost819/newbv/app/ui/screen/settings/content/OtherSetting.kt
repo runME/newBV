@@ -16,6 +16,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Switch
 import androidx.tv.material3.Text
@@ -26,6 +27,7 @@ import dev.frost819.newbv.app.ui.component.settings.OptionDialog
 import dev.frost819.newbv.app.ui.component.settings.SettingListItem
 import dev.frost819.newbv.app.ui.component.settings.displayName
 import dev.frost819.newbv.app.ui.screen.settings.SettingsMenuNavItem
+import dev.frost819.newbv.app.viewmodel.settings.CastSettingViewModel
 import dev.frost819.newbv.biliapi.entity.IpFamilyPreference
 import dev.frost819.newbv.biliapi.http.util.BiliNetworkConfig
 import dev.frost819.newbv.data.datastore.ApiType
@@ -34,15 +36,17 @@ import dev.frost819.newbv.data.datastore.Prefs
 /**
  * 其他设置页。
  *
- * 接口选择/崩溃上报/查看日志。
+ * 接口选择/崩溃上报/投屏接收/查看日志。
  *
  * @param onNavigateToLogViewer 跳转日志查看页回调。
+ * @param castViewModel 投屏接收端开关的启停（改了立刻生效，不等下次启动）
  */
 @Composable
 fun OtherSetting(
     modifier: Modifier = Modifier,
     onNavigateToLogViewer: () -> Unit = {},
     screenFocusSaver: FocusSaver? = null,
+    castViewModel: CastSettingViewModel = hiltViewModel(),
 ) {
     val scrollState = rememberScrollState()
 
@@ -51,6 +55,7 @@ fun OtherSetting(
     var showIpFamilyDialog by remember { mutableStateOf(false) }
     var selectedIpFamily by remember { mutableStateOf(Prefs.ipFamilyPreference) }
     var crashReportEnabled by remember { mutableStateOf(Prefs.crashReportEnabled) }
+    var castReceiverEnabled by remember { mutableStateOf(Prefs.castReceiverEnabled) }
 
     Column(
         modifier =
@@ -94,6 +99,24 @@ fun OtherSetting(
             onClick = {
                 crashReportEnabled = !crashReportEnabled
                 Prefs.crashReportEnabled = crashReportEnabled
+            },
+        )
+
+        SettingListItem(
+            title = "投屏接收",
+            supportText = "手机 B 站 App 的投屏列表里出现本机（需在同一局域网）",
+            trailingContent = {
+                Switch(
+                    checked = castReceiverEnabled,
+                    onCheckedChange = {
+                        castReceiverEnabled = it
+                        castViewModel.setCastReceiverEnabled(it)
+                    },
+                )
+            },
+            onClick = {
+                castReceiverEnabled = !castReceiverEnabled
+                castViewModel.setCastReceiverEnabled(castReceiverEnabled)
             },
         )
 
