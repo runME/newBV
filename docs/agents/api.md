@@ -152,7 +152,7 @@ suspend fun getVideoPlayUrl(
 |---|---|---|
 | 收藏 | `/x/v3/fav/resource/list` 加 `keyword` | 公开收藏夹上有效：按标题和简介匹配，`info.media_count` 变成匹配的数量 |
 | UP 空间 | `/x/space/wbi/arc/search` 加 `keyword` | 匿名验证到一次有效；连着匿名调用会 412 / -352。**App 的 `space/archive/cursor` 没有关键词**，所以带着关键词时一律走 Web，哪怕用户选的是 App 接口 |
-| 历史 | Web `GET /x/web-interface/history/search?keyword=&pn=&ps=&business=`；App gRPC `History/Search(SearchReq)` | 匿名请求实测回 -101「账号未登录」（接口在、要登录）。**登录后的响应形状没有验证过**（当时手头没有登录着的设备） |
+| 历史 | Web `GET /x/web-interface/history/search?keyword=&pn=&ps=&business=`；App gRPC `History/Search(SearchReq)` | 匿名请求回 -101「账号未登录」。2026-12-16 在登录着的盒子上实测成功：搜「07」返回 2 条，标题、封面、进度、时长、UP 名都对 |
 
 历史搜索要注意的几点（`HistorySearchParser`、`HistoryRepositorySearchTest`）：
 
@@ -164,8 +164,9 @@ suspend fun getVideoPlayUrl(
   **原始条数**而不是解析出来的条数
 - Web 侧传 `business=all`，直播、专栏这些这一页展示不了的类型会夹在结果里：界面那一层会接着往后取
   （`PersonalViewModel.searchHistoryPages`，连着三页都空就当到底）
-- 解析器、仓库的单测都基于「同一组字段的游标接口 + 公开的抓包记录」写的。**拿到登录着的设备后第一件事是
-  抓一次真实响应**，对不上就改 `HistorySearchParserTest` 里的夹具和解析
+- 解析器、仓库的单测基于「同一组字段的游标接口 + 公开的抓包记录」写，成功时的响应只在盒子上用真实账号看过一次
+  （两条都是视频）。**还没见过的**：番剧（pgc）条目长什么样、直播夹在中间的页、结果多于一页时的翻页。
+  碰到解析不对，先抓一次真实响应，再改 `HistorySearchParserTest` 里的夹具和解析
 - 查接口时不要连着匿名调空间搜索：几次之内就会 -352「request was banned」（2026-12-16 在模拟器上两次搜索隔了
   90 秒就被拦，再等两分半重试就过了）。登录状态不受这个影响
 
