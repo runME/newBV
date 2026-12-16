@@ -323,7 +323,8 @@ enum class HomeTopNavItem(
 /**
  * 个人页顶部 Tab。
  *
- * 通过 ordinal 持久化，反序列化时越界回退到 [ToView]。
+ * 通过 ordinal 持久化，反序列化时越界回退到 [Favorite]（个人页默认置顶的 Tab）。
+ * 枚举顺序不是显示顺序，已有编号不能改：显示顺序见 app 模块的 `orderPersonalTabs`。
  */
 enum class PersonalTopNavItem {
     ToView,
@@ -333,8 +334,8 @@ enum class PersonalTopNavItem {
     ;
 
     companion object {
-        /** 从序号安全解析，越界返回 [ToView]。 */
-        fun fromOrdinal(ordinal: Int): PersonalTopNavItem = entries.getOrElse(ordinal) { ToView }
+        /** 从序号安全解析，越界返回 [Favorite]。 */
+        fun fromOrdinal(ordinal: Int): PersonalTopNavItem = entries.getOrElse(ordinal) { Favorite }
     }
 }
 

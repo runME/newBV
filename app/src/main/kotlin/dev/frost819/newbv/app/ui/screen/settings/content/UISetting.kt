@@ -42,6 +42,7 @@ import dev.frost819.newbv.app.ui.component.settings.SettingSwitchListItem
 import dev.frost819.newbv.app.ui.component.settings.displayName
 import dev.frost819.newbv.app.ui.screen.main.displayName
 import dev.frost819.newbv.app.ui.screen.settings.SettingsMenuNavItem
+import dev.frost819.newbv.app.util.orderPersonalTabs
 import dev.frost819.newbv.data.datastore.HomeTopNavItem
 import dev.frost819.newbv.data.datastore.LeftNaviItem
 import dev.frost819.newbv.data.datastore.PersonalTopNavItem
@@ -219,7 +220,8 @@ fun UISetting(modifier: Modifier = Modifier) {
 
     if (showPersonalPageDialog) {
         OptionDialog(
-            options = PersonalTopNavItem.entries.toTypedArray(),
+            // 选项按页签的显示顺序排，和顶栏里看到的一致；枚举顺序是持久化用的，不作显示
+            options = orderPersonalTabs(PersonalTopNavItem.Favorite).toTypedArray(),
             selectedOption = selectedFirstPersonalTopNavItem,
             onDismiss = { showPersonalPageDialog = false },
             onSelect = {

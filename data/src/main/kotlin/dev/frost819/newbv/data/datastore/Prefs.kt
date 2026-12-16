@@ -629,10 +629,15 @@ object Prefs {
         restore = { HomeTopNavItem.fromCode(it) },
     )
 
-    /** 个人页置顶 Tab。 */
+    /**
+     * 个人页置顶 Tab。
+     *
+     * 默认收藏：个人页的页签从左到右是收藏、历史、追番、稍后再看。存过的值照旧生效——以前明确选过
+     * 「稍后再看」的设备还是稍后再看在前，要在设置里重新选。
+     */
     var firstPersonalTopNavItem by pref(
         PrefKeys.firstPersonalTopNavItem,
-        PersonalTopNavItem.ToView,
+        PersonalTopNavItem.Favorite,
         save = { it.ordinal },
         restore = { PersonalTopNavItem.fromOrdinal(it) },
     )

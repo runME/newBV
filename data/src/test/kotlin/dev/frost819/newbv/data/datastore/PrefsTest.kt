@@ -184,8 +184,9 @@ class PrefsTest {
     }
 
     @Test
-    fun `default firstPersonalTopNavItem is ToView`() {
-        assertThat(Prefs.firstPersonalTopNavItem).isEqualTo(PersonalTopNavItem.ToView)
+    fun `default firstPersonalTopNavItem is Favorite`() {
+        // 个人页默认从收藏开始：页签顺序是收藏、历史、追番、稍后再看
+        assertThat(Prefs.firstPersonalTopNavItem).isEqualTo(PersonalTopNavItem.Favorite)
     }
 
     @Test
@@ -450,7 +451,7 @@ class PrefsTest {
 
     @Test
     fun `PersonalTopNavItem fromOrdinal returns default for invalid`() {
-        assertThat(PersonalTopNavItem.fromOrdinal(99999)).isEqualTo(PersonalTopNavItem.ToView)
+        assertThat(PersonalTopNavItem.fromOrdinal(99999)).isEqualTo(PersonalTopNavItem.Favorite)
     }
 
     @Test

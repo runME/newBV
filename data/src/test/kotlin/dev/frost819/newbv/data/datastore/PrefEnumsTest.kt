@@ -327,6 +327,16 @@ class PrefEnumsTest {
         assertThat(PersonalTopNavItem.fromOrdinal(3)).isEqualTo(PersonalTopNavItem.FollowingSeason)
     }
 
+    @Test
+    fun `PersonalTopNavItem keeps its stored numbers and falls back to Favorite`() {
+        // 编号是存过的偏好：显示顺序改了，编号也不能跟着改，不然老用户置顶的页签会换成别的
+        assertThat(PersonalTopNavItem.ToView.ordinal).isEqualTo(0)
+        assertThat(PersonalTopNavItem.History.ordinal).isEqualTo(1)
+        assertThat(PersonalTopNavItem.Favorite.ordinal).isEqualTo(2)
+        assertThat(PersonalTopNavItem.fromOrdinal(4)).isEqualTo(PersonalTopNavItem.Favorite)
+        assertThat(PersonalTopNavItem.fromOrdinal(-1)).isEqualTo(PersonalTopNavItem.Favorite)
+    }
+
     // ===== ThemeMode =====
 
     @Test
