@@ -42,7 +42,7 @@ interface RemoteInputApi {
      */
     suspend fun submitSearch(keyword: String): Boolean
 
-    /** 现在能不能发搜索词：电视端开着搜索输入页或搜索结果页，并且用户打开过手机输入的二维码。 */
+    /** 现在能不能发搜索词：电视端开着搜索输入页、搜索结果页或页内搜索的弹窗，并且用户打开过手机输入的二维码。 */
     fun acceptsSearch(): Boolean
 
     /** 当前黑名单。 */
@@ -73,6 +73,9 @@ interface RemoteInputApi {
  * 搜索词走 [keywords]，由 [dev.frost819.newbv.app.ui.navigation.AppNavHost] 收集并跳到搜索结果页：它一直在组合树里，
  * 所以人在结果页、搜索输入页已经不在屏幕上的时候，手机接着发也能搜。
  *
+ * 历史、收藏、空间页的页内搜索只要到了词、不跳页：弹窗开着时 [retainFilter]，这期间手机发来的词改走 [filterKeywords]
+ * （见 [submitSearch]），不记搜索历史。
+ *
  * [retain] / [release] / [activate] 只在主线程上调用（Compose 的副作用里）。
  *
  * 和日志页不会同时占用服务：日志页在设置里，搜索页在主页，导航上碰不到一起。要是以后能从搜索页进日志页，
@@ -94,10 +97,14 @@ class RemoteInputService
     ) : RemoteInputApi {
         private val logger = Loggers.get("RemoteInputService")
 
-        /** 一个还在页面上的使用者：同一个令牌可以 retain 多次，[search] 为 true 的页面在等搜索词。 */
+        /**
+         * 一个还在页面上的使用者：同一个令牌可以 retain 多次，[search] 为 true 的页面在等搜索词，
+         * [filter] 为 true 的页内搜索弹窗在等筛选用关键词（这时不走 [RemoteInputService.keywords]）。
+         */
         private class Owner(
             var count: Int,
             val search: Boolean,
+            val filter: Boolean = false,
         )
 
         /** 主线程访问。键是页面给的令牌，按引用相等比较。 */
@@ -111,6 +118,12 @@ class RemoteInputService
          */
         @Volatile
         private var searchActive = false
+
+        /**
+         * `activated` 且有页内搜索的弹窗在等词，手机发来的词要交给它。请求线程上读，所以是 volatile。
+         */
+        @Volatile
+        private var filterActive = false
 
         /**
          * 服务相关的操作排队在同一条线程上做：进了又出、出了又进时，前一次的「停」不会落到后一次的「起」后面。
@@ -136,6 +149,11 @@ class RemoteInputService
 
         /** 手机发来、电视收下的搜索词。没有回放：晚来的订阅者不该补搜一遍旧词。 */
         val keywords: SharedFlow<String> = _keywords.asSharedFlow()
+
+        private val _filterKeywords = MutableSharedFlow<String>(extraBufferCapacity = 1)
+
+        /** 手机发来、交给页内搜索去筛当前页面的词。没有回放，理由同 [keywords]。 */
+        val filterKeywords: SharedFlow<String> = _filterKeywords.asSharedFlow()
 
         init {
             scope.launch {
@@ -175,6 +193,31 @@ class RemoteInputService
         }
 
         /**
+         * 页内搜索的输入弹窗开了：手机发来的词交给它去筛当前页面，不跳到搜索结果页、不记搜索历史。
+         *
+         * 弹窗开着期间算一个在用的页面（服务不会因为别的页面都走了而停），手机页也收搜索词。
+         * 关弹窗时要配对 [releaseFilter]。同一个令牌不要和 [retain] 混用：等的是什么词，在第一次 retain 时就定了。
+         *
+         * @param owner 弹窗的令牌，按引用相等比较
+         */
+        fun retainFilter(owner: Any) {
+            val existing = owners[owner]
+            if (existing != null) {
+                existing.count++
+            } else {
+                owners[owner] = Owner(count = 1, search = false, filter = true)
+            }
+            updateServer()
+        }
+
+        /**
+         * 页内搜索的弹窗关了。令牌的 retain 都释放完之后它才算离开。
+         *
+         * @param owner [retainFilter] 时给的令牌
+         */
+        fun releaseFilter(owner: Any) = release(owner)
+
+        /**
          * 用户打开了手机输入的二维码：从这一刻起（只要还有页面在用）服务保持运行。
          */
         fun activate() {
@@ -192,6 +235,9 @@ class RemoteInputService
          */
         override suspend fun submitSearch(keyword: String): Boolean {
             if (!searchActive) return false
+            // 页内搜索的弹窗在等词时交给它：筛的是当前页面，不算一次搜索，不记历史，也不走 AppNavHost 那条跳页的路。
+            // 弹窗和搜索页同时在时以弹窗为先——它是用户此刻正在做的事
+            if (filterActive) return _filterKeywords.tryEmit(keyword)
             // 先记历史再发出去：跳到结果页之后搜索输入页就不在组合树里了，没人替它记
             searchHistoryRepository.addHistory(keyword)
             return _keywords.tryEmit(keyword)
@@ -213,7 +259,8 @@ class RemoteInputService
         /** 按「打开过二维码，并且还有页面在用」决定服务的去留。 */
         private fun updateServer() {
             val shouldRun = activated && owners.isNotEmpty()
-            searchActive = activated && owners.values.any { it.search }
+            filterActive = activated && owners.values.any { it.filter }
+            searchActive = activated && owners.values.any { it.search || it.filter }
             // 二维码立刻收起：停服务要一两秒，不能让用户对着一个已经扫不出来的码继续扫
             if (!shouldRun) _url.value = null
             // 只做排在最后的那一个状态。进了又出、出了又进时，前面被超过的「起」「停」不用各做一遍——

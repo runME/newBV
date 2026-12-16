@@ -520,4 +520,53 @@ class FavoriteRepositoryUnitTest {
             favTime = 0,
             bvid = "BV$id",
         )
+
+    // ------------------------------------------------------------------
+    // getFavoriteFolderData（页内搜索）
+    // ------------------------------------------------------------------
+
+    @Test
+    fun `getFavoriteFolderData passes a keyword through and leaves it out when blank`() =
+        runTest {
+            val listData =
+                FavoriteFolderInfoListData(
+                    info = favoriteFolderInfo(favState = 1, mediaCount = 1),
+                    medias = listOf(fakeFavoriteItem(id = 1L)),
+                    hasMore = false,
+                )
+            coEvery {
+                BiliHttpApi.getFavoriteList(any(), any(), any(), any(), any(), any(), any(), any(), any())
+            } returns BiliResponse(code = 0, message = "", data = listData)
+
+            val result =
+                repository.getFavoriteFolderData(
+                    mediaId = MEDIA_ID,
+                    preferApiType = ApiType.Web,
+                    keyword = "教程",
+                )
+
+            assertThat(result.medias).hasSize(1)
+            assertThat(result.hasMore).isFalse()
+            coVerify {
+                BiliHttpApi.getFavoriteList(
+                    mediaId = eq(MEDIA_ID),
+                    pageSize = eq(20),
+                    pageNumber = eq(1),
+                    keyword = eq("教程"),
+                    accessKey = any(),
+                )
+            }
+
+            repository.getFavoriteFolderData(mediaId = MEDIA_ID, preferApiType = ApiType.Web, keyword = "   ")
+
+            coVerify {
+                BiliHttpApi.getFavoriteList(
+                    mediaId = eq(MEDIA_ID),
+                    pageSize = eq(20),
+                    pageNumber = eq(1),
+                    keyword = isNull(),
+                    accessKey = any(),
+                )
+            }
+        }
 }

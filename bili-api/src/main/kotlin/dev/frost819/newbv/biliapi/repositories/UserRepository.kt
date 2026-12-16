@@ -166,9 +166,13 @@ class UserRepository(
         order: SpaceVideoOrder = SpaceVideoOrder.PubDate,
         page: SpaceVideoPage = SpaceVideoPage(),
         preferApiType: ApiType,
-    ): SpaceVideoData =
-        when (preferApiType) {
-            ApiType.Web -> {
+        keyword: String? = null,
+    ): SpaceVideoData {
+        // 只有 Web 接口有 keyword 参数（服务端按关键词筛这个 UP 的稿件）；App 的 space/archive/cursor 没有，
+        // 选了 App 接口也按关键词搜的时候走 Web。不带关键词时仍按 [preferApiType] 走
+        val searching = !keyword.isNullOrBlank()
+        return when {
+            searching || preferApiType == ApiType.Web -> {
                 val webSpaceVideoData =
                     BiliHttpApi
                         .getWebUserSpaceVideos(
@@ -176,11 +180,12 @@ class UserRepository(
                             order = order.value,
                             pageNumber = page.nextWebPageNumber,
                             pageSize = page.nextWebPageSize,
+                            keyword = keyword?.takeIf { it.isNotBlank() },
                         ).getResponseData()
                 SpaceVideoData.fromWebSpaceVideoData(webSpaceVideoData)
             }
 
-            ApiType.App -> {
+            else -> {
                 val appSpaceVideoData =
                     BiliHttpApi
                         .getAppUserSpaceVideos(
@@ -193,6 +198,7 @@ class UserRepository(
                 SpaceVideoData.fromAppSpaceVideoData(appSpaceVideoData)
             }
         }
+    }
 
     suspend fun getDynamicVideos(
         page: Int,

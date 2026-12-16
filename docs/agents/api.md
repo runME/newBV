@@ -142,6 +142,33 @@ suspend fun getVideoPlayUrl(
 - 第三方节点的地址写在枚举里（`SponsorBlockServer`），`code` 是持久化编号：已发布的编号不要改、不要复用。加节点是追加，不要删旧的——用户存的偏好靠它还原，删了会落到默认节点上
 - 这类功能**不建议提给上游**：原项目是因合规通知停运的，上游要不要承担这个风险由上游维护者决定
 
+### 4.7 页内搜索：让服务端搜，不在本地筛
+
+历史、收藏、UP 空间三页的页内搜索都走服务端的关键词参数（`HistoryRepository.searchHistories`、
+`FavoriteRepository.getFavoriteFolderData(keyword)`、`UserRepository.getSpaceVideos(keyword)`），不在已加载的条目里筛：
+本地只能筛到已经翻出来的那几页，服务端搜是全量的、还能翻页。三个接口的底细不一样，动之前先看清楚：
+
+| 页面 | 接口 | 实测（2026-12-16） |
+|---|---|---|
+| 收藏 | `/x/v3/fav/resource/list` 加 `keyword` | 公开收藏夹上有效：按标题和简介匹配，`info.media_count` 变成匹配的数量 |
+| UP 空间 | `/x/space/wbi/arc/search` 加 `keyword` | 匿名验证到一次有效；连着匿名调用会 412 / -352。**App 的 `space/archive/cursor` 没有关键词**，所以带着关键词时一律走 Web，哪怕用户选的是 App 接口 |
+| 历史 | Web `GET /x/web-interface/history/search?keyword=&pn=&ps=&business=`；App gRPC `History/Search(SearchReq)` | 匿名请求实测回 -101「账号未登录」（接口在、要登录）。**登录后的响应形状没有验证过**（当时手头没有登录着的设备） |
+
+历史搜索要注意的几点（`HistorySearchParser`、`HistoryRepositorySearchTest`）：
+
+- 没有命中时 `data` 或 `list` 是 null：这是空页不是失败。`BiliResponse.getResponseData()` 会在 `data` 为 null 时抛
+  `IllegalStateException`，这类接口用 `getDataOrNull()`——业务码照常抛（-101、-352），只是内容缺失时给 null
+- 条目和 `/x/web-interface/history/cursor` 是同一组字段，但类型松得多：数字常以字符串给出，`history.oid` 可能缺失
+  （先用条目自己的 `oid`，再用 `kid`）。所以不走那个严格的 `@Serializable` 模型，单独写了宽松解析：坏一条只丢一条，任何输入不抛异常
+- 接口不单独说「还有没有下一页」：按页码翻，这一页一条都没有（连直播、专栏都算上）就是到底了，所以判断翻页要看
+  **原始条数**而不是解析出来的条数
+- Web 侧传 `business=all`，直播、专栏这些这一页展示不了的类型会夹在结果里：界面那一层会接着往后取
+  （`PersonalViewModel.searchHistoryPages`，连着三页都空就当到底）
+- 解析器、仓库的单测都基于「同一组字段的游标接口 + 公开的抓包记录」写的。**拿到登录着的设备后第一件事是
+  抓一次真实响应**，对不上就改 `HistorySearchParserTest` 里的夹具和解析
+- 查接口时不要连着匿名调空间搜索：几次之内就会 -352「request was banned」（2026-12-16 在模拟器上两次搜索隔了
+  90 秒就被拦，再等两分半重试就过了）。登录状态不受这个影响
+
 ---
 
 ### 11.15 B 站业务上的隐性约束

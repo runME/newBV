@@ -22,6 +22,7 @@ import dev.frost819.newbv.biliapi.entity.season.FollowingSeasonType
 import dev.frost819.newbv.biliapi.entity.user.HistoryData
 import dev.frost819.newbv.biliapi.entity.user.HistoryItem
 import dev.frost819.newbv.biliapi.entity.user.HistoryItemType
+import dev.frost819.newbv.biliapi.entity.user.HistorySearchPage
 import dev.frost819.newbv.biliapi.entity.user.ToViewData
 import dev.frost819.newbv.biliapi.entity.user.ToViewItem
 import dev.frost819.newbv.biliapi.entity.user.ToViewItemType
@@ -1499,4 +1500,368 @@ class PersonalViewModelTest {
             awaitItem()
         }
     }
+
+    // ── 页内搜索（runME 补充）──────────────────────────────────────────
+
+    /** 打开个人页，让完整历史先加载出来（两条）。 */
+    private suspend fun TestScope.openWithHistory(): PersonalViewModel {
+        coEvery { historyRepo.getHistories(0, any()) } returns
+            fakeHistoryData(listOf(fakeHistoryItem(1), fakeHistoryItem(2)), cursor = 0)
+        return createViewModel().also { advanceUntilIdle() }
+    }
+
+    private fun historyPage(
+        vararg oids: Long,
+        hasMore: Boolean,
+    ) = HistorySearchPage(items = oids.map { fakeHistoryItem(it) }, hasMore = hasMore)
+
+    @Test
+    fun `searching the history replaces the list and pages by page number`() =
+        runTest(testDispatcher) {
+            val vm = openWithHistory()
+            coEvery { historyRepo.searchHistories("教程", 1, any()) } returns historyPage(5, hasMore = true)
+
+            vm.searchHistory("  教程 ")
+            // 词一提交列表就换成搜索结果、加载态就置上，都不等请求回来（还没让调度器跑）
+            assertThat(vm.uiState.value.historyItems).isEmpty()
+            assertThat(vm.uiState.value.historyLoading).isTrue()
+            advanceUntilIdle()
+
+            assertThat(vm.uiState.value.historyKeyword).isEqualTo("教程")
+            assertThat(
+                vm.uiState.value.historyItems
+                    .map { it.oid },
+            ).containsExactly(5L)
+
+            // 翻页走搜索接口的下一页，不再用游标接口
+            coEvery { historyRepo.searchHistories("教程", 2, any()) } returns historyPage(6, hasMore = false)
+            vm.loadHistory()
+            advanceUntilIdle()
+
+            assertThat(
+                vm.uiState.value.historyItems
+                    .map { it.oid },
+            ).containsExactly(5L, 6L).inOrder()
+            assertThat(vm.uiState.value.historyHasMore).isFalse()
+            coVerify(exactly = 1) { historyRepo.getHistories(any(), any()) }
+        }
+
+    @Test
+    fun `a blank keyword cancels the history search and clearHistorySearch does nothing otherwise`() =
+        runTest(testDispatcher) {
+            val vm = openWithHistory()
+            coEvery { historyRepo.searchHistories(any(), any(), any()) } returns historyPage(5, hasMore = false)
+            vm.searchHistory("教程")
+            advanceUntilIdle()
+            assertThat(vm.uiState.value.historyKeyword).isEqualTo("教程")
+
+            vm.searchHistory("   ")
+            advanceUntilIdle()
+
+            assertThat(vm.uiState.value.historyKeyword).isEmpty()
+            assertThat(
+                vm.uiState.value.historyItems
+                    .map { it.oid },
+            ).containsExactly(1L, 2L).inOrder()
+
+            // 没在搜索时取消什么都不做，也不会多发一次请求
+            coVerify(exactly = 2) { historyRepo.getHistories(0, any()) }
+            vm.clearHistorySearch()
+            advanceUntilIdle()
+            coVerify(exactly = 2) { historyRepo.getHistories(0, any()) }
+        }
+
+    @Test
+    fun `refreshing the history keeps the keyword and searches the first page again`() =
+        runTest(testDispatcher) {
+            val vm = openWithHistory()
+            coEvery { historyRepo.searchHistories("教程", 1, any()) } returns historyPage(5, hasMore = false)
+            vm.searchHistory("教程")
+            advanceUntilIdle()
+
+            coEvery { historyRepo.searchHistories("教程", 1, any()) } returns historyPage(7, hasMore = false)
+            vm.refreshHistory()
+            advanceUntilIdle()
+
+            assertThat(vm.uiState.value.historyKeyword).isEqualTo("教程")
+            assertThat(
+                vm.uiState.value.historyItems
+                    .map { it.oid },
+            ).containsExactly(7L)
+            coVerify(exactly = 1) { historyRepo.getHistories(any(), any()) }
+        }
+
+    @Test
+    fun `the history is not synced into the search results`() =
+        runTest(testDispatcher) {
+            val vm = openWithHistory()
+            coEvery { historyRepo.searchHistories("教程", any(), any()) } returns historyPage(5, hasMore = false)
+            vm.searchHistory("教程")
+            advanceUntilIdle()
+
+            // 看完视频回到页面：完整历史的第一页里都是不匹配的记录，不能并进搜索结果
+            vm.syncHistory()
+            advanceUntilIdle()
+
+            assertThat(
+                vm.uiState.value.historyItems
+                    .map { it.oid },
+            ).containsExactly(5L)
+            coVerify(exactly = 1) { historyRepo.getHistories(any(), any()) }
+        }
+
+    @Test
+    fun `pages of the history search that hold nothing showable are skipped`() =
+        runTest(testDispatcher) {
+            val vm = openWithHistory()
+            coEvery { historyRepo.searchHistories("直播", any(), any()) } returnsMany
+                listOf(
+                    historyPage(hasMore = true),
+                    historyPage(hasMore = true),
+                    historyPage(7, hasMore = true),
+                    historyPage(8, hasMore = false),
+                )
+
+            vm.searchHistory("直播")
+            advanceUntilIdle()
+
+            // 第 1、2 页全是直播之类的记录，第 3 页才有能看的视频
+            assertThat(
+                vm.uiState.value.historyItems
+                    .map { it.oid },
+            ).containsExactly(7L)
+            assertThat(vm.uiState.value.historyHasMore).isTrue()
+
+            // 下一页接着第 3 页往后数
+            vm.loadHistory()
+            advanceUntilIdle()
+            assertThat(
+                vm.uiState.value.historyItems
+                    .map { it.oid },
+            ).containsExactly(7L, 8L).inOrder()
+            assertThat(vm.uiState.value.historyHasMore).isFalse()
+        }
+
+    @Test
+    fun `the history search stops after several empty pages in a row`() =
+        runTest(testDispatcher) {
+            val vm = openWithHistory()
+            coEvery { historyRepo.searchHistories("直播", any(), any()) } returns historyPage(hasMore = true)
+
+            vm.searchHistory("直播")
+            advanceUntilIdle()
+
+            assertThat(vm.uiState.value.historyItems).isEmpty()
+            // 当到底了处理，不然界面上一边写着「没有匹配」一边还能往下翻
+            assertThat(vm.uiState.value.historyHasMore).isFalse()
+            assertThat(vm.uiState.value.historyLoading).isFalse()
+            coVerify(exactly = 3) { historyRepo.searchHistories("直播", any(), any()) }
+            coVerify(exactly = 0) { historyRepo.searchHistories("直播", 4, any()) }
+        }
+
+    @Test
+    fun `a failing history search shows the error and keeps the keyword`() =
+        runTest(testDispatcher) {
+            val vm = openWithHistory()
+            coEvery { historyRepo.searchHistories("教程", any(), any()) } throws RuntimeException("network error")
+
+            vm.searchHistory("教程")
+            advanceUntilIdle()
+
+            assertThat(vm.uiState.value.historyError).isTrue()
+            assertThat(vm.uiState.value.historyLoading).isFalse()
+            assertThat(vm.uiState.value.historyKeyword).isEqualTo("教程")
+            assertThat(vm.uiState.value.historyItems).isEmpty()
+        }
+
+    @Test
+    fun `changing the history keyword drops the previous search that is still in flight`() =
+        runTest(testDispatcher) {
+            val vm = openWithHistory()
+            val staleSearch = CompletableDeferred<Unit>()
+            coEvery { historyRepo.searchHistories("旧词", any(), any()) } coAnswers {
+                staleSearch.await()
+                historyPage(50, hasMore = false)
+            }
+            coEvery { historyRepo.searchHistories("新词", any(), any()) } returns historyPage(60, hasMore = false)
+
+            vm.searchHistory("旧词")
+            runCurrent()
+            vm.searchHistory("新词")
+            runCurrent()
+            staleSearch.complete(Unit)
+            advanceUntilIdle()
+
+            assertThat(vm.uiState.value.historyKeyword).isEqualTo("新词")
+            assertThat(
+                vm.uiState.value.historyItems
+                    .map { it.oid },
+            ).containsExactly(60L)
+            assertThat(vm.uiState.value.historyLoading).isFalse()
+        }
+
+    @Test
+    fun `logging out clears both keywords`() =
+        runTest(testDispatcher) {
+            val vm = openFolderWithTwoVideos()
+            coEvery { historyRepo.searchHistories("教程", any(), any()) } returns historyPage(5, hasMore = false)
+            coEvery { favoriteRepo.getFavoriteFolderData(1, any(), 1, any(), "教程") } returns
+                fakeFavoriteFolderData(listOf(fakeFavoriteItem(30)), hasMore = false)
+            vm.searchHistory("教程")
+            vm.searchFavorites("教程")
+            advanceUntilIdle()
+            assertThat(vm.uiState.value.historyKeyword).isEqualTo("教程")
+            assertThat(vm.uiState.value.favoriteKeyword).isEqualTo("教程")
+
+            accountState.value = AccountUiState()
+            runCurrent()
+
+            assertThat(vm.uiState.value.historyKeyword).isEmpty()
+            assertThat(vm.uiState.value.favoriteKeyword).isEmpty()
+            assertThat(vm.uiState.value.historyItems).isEmpty()
+            assertThat(vm.uiState.value.favoriteItems).isEmpty()
+        }
+
+    @Test
+    fun `switching accounts clears both keywords`() =
+        runTest(testDispatcher) {
+            val vm = openFolderWithTwoVideos()
+            coEvery { historyRepo.searchHistories("教程", any(), any()) } returns historyPage(5, hasMore = false)
+            coEvery { favoriteRepo.getFavoriteFolderData(1, any(), 1, any(), "教程") } returns
+                fakeFavoriteFolderData(listOf(fakeFavoriteItem(30)), hasMore = false)
+            vm.searchHistory("教程")
+            vm.searchFavorites("教程")
+            advanceUntilIdle()
+
+            accountState.value = AccountUiState(isLogin = true, uid = 8L)
+            advanceUntilIdle()
+
+            assertThat(vm.uiState.value.historyKeyword).isEmpty()
+            assertThat(vm.uiState.value.favoriteKeyword).isEmpty()
+        }
+
+    @Test
+    fun `searching the open folder passes the keyword and pages by page number`() =
+        runTest(testDispatcher) {
+            val vm = openFolderWithTwoVideos()
+            coEvery { favoriteRepo.getFavoriteFolderData(1, any(), 1, any(), "教程") } returns
+                fakeFavoriteFolderData(listOf(fakeFavoriteItem(30)), hasMore = true)
+
+            vm.searchFavorites(" 教程 ")
+            advanceUntilIdle()
+
+            assertThat(vm.uiState.value.favoriteKeyword).isEqualTo("教程")
+            assertThat(
+                vm.uiState.value.favoriteItems
+                    .map { it.id },
+            ).containsExactly(30L)
+
+            coEvery { favoriteRepo.getFavoriteFolderData(1, any(), 2, any(), "教程") } returns
+                fakeFavoriteFolderData(listOf(fakeFavoriteItem(31)), hasMore = false)
+            vm.loadFavoriteItems(1)
+            advanceUntilIdle()
+
+            assertThat(
+                vm.uiState.value.favoriteItems
+                    .map { it.id },
+            ).containsExactly(30L, 31L).inOrder()
+            assertThat(vm.uiState.value.favoriteHasMore).isFalse()
+        }
+
+    @Test
+    fun `switching folders drops the favorite keyword`() =
+        runTest(testDispatcher) {
+            val vm = openFolderWithTwoVideos()
+            coEvery { favoriteRepo.getFavoriteFolderData(1, any(), 1, any(), "教程") } returns
+                fakeFavoriteFolderData(listOf(fakeFavoriteItem(30)), hasMore = false)
+            vm.searchFavorites("教程")
+            advanceUntilIdle()
+
+            coEvery { favoriteRepo.getFavoriteFolderData(2, any(), 1, any(), isNull()) } returns
+                fakeFavoriteFolderData(listOf(fakeFavoriteItem(20)), hasMore = false)
+            vm.loadFavoriteItems(2, forceRefresh = true)
+            advanceUntilIdle()
+
+            // 换了夹子就不按上一个夹子的词筛，不然这个夹子看着像空了
+            assertThat(vm.uiState.value.favoriteKeyword).isEmpty()
+            assertThat(
+                vm.uiState.value.favoriteItems
+                    .map { it.id },
+            ).containsExactly(20L)
+        }
+
+    @Test
+    fun `refreshing favorites keeps the keyword and searches the first page again`() =
+        runTest(testDispatcher) {
+            val vm = openFolderWithTwoVideos()
+            coEvery { favoriteRepo.getFavoriteFolderData(1, any(), 1, any(), "教程") } returns
+                fakeFavoriteFolderData(listOf(fakeFavoriteItem(30)), hasMore = false)
+            vm.searchFavorites("教程")
+            advanceUntilIdle()
+
+            vm.refreshFavorite()
+            advanceUntilIdle()
+
+            assertThat(vm.uiState.value.favoriteKeyword).isEqualTo("教程")
+            assertThat(
+                vm.uiState.value.favoriteItems
+                    .map { it.id },
+            ).containsExactly(30L)
+            coVerify(exactly = 2) { favoriteRepo.getFavoriteFolderData(1, any(), 1, any(), "教程") }
+        }
+
+    @Test
+    fun `a blank keyword cancels the favorite search and clearFavoriteSearch does nothing otherwise`() =
+        runTest(testDispatcher) {
+            val vm = openFolderWithTwoVideos()
+            coEvery { favoriteRepo.getFavoriteFolderData(1, any(), 1, any(), "教程") } returns
+                fakeFavoriteFolderData(listOf(fakeFavoriteItem(30)), hasMore = false)
+            vm.searchFavorites("教程")
+            advanceUntilIdle()
+
+            vm.searchFavorites("  ")
+            advanceUntilIdle()
+
+            assertThat(vm.uiState.value.favoriteKeyword).isEmpty()
+            assertThat(
+                vm.uiState.value.favoriteItems
+                    .map { it.id },
+            ).containsExactly(10L, 11L).inOrder()
+
+            vm.clearFavoriteSearch()
+            advanceUntilIdle()
+            coVerify(exactly = 2) { favoriteRepo.getFavoriteFolderData(1, any(), 1, any(), isNull()) }
+        }
+
+    @Test
+    fun `play all of a searched folder fetches the later pages with the keyword`() =
+        runTest(testDispatcher) {
+            val vm = openFolderWithTwoVideos()
+            coEvery { favoriteRepo.getFavoriteFolderData(1, any(), 1, any(), "教程") } returns
+                fakeFavoriteFolderData(listOf(fakeFavoriteItem(30), fakeFavoriteItem(31)), hasMore = true)
+            vm.searchFavorites("教程")
+            advanceUntilIdle()
+            vmPlayAll()
+
+            coEvery { favoriteRepo.getFavoriteFolderData(1, any(), 2, any(), "教程") } returns
+                fakeFavoriteFolderData(listOf(fakeFavoriteItem(32)), hasMore = false)
+
+            // 队列是筛过的：补页不带关键词的话，连播会接到不匹配的视频
+            assertThat(videoInfoRepository.extendPlayQueue(currentAid = 31L)).isTrue()
+            assertThat(videoInfoRepository.videoList.value.map { it.aid }).containsExactly(30L, 31L, 32L).inOrder()
+        }
+
+    @Test
+    fun `searching favorites before a folder is open only records the keyword`() =
+        runTest(testDispatcher) {
+            coEvery { favoriteRepo.getAllFavoriteFolderMetadataList(any(), any(), any(), any()) } returns emptyList()
+            val vm = createViewModel()
+            advanceUntilIdle()
+
+            vm.searchFavorites("教程")
+            advanceUntilIdle()
+
+            assertThat(vm.uiState.value.favoriteKeyword).isEqualTo("教程")
+            coVerify(exactly = 0) { favoriteRepo.getFavoriteFolderData(any(), any(), any(), any(), any()) }
+        }
 }

@@ -1096,4 +1096,64 @@ class UserRepositoryUnitTest {
         recReason = "",
         trackId = "",
     )
+
+    // ------------------------------------------------------------------
+    // getSpaceVideos（页内搜索）
+    // ------------------------------------------------------------------
+
+    @Test
+    fun `getSpaceVideos with a keyword goes through the web endpoint even when the app api is selected`() =
+        runTest {
+            coEvery { BiliHttpApi.getWebUserSpaceVideos(any(), any(), any(), any(), any(), any()) } returns
+                BiliResponse(
+                    code = 0,
+                    message = "",
+                    data =
+                        dev.frost819.newbv.biliapi.http.entity.user.WebSpaceVideoData(
+                            list =
+                                dev.frost819.newbv.biliapi.http.entity.user.WebSpaceVideoData.SpaceVideoListItem(
+                                    tlist = null,
+                                    vlist = listOf(fakeVListItem(aid = 1L, title = "video1")),
+                                ),
+                            page =
+                                dev.frost819.newbv.biliapi.http.entity.user.WebSpaceVideoData.Page(
+                                    pageNumber = 1,
+                                    pageSize = 20,
+                                    count = 1,
+                                ),
+                        ),
+                )
+
+            val result =
+                repository.getSpaceVideos(
+                    mid = MID,
+                    preferApiType = ApiType.App,
+                    keyword = " 教程 ",
+                )
+
+            assertThat(result.videos).hasSize(1)
+            assertThat(result.page.hasNext).isFalse()
+            coVerify {
+                BiliHttpApi.getWebUserSpaceVideos(
+                    mid = eq(MID),
+                    order = any(),
+                    tid = eq(0),
+                    keyword = eq(" 教程 "),
+                    pageNumber = eq(1),
+                    pageSize = eq(20),
+                )
+            }
+            coVerify(exactly = 0) { BiliHttpApi.getAppUserSpaceVideos(any(), any(), any(), any(), any()) }
+        }
+
+    @Test
+    fun `getSpaceVideos without a keyword keeps the app path`() =
+        runTest {
+            coEvery { BiliHttpApi.getAppUserSpaceVideos(any(), any(), any(), any(), any()) } returns
+                BiliResponse(code = 0, message = "", data = appSpaceData(hasNext = false))
+
+            repository.getSpaceVideos(mid = MID, preferApiType = ApiType.App, keyword = "")
+
+            coVerify(exactly = 0) { BiliHttpApi.getWebUserSpaceVideos(any(), any(), any(), any(), any(), any()) }
+        }
 }

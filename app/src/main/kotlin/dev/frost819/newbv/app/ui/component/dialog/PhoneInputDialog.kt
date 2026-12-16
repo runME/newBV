@@ -84,11 +84,14 @@ fun PhoneInputButton(onClick: () -> Unit) {
  *
  * @param viewModel 取服务的把手
  * @param onDismiss 关闭弹窗
+ * @param description 说明文字；不传时按「电视直接开始搜索」来说。调用方对发来的词另有用处时（页内搜索）
+ *   要说清楚电视拿它做什么，不然手机那头的人以为会跳到搜索结果页
  */
 @Composable
 fun PhoneInputDialog(
     viewModel: RemoteInputViewModel,
     onDismiss: () -> Unit,
+    description: String? = null,
 ) {
     val service = viewModel.service
     val url by service.url.collectAsState()
@@ -182,7 +185,7 @@ fun PhoneInputDialog(
                     Text(
                         // 矮屏放不下完整说明，只留怎么用
                         text =
-                            if (compact) {
+                            description ?: if (compact) {
                                 "手机连上同一个 Wi-Fi 扫码打开网页，输入搜索词点「发送」；离开搜索页后二维码失效。"
                             } else {
                                 "手机连上和电视同一个 Wi-Fi，扫码打开网页：在手机上输入搜索词点「发送」，电视直接开始搜索；" +

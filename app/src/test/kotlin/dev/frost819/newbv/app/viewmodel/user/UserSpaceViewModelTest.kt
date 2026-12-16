@@ -18,6 +18,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runCurrent
@@ -488,5 +489,171 @@ class UserSpaceViewModelTest {
 
             coVerify(exactly = 0) { userRepository.followUser(any(), any()) }
             coVerify(exactly = 0) { userRepository.unfollowUser(any(), any()) }
+        }
+
+    // ------------------------------------------------------------------
+    // 页内搜索（runME 补充）
+    // ------------------------------------------------------------------
+
+    /** 让完整投稿先加载出来（两条），之后按关键词搜。 */
+    private suspend fun TestScope.openWithUploads() {
+        coEvery { userRepository.getSpaceVideos(any(), any(), any(), any()) } returns
+            fakeVideoData(videos = listOf(fakeVideo(1), fakeVideo(2)), hasNext = false)
+        viewModel = createViewModel()
+        viewModel.init(1L, "测试UP")
+        advanceUntilIdle()
+    }
+
+    @Test
+    fun `searching the uploads replaces the grid and pages by page number`() =
+        runTest(testDispatcher) {
+            openWithUploads()
+            coEvery { userRepository.getSpaceVideos(1L, any(), any(), any(), "教程") } returns
+                fakeVideoData(videos = listOf(fakeVideo(5)), hasNext = true)
+
+            viewModel.searchVideos("  教程 ")
+            // 词一提交网格就换成搜索结果、加载态就置上，都不等请求回来（还没让调度器跑）
+            assertThat(viewModel.uiState.value.videos).isEmpty()
+            assertThat(viewModel.uiState.value.loading).isTrue()
+            advanceUntilIdle()
+
+            assertThat(viewModel.uiState.value.keyword).isEqualTo("教程")
+            assertThat(
+                viewModel.uiState.value.videos
+                    .map { it.aid },
+            ).containsExactly(5L)
+
+            coEvery { userRepository.getSpaceVideos(1L, any(), any(), any(), "教程") } returns
+                fakeVideoData(videos = listOf(fakeVideo(6)), hasNext = false)
+            viewModel.loadVideos(1L)
+            advanceUntilIdle()
+
+            assertThat(
+                viewModel.uiState.value.videos
+                    .map { it.aid },
+            ).containsExactly(5L, 6L).inOrder()
+            assertThat(viewModel.uiState.value.hasMore).isFalse()
+            // 搜的时候不再发不带关键词的请求
+            coVerify(exactly = 1) { userRepository.getSpaceVideos(any(), any(), any(), any(), isNull()) }
+        }
+
+    @Test
+    fun `a blank keyword cancels the search and clearSearch does nothing otherwise`() =
+        runTest(testDispatcher) {
+            openWithUploads()
+            coEvery { userRepository.getSpaceVideos(1L, any(), any(), any(), "教程") } returns
+                fakeVideoData(videos = listOf(fakeVideo(5)), hasNext = false)
+            viewModel.searchVideos("教程")
+            advanceUntilIdle()
+
+            viewModel.searchVideos("   ")
+            advanceUntilIdle()
+
+            assertThat(viewModel.uiState.value.keyword).isEmpty()
+            assertThat(
+                viewModel.uiState.value.videos
+                    .map { it.aid },
+            ).containsExactly(1L, 2L).inOrder()
+
+            viewModel.clearSearch()
+            advanceUntilIdle()
+            coVerify(exactly = 2) { userRepository.getSpaceVideos(any(), any(), any(), any(), isNull()) }
+        }
+
+    @Test
+    fun `refreshing keeps the keyword and searches the first page again`() =
+        runTest(testDispatcher) {
+            openWithUploads()
+            coEvery { userRepository.getSpaceVideos(1L, any(), any(), any(), "教程") } returns
+                fakeVideoData(videos = listOf(fakeVideo(5)), hasNext = false)
+            viewModel.searchVideos("教程")
+            advanceUntilIdle()
+
+            coEvery { userRepository.getSpaceVideos(1L, any(), any(), any(), "教程") } returns
+                fakeVideoData(videos = listOf(fakeVideo(7)), hasNext = false)
+            viewModel.refresh(1L)
+            advanceUntilIdle()
+
+            assertThat(viewModel.uiState.value.keyword).isEqualTo("教程")
+            assertThat(
+                viewModel.uiState.value.videos
+                    .map { it.aid },
+            ).containsExactly(7L)
+            coVerify(exactly = 1) { userRepository.getSpaceVideos(any(), any(), any(), any(), isNull()) }
+        }
+
+    @Test
+    fun `a failing search shows the error and keeps the keyword`() =
+        runTest(testDispatcher) {
+            openWithUploads()
+            coEvery { userRepository.getSpaceVideos(1L, any(), any(), any(), "教程") } throws
+                IOException("network error")
+
+            viewModel.searchVideos("教程")
+            advanceUntilIdle()
+
+            assertThat(viewModel.uiState.value.error).isTrue()
+            assertThat(viewModel.uiState.value.loading).isFalse()
+            assertThat(viewModel.uiState.value.keyword).isEqualTo("教程")
+            assertThat(viewModel.uiState.value.videos).isEmpty()
+        }
+
+    @Test
+    fun `the keyword is passed along with whichever api type is selected`() =
+        runTest(testDispatcher) {
+            every { Prefs.apiType } returns DataApiType.App
+            openWithUploads()
+            coEvery { userRepository.getSpaceVideos(1L, any(), any(), BiliApiType.App, "教程") } returns
+                fakeVideoData(videos = listOf(fakeVideo(5)), hasNext = false)
+
+            // App 接口的空间搜索没有关键词，走哪条路由仓库按关键词决定；这里只看词有没有带出去
+            viewModel.searchVideos("教程")
+            advanceUntilIdle()
+
+            assertThat(
+                viewModel.uiState.value.videos
+                    .map { it.aid },
+            ).containsExactly(5L)
+        }
+
+    @Test
+    fun `changing the keyword drops the previous search that is still in flight`() =
+        runTest(testDispatcher) {
+            openWithUploads()
+            val staleSearch = CompletableDeferred<Unit>()
+            coEvery { userRepository.getSpaceVideos(1L, any(), any(), any(), "旧词") } coAnswers {
+                staleSearch.await()
+                fakeVideoData(videos = listOf(fakeVideo(50)), hasNext = false)
+            }
+            coEvery { userRepository.getSpaceVideos(1L, any(), any(), any(), "新词") } returns
+                fakeVideoData(videos = listOf(fakeVideo(60)), hasNext = false)
+
+            viewModel.searchVideos("旧词")
+            runCurrent()
+            viewModel.searchVideos("新词")
+            runCurrent()
+            staleSearch.complete(Unit)
+            advanceUntilIdle()
+
+            assertThat(viewModel.uiState.value.keyword).isEqualTo("新词")
+            assertThat(
+                viewModel.uiState.value.videos
+                    .map { it.aid },
+            ).containsExactly(60L)
+            assertThat(viewModel.uiState.value.loading).isFalse()
+        }
+
+    @Test
+    fun `searching before the user is set does nothing`() =
+        runTest(testDispatcher) {
+            viewModel = createViewModel()
+
+            viewModel.searchVideos("教程")
+            viewModel.clearSearch()
+            advanceUntilIdle()
+
+            assertThat(viewModel.uiState.value.keyword).isEmpty()
+            assertThat(viewModel.uiState.value.loading).isFalse()
+            coVerify(exactly = 0) { userRepository.getSpaceVideos(any(), any(), any(), any(), any()) }
         }
 }

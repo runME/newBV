@@ -30,6 +30,17 @@ data class HistoryData(
     }
 }
 
+/**
+ * 历史搜索的一页。
+ *
+ * @property items 本页的记录
+ * @property hasMore 还有没有下一页
+ */
+data class HistorySearchPage(
+    val items: List<HistoryItem>,
+    val hasMore: Boolean,
+)
+
 data class HistoryItem(
     val oid: Long,
     val bvid: String,
@@ -62,6 +73,29 @@ data class HistoryItem(
                 progress = item.progress,
                 type =
                     when (item.history.business) {
+                        "archive" -> HistoryItemType.Archive
+                        "pgc" -> HistoryItemType.Pgc
+                        else -> HistoryItemType.Unknown
+                    },
+            )
+
+        /** 从搜索接口的一条结果映射；搜索结果不带 season id。 */
+        fun fromSearchItem(item: dev.frost819.newbv.biliapi.http.entity.history.HistorySearchItem) =
+            HistoryItem(
+                oid = item.oid,
+                bvid = item.bvid,
+                cid = item.cid,
+                kid = item.kid,
+                epid = item.epid,
+                seasonId = null,
+                title = item.title,
+                cover = item.cover,
+                author = item.authorName,
+                mid = item.authorMid.takeIf { it > 0L },
+                duration = item.duration,
+                progress = item.progress,
+                type =
+                    when (item.business) {
                         "archive" -> HistoryItemType.Archive
                         "pgc" -> HistoryItemType.Pgc
                         else -> HistoryItemType.Unknown

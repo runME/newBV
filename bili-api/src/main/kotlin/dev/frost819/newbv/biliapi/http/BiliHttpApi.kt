@@ -116,6 +116,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.decodeFromJsonElement
 import java.io.InputStream
@@ -772,6 +773,33 @@ object BiliHttpApi {
                 parameter("business", business)
                 parameter("view_at", viewAt)
                 parameter("ps", pageSize)
+            }.body()
+
+    /**
+     * 搜索当前账号的历史记录。
+     *
+     * 对应接口：`GET /x/web-interface/history/search`
+     * 鉴权：SESSDATA Cookie（未登录 -101）
+     *
+     * 条目和 [getHistories] 是同一组字段，但没有结果时 `data`、`list` 可能是 null，
+     * 也不给游标：解析见 [dev.frost819.newbv.biliapi.http.entity.history.HistorySearchParser]，
+     * 翻页按页码走，一页一条都没有就是到底了。
+     *
+     * @param keyword 关键词
+     * @param pageNumber 页码，从 1 开始
+     * @param pageSize 每页数量
+     */
+    suspend fun searchHistories(
+        keyword: String,
+        pageNumber: Int,
+        pageSize: Int = 20,
+    ): BiliResponse<JsonElement> =
+        client
+            .get("/x/web-interface/history/search") {
+                parameter("keyword", keyword)
+                parameter("pn", pageNumber)
+                parameter("ps", pageSize)
+                parameter("business", "all")
             }.body()
 
     /**

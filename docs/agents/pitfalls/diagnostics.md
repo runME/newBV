@@ -74,6 +74,8 @@
 用的是日志页那个服务（`HttpServer`，随机端口，每次启动换访问码），去留按两条一起算：
 
 - 页面在用：`SearchInputContent`、`SearchResultContent` 进组合时 `retain(owner, search = true)`，离开时 `release`；二维码弹窗自己再 retain 一个
+- 页内搜索的输入弹窗（历史 / 收藏 / UP 空间页的 `InPageSearchDialog`）开着时 `retainFilter(owner)`，关弹窗 `releaseFilter`。它也算一个在用的页面：
+  别的页面都走了，只要弹窗还开着，服务不停
 - 用户打开过二维码：弹窗出现时 `activate()`。只是选到了搜索页、没碰过这个功能，不开服务
 
 最后一个页面离开时，`activated` 一并复位——下次进来要重新扫码，不在用户没察觉的时候把局域网服务开回去。`release` 之后地址立刻变成 null
@@ -90,6 +92,10 @@
 
 - `RemoteInputService.submitSearch` 先记搜索历史再发事件；搜索输入页回到屏幕上时调 `refreshHistories()` 对一遍列表（历史是服务那边记的）
 - 只有 `search = true` 的页面在时才收搜索词，否则手机页收到 409、搜索框隐藏：不把人从播放器、详情页里拽出来
+- 页内搜索的弹窗在等词时（`retainFilter`），`submitSearch` 把词发到 `filterKeywords` 而不是 `keywords`：弹窗收到就应用到当前页面，
+  不记搜索历史，`AppNavHost` 那条跳页的路也不会走。弹窗和搜索页同时在时以弹窗为先——它是用户此刻正在做的事。
+  `HttpServer` 的路由和手机页面不用知道这些：`acceptsSearch()` 对两种都返回 true，手机页的提示「已发送，看电视」两种都对
+- `PhoneInputDialog(description = …)`：默认的说明写的是「电视直接开始搜索」，页内搜索的弹窗要换成自己的说法
 - 搜索词不进日志，只记长度
 
 #### 11.23.3 踩过的点
@@ -112,7 +118,12 @@
 
 - `HttpServerTest`「手机辅助输入」一组：页面、种 Cookie、没配置时整组 404、搜索词的裁剪与校验、没人接收时的 409、黑名单的增删查、写接口的 GET 是 405、访问码一样要带
 - `RemoteInputServiceTest`：开了二维码、有页面在用才启动；最后一个页面离开要重新扫码；retain 计数；只有搜索页在时才收词；
-  收下的词记历史；快速进出不留下死掉的服务
+  收下的词记历史；快速进出不留下死掉的服务。页内搜索的三条：弹窗在时词只走 `filterKeywords`、不记历史；弹窗优先于同时在的搜索页，
+  弹窗关了之后词回到搜索那条路；只有弹窗时服务由它撑着，关掉就停
 
 **还没在盒子上用真手机试过**（2026-12-16，盒子当时在待机）：二维码能不能扫、Mac / 手机的浏览器能不能打开电视上的地址、
 发搜索词后电视的跳转与焦点。页面的脚本只做过语法检查（`node --check`）和「调用的路径都有路由」的核对。
+
+不用真手机也能把「手机发词 → 电视」这一段走一遍（2026-12-16 验页内搜索时做过）：`uiautomator dump` 把二维码弹窗里的地址读进文件
+（访问码不进对话输出），`adb forward tcp:18080 tcp:<端口>`，在电脑上 `curl` 带 `?token=` 进一次 `/input` 种 Cookie 存进 jar，
+再带着 jar `POST /api/input/search`。这只能证明服务端这一侧，证明不了扫码和手机浏览器。

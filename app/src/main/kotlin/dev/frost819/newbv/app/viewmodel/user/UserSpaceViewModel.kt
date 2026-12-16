@@ -30,11 +30,14 @@ private const val LOAD_TIMEOUT_MS = 10_000L
  * 用户空间页 UiState。
  *
  * 与原版 BV 一致：用户名和头像由来源页通过路由传入，不单独调用 API 获取。
+ *
+ * @property keyword 页内搜索的关键词，搜的是这个 UP 的投稿；为空表示没在筛选
  */
 data class UserSpaceUiState(
     val mid: Long = 0L,
     val name: String = "",
     val face: String = "",
+    val keyword: String = "",
     val videos: List<SpaceVideo> = emptyList(),
     val loading: Boolean = false,
     val error: Boolean = false,
@@ -184,6 +187,9 @@ class UserSpaceViewModel
             }
         }
 
+        /**
+         * 刷新投稿列表：清空后从第一页重新加载。页内搜索生效时保留关键词，重搜第一页。
+         */
         fun refresh(mid: Long) {
             // 进行中的翻页属于旧的一轮：不取消的话，它会带着旧页码回来，落在刚清空的列表上
             videoPage = SpaceVideoPage()
@@ -192,6 +198,55 @@ class UserSpaceViewModel
                     videos = emptyList(),
                     hasMore = true,
                     error = false,
+                )
+            }
+            loadVideos(mid, force = true)
+        }
+
+        /**
+         * 按关键词搜这个 UP 的投稿：服务端搜，按页码翻页，结果替换掉列表上的内容。
+         *
+         * 空白的关键词等于 [clearSearch]。只有 Web 接口的 space 搜索带关键词，所以带着关键词时
+         * [UserRepository.getSpaceVideos] 一律走 Web（选了 App 接口也一样），这里不用管。
+         *
+         * @param keyword 关键词，首尾空白去掉后用
+         */
+        fun searchVideos(keyword: String) {
+            val trimmed = keyword.trim()
+            if (trimmed.isEmpty()) {
+                clearSearch()
+                return
+            }
+            val mid = _uiState.value.mid
+            if (mid == 0L) return
+            // 分页状态从头来：Web 按页码、App 按最后一条的 aid，两种位置对一份新列表都没有意义
+            videoPage = SpaceVideoPage()
+            // loading 在发起点同步置上：紧接着的重复调用会被 loadVideos 的防重入判断拦下
+            _uiState.update {
+                it.copy(
+                    keyword = trimmed,
+                    videos = emptyList(),
+                    hasMore = true,
+                    error = false,
+                    loading = true,
+                )
+            }
+            loadVideos(mid, force = true)
+        }
+
+        /** 取消投稿的搜索，回到这个 UP 的全部投稿。没在搜索时什么都不做。 */
+        fun clearSearch() {
+            if (_uiState.value.keyword.isEmpty()) return
+            val mid = _uiState.value.mid
+            if (mid == 0L) return
+            videoPage = SpaceVideoPage()
+            _uiState.update {
+                it.copy(
+                    keyword = "",
+                    videos = emptyList(),
+                    hasMore = true,
+                    error = false,
+                    loading = true,
                 )
             }
             loadVideos(mid, force = true)
@@ -209,6 +264,8 @@ class UserSpaceViewModel
             // loading 在发起点同步置上：页面据此立刻显示加载态，紧接着的重复调用也会被上面拦下
             _uiState.update { it.copy(loading = true, error = false) }
             videosRequest.restart(viewModelScope) { generation ->
+                // 关键词在发请求时记下：翻页途中改了词，这一页属于旧词的，会随旧的一轮作废
+                val keyword = _uiState.value.keyword.takeIf { it.isNotEmpty() }
                 val result =
                     runCatching {
                         withTimeout(LOAD_TIMEOUT_MS) {
@@ -217,6 +274,7 @@ class UserSpaceViewModel
                                 order = SpaceVideoOrder.PubDate,
                                 page = videoPage,
                                 preferApiType = prefApiType(),
+                                keyword = keyword,
                             )
                         }
                     }.onFailureExceptCancellation { error ->

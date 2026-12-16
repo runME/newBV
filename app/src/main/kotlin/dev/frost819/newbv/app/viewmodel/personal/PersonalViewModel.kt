@@ -47,6 +47,9 @@ private const val LOAD_TIMEOUT_MS = 10_000L
 /** 「播放全部」稍后再看时队列的名字。 */
 private const val TO_VIEW_QUEUE_TITLE = "稍后再看"
 
+/** 历史搜索连着取到几页全是展示不了的类型就不再往后取。 */
+private const val MAX_EMPTY_SEARCH_PAGES = 3
+
 /** PersonalViewModel 的 UI 效果（一次性事件）。 */
 sealed interface PersonalUiEffect {
     data class ShowToast(
@@ -86,12 +89,14 @@ sealed interface PersonalUiEffect {
  * @property historyLoading 历史加载中。
  * @property historyError 历史加载失败。
  * @property historyHasMore 历史是否还有更多。
+ * @property historyKeyword 历史页内搜索的关键词；为空表示没在筛选（按时间排的完整历史）。
  * @property favoriteFolders 收藏夹列表。
  * @property favoriteItems 当前收藏夹视频列表。
  * @property favoriteLoading 收藏加载中。
  * @property favoriteError 收藏加载失败。
  * @property favoriteHasMore 收藏夹是否还有更多。
  * @property currentFolderId 当前选中的收藏夹 ID。
+ * @property favoriteKeyword 当前收藏夹页内搜索的关键词；为空表示没在筛选。
  * @property followingSeasons 追番列表。
  * @property followingLoading 追番加载中。
  * @property followingError 追番加载失败。
@@ -107,12 +112,14 @@ data class PersonalUiState(
     val historyLoading: Boolean = false,
     val historyError: Boolean = false,
     val historyHasMore: Boolean = true,
+    val historyKeyword: String = "",
     val favoriteFolders: List<FavoriteFolderMetadata> = emptyList(),
     val favoriteItems: List<FavoriteItem> = emptyList(),
     val favoriteLoading: Boolean = false,
     val favoriteError: Boolean = false,
     val favoriteHasMore: Boolean = true,
     val currentFolderId: Long = -1L,
+    val favoriteKeyword: String = "",
     val followingSeasons: List<FollowingSeason> = emptyList(),
     val followingLoading: Boolean = false,
     val followingError: Boolean = false,
@@ -164,6 +171,9 @@ class PersonalViewModel
 
         private var historyCursor: Long = 0L
         private var favoritePageNumber: Int = 1
+
+        /** 历史搜索按页码翻页（搜索接口不看游标）：下一页的页码。 */
+        private var historySearchPageNumber: Int = 1
         private var followingPageNumber: Int = 1
         private var followingTotal: Int = 0
 
@@ -328,6 +338,8 @@ class PersonalViewModel
                         // favoritePageNumber 是「下一页」的页码：每加载完一页才加一
                         startPage = favoritePageNumber,
                         hasMore = state.favoriteHasMore,
+                        // 队列是筛过的：往后补页也要带着关键词，不然连播会接到不匹配的视频
+                        keyword = state.favoriteKeyword.takeIf { it.isNotEmpty() },
                     ),
             )
         }
@@ -341,12 +353,14 @@ class PersonalViewModel
          * @param folderId 收藏夹 ID
          * @param startPage 还没加载的第一页的页码
          * @param hasMore 这个收藏夹还有没有下一页
+         * @param keyword 建队列时页内搜索的关键词；补页要按同一个词筛
          * @return 每调一次取下一页的视频；没有下一页时返回 null
          */
         private fun favoriteQueuePageLoader(
             folderId: Long,
             startPage: Int,
             hasMore: Boolean,
+            keyword: String? = null,
         ): suspend () -> List<VideoListItem>? {
             var page = startPage
             var more = hasMore
@@ -359,6 +373,7 @@ class PersonalViewModel
                                 mediaId = folderId,
                                 pageNumber = page,
                                 preferApiType = prefApiType(),
+                                keyword = keyword,
                             )
                         }
                     }.onFailureExceptCancellation { error ->
@@ -429,7 +444,8 @@ class PersonalViewModel
         /**
          * 加载更多历史记录。
          *
-         * 使用 cursor 分页，首次加载 cursor=0。
+         * 没在搜索时使用 cursor 分页，首次加载 cursor=0；页内搜索生效时改走搜索接口，按页码翻页
+         * （见 [searchHistory]）。
          * 超过 [LOAD_TIMEOUT_MS] 未返回时标记为加载失败。
          */
         fun loadHistory() {
@@ -441,13 +457,28 @@ class PersonalViewModel
             historyRequest.restart(viewModelScope) { generation ->
                 _uiState.update { it.copy(historyLoading = true, historyError = false) }
 
+                // 关键词和分页位置在发请求时记下：回来时用户可能已经换了关键词，那一轮会被作废，
+                // 但记下来的值要和这次请求对得上
+                val keyword = _uiState.value.historyKeyword
+                val cursor = historyCursor
+                val searchPage = historySearchPageNumber
                 val result =
                     runCatching {
                         withTimeout(LOAD_TIMEOUT_MS) {
-                            historyRepository.getHistories(
-                                cursor = historyCursor,
-                                preferApiType = prefApiType(),
-                            )
+                            if (keyword.isEmpty()) {
+                                val data =
+                                    historyRepository.getHistories(
+                                        cursor = cursor,
+                                        preferApiType = prefApiType(),
+                                    )
+                                HistoryPageData(
+                                    items = data.data,
+                                    hasMore = data.cursor != 0L,
+                                    nextCursor = data.cursor,
+                                )
+                            } else {
+                                searchHistoryPages(keyword = keyword, startPage = searchPage)
+                            }
                         }
                     }.onFailureExceptCancellation { error ->
                         logger.error(error) { "Failed to load history" }
@@ -458,12 +489,16 @@ class PersonalViewModel
 
                 // 刷新、换号、退出登录会开始新一轮：旧一轮的游标与记录都不能再落地
                 if (!historyRequest.isCurrent(generation)) return@restart
-                result.getOrNull()?.let { data ->
-                    historyCursor = data.cursor
+                result.getOrNull()?.let { page ->
+                    if (keyword.isEmpty()) {
+                        historyCursor = page.nextCursor
+                    } else {
+                        historySearchPageNumber = page.nextPage
+                    }
                     _uiState.update {
                         it.copy(
-                            historyItems = it.historyItems + data.data,
-                            historyHasMore = data.cursor != 0L,
+                            historyItems = it.historyItems + page.items,
+                            historyHasMore = page.hasMore,
                         )
                     }
                 }
@@ -472,14 +507,92 @@ class PersonalViewModel
         }
 
         /**
+         * 按关键词搜历史记录：服务端搜，按页码翻页，结果替换掉列表上的内容。
+         *
+         * 空白的关键词等于 [clearHistorySearch]。换关键词时清空列表、从第一页重新搜；
+         * 进行中的翻页由 [loadHistory] 换代作废，增量同步另取消——它们带着完整历史的记录回来，
+         * 会混进搜索结果。
+         *
+         * @param keyword 关键词，首尾空白去掉后用
+         */
+        fun searchHistory(keyword: String) {
+            val trimmed = keyword.trim()
+            if (trimmed.isEmpty()) {
+                clearHistorySearch()
+                return
+            }
+            historySyncRequest.cancel()
+            historySearchPageNumber = 1
+            // loading 在发起点同步置上：紧接着的重复调用会被 loadHistory 的防重入判断拦下
+            _uiState.update {
+                it.copy(
+                    historyKeyword = trimmed,
+                    historyItems = emptyList(),
+                    historyHasMore = true,
+                    historyError = false,
+                    historyLoading = true,
+                )
+            }
+            loadHistory(force = true)
+        }
+
+        /** 取消历史搜索，回到按时间排的完整历史。没在搜索时什么都不做。 */
+        fun clearHistorySearch() {
+            if (_uiState.value.historyKeyword.isEmpty()) return
+            historySyncRequest.cancel()
+            historyCursor = 0L
+            historySearchPageNumber = 1
+            _uiState.update {
+                it.copy(
+                    historyKeyword = "",
+                    historyItems = emptyList(),
+                    historyHasMore = true,
+                    historyError = false,
+                    historyLoading = true,
+                )
+            }
+            loadHistory(force = true)
+        }
+
+        /**
+         * 取一页搜索结果。
+         *
+         * 搜索接口按全部类型搜，直播、专栏这些这一页展示不了的也夹在结果里。一页全是它们时界面上是空的，
+         * 可后面还有匹配的视频：接着往后取，直到取到能展示的记录、或者服务端说到底了、或者连着
+         * [MAX_EMPTY_SEARCH_PAGES] 页都是空的。超时是这几页一起算的。
+         */
+        private suspend fun searchHistoryPages(
+            keyword: String,
+            startPage: Int,
+        ): HistoryPageData {
+            var page = startPage
+            repeat(MAX_EMPTY_SEARCH_PAGES) {
+                val result =
+                    historyRepository.searchHistories(
+                        keyword = keyword,
+                        pageNumber = page,
+                        preferApiType = prefApiType(),
+                    )
+                val hasMore = result.hasMore
+                if (result.items.isNotEmpty() || !hasMore) {
+                    return HistoryPageData(items = result.items, hasMore = hasMore, nextPage = page + 1)
+                }
+                page += 1
+            }
+            // 连着几页都空：当到底了处理，不然界面上一边写着「没有匹配」一边还能往下翻
+            return HistoryPageData(items = emptyList(), hasMore = false, nextPage = page)
+        }
+
+        /**
          * 刷新历史记录。
          *
-         * 清空后从第一页重新加载，列表恢复服务端顺序。
+         * 清空后从第一页重新加载，列表恢复服务端顺序；页内搜索生效时保留关键词，重搜第一页。
          */
         fun refreshHistory() {
             // 进行中的翻页属于旧的一轮：不取消的话，它会带着旧游标回来，把刚重置的游标改回去
             historySyncRequest.cancel()
             historyCursor = 0L
+            historySearchPageNumber = 1
             _uiState.update {
                 it.copy(historyItems = emptyList(), historyHasMore = true, historyError = false)
             }
@@ -494,9 +607,11 @@ class PersonalViewModel
          * 页面内 ViewModel 不会重建，init 里的加载不会重跑。
          *
          * 同步进行中或历史正在翻页时忽略本次调用；失败静默处理，不打扰当前浏览。
+         * 页内搜索生效时也不同步：完整历史的第一页里不匹配关键词的记录会混进搜索结果。
          */
         fun syncHistory() {
             if (historySyncRequest.isActive || _uiState.value.historyLoading) return
+            if (_uiState.value.historyKeyword.isNotEmpty()) return
             historySyncRequest.restart(viewModelScope) { generation ->
                 val firstPage =
                     runCatching {
@@ -609,12 +724,16 @@ class PersonalViewModel
                 val startsFromFirstPage = forceRefresh || folderId != current.currentFolderId
                 if (startsFromFirstPage) {
                     favoritePageNumber = 1
+                    // 关键词是在某个收藏夹里搜的：换到别的夹子上就不再按它筛，不然那个夹子看着像空了。
+                    // 刷新时 currentFolderId 已经被清成 -1，不算换夹子，关键词留着接着搜
+                    val switchesFolder = folderId != current.currentFolderId && current.currentFolderId != -1L
                     _uiState.update {
                         it.copy(
                             favoriteItems = emptyList(),
                             favoriteHasMore = true,
                             favoriteError = false,
                             currentFolderId = folderId,
+                            favoriteKeyword = if (switchesFolder) "" else it.favoriteKeyword,
                         )
                     }
                 }
@@ -626,6 +745,8 @@ class PersonalViewModel
 
                 // 页码在发请求时记下：切到别的收藏夹时它会被重置，回来时不能再按新夹子的页码递增
                 val pageNumber = favoritePageNumber
+                // 关键词同理：翻页途中改了词，这一页属于旧词的，会随旧的一轮作废
+                val keyword = _uiState.value.favoriteKeyword.takeIf { it.isNotEmpty() }
                 val result =
                     runCatching {
                         withTimeout(LOAD_TIMEOUT_MS) {
@@ -633,6 +754,7 @@ class PersonalViewModel
                                 mediaId = folderId,
                                 pageNumber = pageNumber,
                                 preferApiType = prefApiType(),
+                                keyword = keyword,
                             )
                         }
                     }.onFailureExceptCancellation { error ->
@@ -660,6 +782,49 @@ class PersonalViewModel
                 }
                 _uiState.update { it.copy(favoriteLoading = false) }
             }
+        }
+
+        /**
+         * 在当前收藏夹里按关键词搜：服务端搜，按页码翻页，结果替换掉列表上的内容。
+         *
+         * 空白的关键词等于 [clearFavoriteSearch]。还没选中收藏夹时只记下关键词，
+         * 之后收藏夹加载出来，第一页就按它搜。
+         *
+         * @param keyword 关键词，首尾空白去掉后用
+         */
+        fun searchFavorites(keyword: String) {
+            val trimmed = keyword.trim()
+            if (trimmed.isEmpty()) {
+                clearFavoriteSearch()
+                return
+            }
+            val folderId = _uiState.value.currentFolderId
+            favoritePageNumber = 1
+            _uiState.update {
+                it.copy(
+                    favoriteKeyword = trimmed,
+                    favoriteItems = emptyList(),
+                    favoriteHasMore = true,
+                    favoriteError = false,
+                )
+            }
+            if (folderId != -1L) loadFavoriteItems(folderId, forceRefresh = true)
+        }
+
+        /** 取消收藏的搜索，当前收藏夹回到全部。没在搜索时什么都不做。 */
+        fun clearFavoriteSearch() {
+            if (_uiState.value.favoriteKeyword.isEmpty()) return
+            val folderId = _uiState.value.currentFolderId
+            favoritePageNumber = 1
+            _uiState.update {
+                it.copy(
+                    favoriteKeyword = "",
+                    favoriteItems = emptyList(),
+                    favoriteHasMore = true,
+                    favoriteError = false,
+                )
+            }
+            if (folderId != -1L) loadFavoriteItems(folderId, forceRefresh = true)
         }
 
         /**
@@ -792,10 +957,12 @@ class PersonalViewModel
                     historyItems = emptyList(),
                     historyLoading = false,
                     historyError = false,
+                    historyKeyword = "",
                     favoriteFolders = emptyList(),
                     favoriteItems = emptyList(),
                     favoriteLoading = false,
                     favoriteError = false,
+                    favoriteKeyword = "",
                     currentFolderId = -1L,
                     followingSeasons = emptyList(),
                     followingLoading = false,
@@ -817,6 +984,8 @@ class PersonalViewModel
                 it.copy(
                     isLogin = true,
                     historyItems = emptyList(),
+                    historyKeyword = "",
+                    favoriteKeyword = "",
                     followingSeasons = emptyList(),
                 )
             }
@@ -835,6 +1004,7 @@ class PersonalViewModel
             favoriteFolderRequest.cancel()
             favoriteItemRequest.cancel()
             historyCursor = 0L
+            historySearchPageNumber = 1
             favoritePageNumber = 1
             followingPageNumber = 1
             followingTotal = 0
@@ -856,6 +1026,21 @@ class PersonalViewModel
             }
         }
     }
+
+/**
+ * 历史的一页，把游标接口和搜索接口的返回拢成一种。
+ *
+ * @property items 这一页能展示的记录
+ * @property hasMore 还有没有下一页
+ * @property nextCursor 游标接口给的下一页游标，0 表示到底；按关键词搜时不看游标
+ * @property nextPage 搜索取到的最后一页的页码加一：中间可能连着跳过几页空页，下一页要接着它往后数
+ */
+private data class HistoryPageData(
+    val items: List<HistoryItem>,
+    val hasMore: Boolean,
+    val nextCursor: Long = 0L,
+    val nextPage: Int = 0,
+)
 
 /**
  * 「播放全部」的一个来源条目：进播放列表的那一项，加上直接进播放器时路由要带的几样。

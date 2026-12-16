@@ -1,11 +1,13 @@
 package dev.frost819.newbv.app.ui.screen.user
 
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -21,7 +23,10 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -45,6 +50,8 @@ import dev.frost819.newbv.app.ui.component.TvLazyVerticalGrid
 import dev.frost819.newbv.app.ui.component.UpActionButton
 import dev.frost819.newbv.app.ui.component.focusSaverItem
 import dev.frost819.newbv.app.ui.component.rememberFocusSaver
+import dev.frost819.newbv.app.ui.component.search.InPageSearchButton
+import dev.frost819.newbv.app.ui.component.search.InPageSearchDialog
 import dev.frost819.newbv.app.ui.component.videocard.SmallVideoCard
 import dev.frost819.newbv.app.ui.component.videocard.VideoCardData
 import dev.frost819.newbv.app.ui.navigation.UserSpaceRoute
@@ -65,6 +72,7 @@ import kotlinx.coroutines.flow.filter
  *
  * 展示用户信息（头像、昵称、关注按钮）和投稿视频网格。
  * 用户名和头像由路由参数传入，不单独调用 API 获取（与原版 BV 行为一致）。
+ * 头像那一行的右边是页内搜索（[InPageSearchButton]）：按关键词搜这个 UP 的投稿，服务端搜，结果替换掉网格。
  */
 fun NavGraphBuilder.userSpaceScreen(navController: NavController) {
     composable<UserSpaceRoute> { backStackEntry ->
@@ -93,6 +101,7 @@ private fun UserSpaceScreen(
     val focusSaver = rememberFocusSaver()
     val watchLaterViewModel: WatchLaterViewModel = hiltViewModel()
     val context = LocalContext.current
+    var showSearch by rememberSaveable { mutableStateOf(false) }
 
     CollectWatchLaterEffects(watchLaterViewModel)
 
@@ -135,7 +144,26 @@ private fun UserSpaceScreen(
                 state = state,
                 focusSaver = focusSaver,
                 onToggleFollow = { viewModel.toggleFollow() },
+                onSearch = { showSearch = true },
             )
+        }
+
+        // 筛选之后一个都不剩时说一声，不然页面上只有头像和关注按钮，像是这个 UP 没有投稿
+        if (state.keyword.isNotEmpty() && state.videos.isEmpty() && !state.loading && !state.error) {
+            item(span = { GridItemSpan(maxLineSpan) }, key = "user_space_search_empty") {
+                Box(
+                    modifier =
+                        Modifier
+                            .fillMaxWidth()
+                            .height(240.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = "这个 UP 的投稿里没有匹配「${state.keyword}」的视频",
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                }
+            }
         }
 
         itemsIndexed(
@@ -187,6 +215,19 @@ private fun UserSpaceScreen(
             )
         }
     }
+
+    if (showSearch) {
+        InPageSearchDialog(
+            title = "搜索这个 UP 的投稿",
+            appliedKeyword = state.keyword,
+            // 空白的词等于取消搜索，ViewModel 那边分好了
+            onApply = { keyword ->
+                showSearch = false
+                viewModel.searchVideos(keyword)
+            },
+            onDismiss = { showSearch = false },
+        )
+    }
 }
 
 @Composable
@@ -194,6 +235,7 @@ private fun UserSpaceHeader(
     state: UserSpaceUiState,
     focusSaver: FocusSaver,
     onToggleFollow: () -> Unit,
+    onSearch: () -> Unit,
 ) {
     Row(
         modifier =
@@ -235,6 +277,14 @@ private fun UserSpaceHeader(
             highlighted = state.isFollowing,
             onClick = onToggleFollow,
             modifier = Modifier.focusSaverItem(focusSaver, "follow"),
+        )
+
+        Spacer(modifier = Modifier.width(12.dp))
+
+        InPageSearchButton(
+            keyword = state.keyword,
+            onClick = onSearch,
+            modifier = Modifier.focusSaverItem(focusSaver, "user_space_search"),
         )
     }
 }

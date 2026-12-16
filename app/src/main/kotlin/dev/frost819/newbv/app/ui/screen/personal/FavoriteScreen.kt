@@ -4,8 +4,10 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
@@ -30,6 +32,8 @@ import dev.frost819.newbv.app.ui.component.FocusSaver
 import dev.frost819.newbv.app.ui.component.ListFooterTip
 import dev.frost819.newbv.app.ui.component.TvLazyVerticalGrid
 import dev.frost819.newbv.app.ui.component.focusSaverItem
+import dev.frost819.newbv.app.ui.component.search.InPageSearchButton
+import dev.frost819.newbv.app.ui.component.search.InPageSearchDialog
 import dev.frost819.newbv.app.ui.component.videocard.SmallVideoCard
 import dev.frost819.newbv.app.ui.component.videocard.VideoCardData
 import dev.frost819.newbv.app.ui.navigation.UserSpaceRoute
@@ -50,7 +54,8 @@ import kotlinx.coroutines.flow.filter
  *
  * 顶部收藏夹 Tab 栏 + 下方 4 列视频网格。
  * 切换收藏夹时自动加载该夹视频列表，无限滚动加载更多。
- * 网格第一行是「播放全部」（[PlayAllHeader]）：把当前收藏夹按选定的顺序交给播放器连播，边播边补后面的页。
+ * 网格第一行是「播放全部」（[PlayAllHeader]）：把当前收藏夹按选定的顺序交给播放器连播，边播边补后面的页；
+ * 同一行右边是页内搜索（[InPageSearchButton]）：在当前收藏夹里按关键词搜，服务端搜，换收藏夹时关键词清掉。
  *
  * @param viewModel 个人页 ViewModel。
  * @param navController 导航控制器。
@@ -68,6 +73,7 @@ fun FavoriteScreen(
     val watchLaterViewModel: WatchLaterViewModel = hiltViewModel()
     val context = LocalContext.current
     var showPlayAllDialog by rememberSaveable { mutableStateOf(false) }
+    var showSearch by rememberSaveable { mutableStateOf(false) }
 
     CollectWatchLaterEffects(watchLaterViewModel)
 
@@ -167,11 +173,44 @@ fun FavoriteScreen(
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             item(span = { GridItemSpan(maxLineSpan) }, key = "play_all") {
-                PlayAllHeader(
-                    count = state.favoriteItems.size,
-                    onClick = { showPlayAllDialog = true },
-                    modifier = Modifier.focusSaverItem(focusSaver, "favorite_play_all"),
-                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    PlayAllHeader(
+                        count = state.favoriteItems.size,
+                        onClick = { showPlayAllDialog = true },
+                        modifier = Modifier.focusSaverItem(focusSaver, "favorite_play_all"),
+                    )
+                    InPageSearchButton(
+                        keyword = state.favoriteKeyword,
+                        onClick = { showSearch = true },
+                        modifier = Modifier.focusSaverItem(focusSaver, "favorite_search"),
+                    )
+                }
+            }
+
+            // 筛选之后一个是剩下的都没有时说一声，不然只有一个「播放全部 (0)」，像是收藏夹空了
+            if (state.favoriteKeyword.isNotEmpty() &&
+                state.favoriteItems.isEmpty() &&
+                !state.favoriteLoading &&
+                !state.favoriteError
+            ) {
+                item(span = { GridItemSpan(maxLineSpan) }, key = "favorite_search_empty") {
+                    Box(
+                        modifier =
+                            Modifier
+                                .fillMaxWidth()
+                                .height(240.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        androidx.tv.material3.Text(
+                            text = "收藏夹里没有匹配「${state.favoriteKeyword}」的视频",
+                            color = androidx.tv.material3.MaterialTheme.colorScheme.onSurface,
+                        )
+                    }
+                }
             }
 
             itemsIndexed(
@@ -239,6 +278,19 @@ fun FavoriteScreen(
                 viewModel.playAllFavorites(order)
             },
             onDismiss = { showPlayAllDialog = false },
+        )
+    }
+
+    if (showSearch) {
+        InPageSearchDialog(
+            title = "搜索当前收藏夹",
+            appliedKeyword = state.favoriteKeyword,
+            // 空白的词等于取消搜索，ViewModel 那边分好了
+            onApply = { keyword ->
+                showSearch = false
+                viewModel.searchFavorites(keyword)
+            },
+            onDismiss = { showSearch = false },
         )
     }
 }

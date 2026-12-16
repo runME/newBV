@@ -268,4 +268,83 @@ class RemoteInputServiceTest {
             service.release(page)
             awaitStopped()
         }
+
+    // ── 页内搜索的弹窗（runME 补充）────────────────────────────────────
+
+    @Test
+    fun `while the in-page search dialog is around a keyword goes to it and nowhere else`() =
+        runBlocking {
+            val dialog = Any()
+            // 没打开二维码之前和别的页面一样：不收词
+            service.retainFilter(dialog)
+            assertThat(service.acceptsSearch()).isFalse()
+
+            service.activate()
+            awaitRunning()
+            assertThat(service.acceptsSearch()).isTrue()
+
+            service.filterKeywords.test {
+                service.keywords.test {
+                    assertThat(service.submitSearch("教程")).isTrue()
+                    // 筛当前页面不算一次搜索：不走跳到搜索结果页的那条路
+                    expectNoEvents()
+                }
+                assertThat(awaitItem()).isEqualTo("教程")
+            }
+            coVerify(exactly = 0) { history.addHistory(any()) }
+
+            service.releaseFilter(dialog)
+            awaitStopped()
+        }
+
+    @Test
+    fun `the in-page search dialog takes the keyword over a search page that is also around`() =
+        runBlocking {
+            val page = Any()
+            service.retain(page, search = true)
+            val dialog = Any()
+            service.retainFilter(dialog)
+            service.activate()
+            awaitRunning()
+
+            service.filterKeywords.test {
+                service.keywords.test {
+                    assertThat(service.submitSearch("教程")).isTrue()
+                    expectNoEvents()
+                }
+                assertThat(awaitItem()).isEqualTo("教程")
+            }
+            coVerify(exactly = 0) { history.addHistory(any()) }
+
+            // 弹窗关了，搜索页还在：词回到去搜索结果页的那条路，并且记历史
+            service.releaseFilter(dialog)
+            assertThat(service.acceptsSearch()).isTrue()
+            service.keywords.test {
+                assertThat(service.submitSearch("教程")).isTrue()
+                assertThat(awaitItem()).isEqualTo("教程")
+            }
+            coVerify(exactly = 1) { history.addHistory("教程") }
+
+            service.release(page)
+            awaitStopped()
+        }
+
+    @Test
+    fun `the in-page search dialog on its own keeps the server up until it closes`() =
+        runBlocking {
+            val dialog = Any()
+            service.retainFilter(dialog)
+            service.activate()
+            awaitRunning()
+
+            // 弹窗是最后一个在用的页面：关掉就停服务，下次要重新扫码
+            service.releaseFilter(dialog)
+            assertThat(service.acceptsSearch()).isFalse()
+            assertThat(service.url.value).isNull()
+            awaitStopped()
+
+            // 多释放一次不报错；服务没开时词也收不下
+            service.releaseFilter(dialog)
+            assertThat(service.submitSearch("教程")).isFalse()
+        }
 }

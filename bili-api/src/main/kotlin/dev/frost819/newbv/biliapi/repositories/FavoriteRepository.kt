@@ -86,6 +86,7 @@ class FavoriteRepository(
         pageSize: Int = 20,
         pageNumber: Int = 1,
         preferApiType: ApiType,
+        keyword: String? = null,
     ): FavoriteFolderData {
         val favoriteFolderListData =
             BiliHttpApi
@@ -93,6 +94,8 @@ class FavoriteRepository(
                     mediaId = mediaId,
                     pageSize = pageSize,
                     pageNumber = pageNumber,
+                    // 服务端按关键词筛标题和简介，只搜当前收藏夹；空白的关键词不带上去
+                    keyword = keyword?.takeIf { it.isNotBlank() },
                     accessKey = authRepository.accessToken.takeIf { preferApiType == ApiType.App },
                 ).getResponseData()
         return FavoriteFolderData.fromHttpFavoriteFolderInfoListData(favoriteFolderListData)
